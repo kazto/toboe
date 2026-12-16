@@ -1,0 +1,339 @@
+//! 本物の herdr に対する統合テスト。`herdr` が PATH にないときは、飛ばす（CI にはない）。
+//!
+//! herdr は、テストごとに、専用の HOME とソケットで起動する。利用者の herdr には触れない。
+//! 偽のエージェント `claude` は、引数と標準入力をファイルに記録するシェルスクリプト。
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream as StdUnix;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use futures::StreamExt;
+use toboe::runtime::herdr::{HerdrRuntime, SUPPORTED_PROTOCOL};
+use toboe::runtime::{
+    AgentSpec, Answer, Inquiry, Key, Runtime, RuntimeError, RuntimeEvent, RuntimeHandle, SessionId,
+    Status, StopMode, StopOutcome,
+};
+
+fn herdr_available() -> bool {
+    Command::new("herdr")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+struct Herdr {
+    dir: tempfile::TempDir,
+    child: Child,
+}
+
+impl Herdr {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        for d in ["bin", "work", "home/.config/herdr"] {
+            std::fs::create_dir_all(p.join(d)).unwrap();
+        }
+        // 偽の claude：起動引数と環境変数を args.log に、標準入力の行を in.log に記録する
+        let script = format!(
+            "#!/bin/bash\nprintf '%s\\n' \"$@\" > {w}/args.log\necho \"TOBOE_TEST=$TOBOE_TEST\" > {w}/env.log\n\
+             pwd > {w}/pwd.log\nwhile IFS= read -r l; do echo \"$l\" >> {w}/in.log; done\n",
+            w = p.join("work").display()
+        );
+        let bin = p.join("bin/claude");
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let child = Command::new("herdr")
+            .arg("server")
+            .env_clear()
+            .env("HOME", p.join("home"))
+            .env("XDG_CONFIG_HOME", p.join("home/.config"))
+            .env("PATH", format!("{}:/usr/bin:/bin", p.join("bin").display()))
+            .env("TERM", "xterm-256color")
+            .env("SHELL", "/bin/bash")
+            .env("LANG", "C.UTF-8")
+            .env("HERDR_SOCKET_PATH", p.join("h.sock"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let h = Self { dir, child };
+        for _ in 0..100 {
+            if h.socket().exists() {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                return h;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("herdr did not start");
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.dir.path().join("h.sock")
+    }
+
+    fn work(&self) -> PathBuf {
+        self.dir.path().join("work")
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.work().join(name)).unwrap_or_default()
+    }
+
+    fn spec(&self, id: &SessionId, args: &[&str]) -> AgentSpec {
+        AgentSpec {
+            session_id: id.clone(),
+            agent: "claude".into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            cwd: self.work(),
+            env: BTreeMap::from([("TOBOE_TEST".to_string(), "yes".to_string())]),
+        }
+    }
+}
+
+impl Drop for Herdr {
+    fn drop(&mut self) {
+        if let Ok(mut s) = StdUnix::connect(self.socket()) {
+            let _ = s.write_all(b"{\"id\":\"s\",\"method\":\"server.stop\",\"params\":{}}\n");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn eventually<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..100 {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+fn key(s: &str) -> Key {
+    Key::parse(s).unwrap()
+}
+
+#[tokio::test]
+async fn full_session_lifecycle_against_a_real_herdr() {
+    if !herdr_available() {
+        eprintln!("herdr is not installed: skipping");
+        return;
+    }
+    let h = Herdr::start().await;
+    let rt = HerdrRuntime::connect(h.socket()).await.unwrap();
+    assert!(!rt.version().is_empty());
+    let mut events = rt.events();
+
+    // --- 起動：引数は、シェルに解釈されずに、そのまま届く ---
+    let id = SessionId::generate();
+    let nasty = [
+        "--permission-mode",
+        "default",
+        "it's $(touch PWNED) `x`; a b",
+    ];
+    let handle = rt.start(&h.spec(&id, &nasty)).await.unwrap();
+    assert_eq!(handle.session_id, id);
+    eventually("args.log", || async {
+        h.read("args.log").lines().count() >= 3
+    })
+    .await;
+    assert_eq!(
+        h.read("args.log").lines().collect::<Vec<_>>(),
+        nasty,
+        "arguments must arrive verbatim"
+    );
+    assert!(!h.work().join("PWNED").exists(), "command injection!");
+    assert_eq!(
+        h.read("env.log").trim(),
+        "TOBOE_TEST=yes",
+        "env from the spec"
+    );
+    assert_eq!(
+        std::fs::canonicalize(h.read("pwd.log").trim()).unwrap(),
+        std::fs::canonicalize(h.work()).unwrap(),
+        "cwd from the spec"
+    );
+
+    // --- 同じ ID は、二重に起動できない ---
+    assert!(matches!(
+        rt.start(&h.spec(&id, &[])).await,
+        Err(RuntimeError::AlreadyExists)
+    ));
+
+    // --- 一覧：label から引ける。エージェントが検知されている ---
+    let list = rt.list().await.unwrap();
+    let me = list.iter().find(|a| a.session_id == id).expect("listed");
+    assert_eq!(me.agent.as_deref(), Some("claude"));
+    assert_ne!(me.status, Status::Starting);
+    assert_eq!(list.iter().filter(|a| a.session_id == id).count(), 1);
+
+    // --- キー入力と、画面 ---
+    rt.send_keys(&handle, &[key("x"), key("y"), key("enter")])
+        .await
+        .unwrap();
+    eventually("in.log", || async { h.read("in.log").trim() == "xy" }).await;
+    assert!(matches!(
+        rt.send_keys(&handle, &[key("no-such-key-name")]).await,
+        Err(RuntimeError::InvalidKey(_))
+    ));
+    let snap = rt.snapshot(&handle).await.unwrap();
+    assert_eq!(snap.hash, toboe::runtime::herdr::screen_hash(&snap.text));
+
+    // --- 指示：エージェントの入力に、1 行として届く ---
+    rt.prompt(&handle, "hello agent").await.unwrap();
+    eventually("prompt", || async {
+        h.read("in.log").lines().any(|l| l == "hello agent")
+    })
+    .await;
+
+    // --- 回答：画面が変わっていたら、キーを送らない ---
+    let stale = Inquiry {
+        id: "inq_1".into(),
+        screen_hash: [0; 32],
+    };
+    let before = h.read("in.log");
+    assert!(matches!(
+        rt.answer(&handle, &stale, &Answer::Keys(vec![key("z"), key("enter")]))
+            .await,
+        Err(RuntimeError::InquiryStale)
+    ));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        h.read("in.log"),
+        before,
+        "a stale answer must not reach the agent"
+    );
+    // 画面が同じなら、送る
+    let snap = rt.snapshot(&handle).await.unwrap();
+    let fresh = Inquiry {
+        id: "inq_2".into(),
+        screen_hash: snap.hash,
+    };
+    rt.answer(&handle, &fresh, &Answer::Keys(vec![key("z"), key("enter")]))
+        .await
+        .unwrap();
+    eventually("answer", || async {
+        h.read("in.log").lines().any(|l| l == "z")
+    })
+    .await;
+    assert!(matches!(
+        rt.answer(&handle, &fresh, &Answer::OptionId("o".into()))
+            .await,
+        Err(RuntimeError::Unsupported(_))
+    ));
+
+    // --- 終了：pane を閉じる。イベントが届き、一覧から消える ---
+    assert_eq!(
+        rt.stop(&handle, &StopMode::Force, Duration::from_secs(5))
+            .await
+            .unwrap(),
+        StopOutcome::Gone
+    );
+    let mut saw_exit = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_exit {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), events.next()).await
+        {
+            saw_exit = ev
+                == RuntimeEvent::Exited {
+                    session_id: id.clone(),
+                };
+        }
+    }
+    assert!(saw_exit, "an Exited event for the closed pane");
+    assert!(rt.list().await.unwrap().iter().all(|a| a.session_id != id));
+
+    // --- いなくなったセッション ---
+    assert_eq!(
+        rt.stop(&handle, &StopMode::Force, Duration::from_secs(1))
+            .await
+            .unwrap(),
+        StopOutcome::Gone
+    );
+    assert!(matches!(
+        rt.prompt(&handle, "hi").await,
+        Err(RuntimeError::NotFound)
+    ));
+    assert!(matches!(
+        rt.snapshot(&handle).await,
+        Err(RuntimeError::NotFound)
+    ));
+    assert!(matches!(
+        rt.send_keys(&handle, &[key("a")]).await,
+        Err(RuntimeError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn an_agent_that_never_appears_fails_and_leaves_no_pane() {
+    if !herdr_available() {
+        return;
+    }
+    let h = Herdr::start().await;
+    let rt = HerdrRuntime::connect_with(h.socket(), Duration::from_secs(3))
+        .await
+        .unwrap();
+    // PATH にない名前：exec が失敗して、シェルに戻るか、pane が閉じる
+    let id = SessionId::generate();
+    let mut spec = h.spec(&id, &[]);
+    spec.agent = "no-such-agent-xyz".into();
+    let err = rt.start(&spec).await.unwrap_err();
+    assert!(matches!(err, RuntimeError::StartFailed(_)), "{err}");
+    assert!(
+        rt.list().await.unwrap().iter().all(|a| a.session_id != id),
+        "a failed start must not leave a pane behind"
+    );
+}
+
+#[tokio::test]
+async fn refuses_an_unsupported_protocol_and_reports_an_unavailable_socket() {
+    // 存在しないソケット
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        HerdrRuntime::connect(dir.path().join("none.sock")).await,
+        Err(RuntimeError::Unavailable(_))
+    ));
+    // protocol が違う herdr
+    let sock = dir.path().join("fake.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        loop {
+            let Ok((s, _)) = listener.accept().await else {
+                return;
+            };
+            let (r, mut w) = s.into_split();
+            let mut l = String::new();
+            let _ = BufReader::new(r).read_line(&mut l).await;
+            let _ = w
+                .write_all(b"{\"id\":\"toboe\",\"result\":{\"type\":\"pong\",\"version\":\"9.9.9\",\"protocol\":99}}\n")
+                .await;
+        }
+    });
+    match HerdrRuntime::connect(&sock).await {
+        Err(RuntimeError::UnsupportedProtocol {
+            found: 99,
+            expected,
+        }) => {
+            assert_eq!(expected, SUPPORTED_PROTOCOL)
+        }
+        Err(e) => panic!("wrong error: {e}"),
+        Ok(_) => panic!("must refuse an unsupported protocol"),
+    }
+    let _: &Path = dir.path();
+    let _: Option<RuntimeHandle> = None;
+}

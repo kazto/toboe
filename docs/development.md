@@ -65,3 +65,11 @@ cargo run -- --config config.example.toml --check-config
 - クライアントには、「ルートの外」と「存在しない」を同じエラー（`workspace_not_found`）で返す。ルートの外に何があるかを漏らさないため
 - 判定してから使うまでの間に、パスを差し替えられる問題（TOCTOU）は、この関数では防げない。サンドボックスが bind mount で固定する（#12）
 
+## 実行基盤（Runtime）のテスト
+
+`src/runtime/`。`Runtime` trait（設計 4.1）と、herdr の実装（`herdr.rs`）、`exec` の行の組み立て（`shell.rs`）。
+
+- `tests/herdr_runtime.rs` は、**本物の herdr** を、専用の HOME とソケットで起動して試す。利用者の herdr には触れない。`herdr` が PATH になければ飛ばす（CI にはないので、CI では動かない。手元で `cargo test --test herdr_runtime` を実行する）
+- 偽のエージェント `claude` は、引数・環境変数・作業ディレクトリ・標準入力を記録するシェルスクリプト。実際の Claude Code は使わない（認証情報が要るため）。`blocked` の検出と、`agent.prompt` が `agent_blocked` を返す経路は、このテストでは試せない（`docs/herdr-api-notes.md` の 12.10 に、実機での確認結果がある）
+- 変異テストで確認した: クォートの省略（コマンド注入）、古い回答の検査の省略、プロトコルの確認の省略、起動失敗時の pane の後始末、二重起動の許可、状態の対応表
+
