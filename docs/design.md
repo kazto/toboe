@@ -158,6 +158,17 @@ trait Runtime {
 - 証明書の秘密鍵や、エージェントが扱う認証情報はログに出さない
 - 監査ログは toboe のユーザーだけが書き込めるファイルに置き、エージェントからは読み書きできないようにする（5.5）
 
+実装の取り決め（`src/audit.rs`、`src/api.rs` の `audit`）：
+
+- 1 行 1 件の JSON（JSON Lines）を、日ごと（UTC）のファイル `<audit.dir>/audit-YYYY-MM-DD.jsonl` に追記する。ディレクトリは `0700`、ファイルは `0600`。既定の `/var/lib/toboe/audit` は、`toboe` だけが通れる `/var/lib/toboe` の下にあるので、エージェントからは見えない。ディレクトリを用意できなければ、起動しない
+- 項目：`time`（RFC 3339）、`client`（許可リストの端末名）、`op`（`session.create` など）、`session`（形が正しい ID だけ）、`status`（HTTP のステータス）、`result`（`ok` / `denied`（401・403・429）/ `error`）、`detail`（プロファイル名、本文の長さ、キーの個数など。本文は含まない）、`payload`
+- `payload`（プロンプトの本文、回答のキー）は、`audit.log_payloads = true` のときだけ書く。画面の内容は、どの場合も書かない
+- 認証済みの端末からの `/v1` の操作を、ミドルウェアで記録する。レート制限で断ったものも含む。`/healthz` は記録しない。mTLS で断られた接続は、端末が分からないので、ここには書かない（TLS 層のログ）
+- `audit.retention_days` を過ぎた日のファイルは、起動時と、日が変わって最初の記録のときに消す（操作がない日が続くと、次の操作まで残る。誤って消すことはない）。名前が決まった形でないファイルには触れない
+- すでにあるディレクトリとファイルは、`0700` / `0600` に直す（自分のものでなければ `chmod` が失敗し、起動しない）。シンボリックリンクは使わない
+- SSE（`/v1/sessions/{id}/events`、`/v1/events`）は、ストリームを開いた時点で 1 件（`session.events`、`events.stream`）だけ記録する。終了は記録しない
+- 書き込みに失敗しても、操作は止めない（すでに行われているため）。`tracing` にエラーを残す
+
 ### 5.5 プロセス・ファイルの権限
 
 ユーザーを 2 つに分ける。
@@ -490,6 +501,7 @@ socket = "/run/toboe-herdr/herdr.sock"   # toboe-agent のホーム（0700）の
 [audit]
 log_payloads = false
 retention_days = 365
+# dir = "/var/lib/toboe/audit"
 
 [sessions]
 retention_days = 30

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::api::{AppState, router};
+use crate::audit::{AuditError, AuditLog};
 use crate::auth::{AllowList, SharedAllowList};
 use crate::bind::bind_with_retry;
 use crate::config::Config;
@@ -27,6 +28,8 @@ pub enum ServerError {
     Runtime(RuntimeError),
     #[error("cannot open the session database: {0}")]
     Store(StoreError),
+    #[error("{0}")]
+    Audit(AuditError),
     #[error("TLS setup failed: {0}")]
     Tls(#[from] TlsError),
     #[error("cannot bind {addr}: {source}")]
@@ -96,7 +99,15 @@ pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError
             .with_event_buffer(config.limits.event_buffer as usize),
     );
     let _monitor = sessions.spawn_monitor(Duration::from_secs(3));
-    let state = AppState::new(Arc::new(config), sessions);
+    let audit = Arc::new(
+        AuditLog::open(
+            &config.audit.dir,
+            config.audit.log_payloads,
+            config.audit.retention_days,
+        )
+        .map_err(ServerError::Audit)?,
+    );
+    let state = AppState::new(Arc::new(config), sessions).with_audit(audit);
     MtlsServer::new(listener, tls, handle, router(state))
         .serve(async move { shutdown.wait().await })
         .await;

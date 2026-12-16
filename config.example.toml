@@ -37,6 +37,7 @@ socket = "/run/toboe-herdr/herdr.sock"   # toboe-agent のホーム（0700）の
 [audit]
 log_payloads = false
 retention_days = 365
+# dir = "/var/lib/toboe/audit"   # 日ごとの JSON Lines。0700 / 0600 で作る
 
 [sessions]
 retention_days = 30
