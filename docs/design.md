@@ -168,11 +168,14 @@ trait Runtime {
 | `toboe-agent` | herdr サーバ、エージェント | ワークスペース、エージェントの認証情報 |
 
 - toboe の設定・鍵・SQLite は `toboe` だけが読み書きできるようにする（`0700` / `0600`）
-- herdr のソケットには認証の仕組みがない。ソケットのあるディレクトリは `toboe-agent:toboe` の `0750`、ソケットは `0660` にし、`toboe` グループ以外から接続できないようにする
+- herdr のソケットには認証の仕組みがない。しかも herdr はソケットを `0600` で作るため、そのままでは別ユーザーの toboe が接続できない。ソケットのあるディレクトリを `toboe-agent:toboe` の `0750` にし、herdr の起動後（systemd の `ExecStartPost=` など。herdr を再起動するたびに必要）にソケットを `0660`（グループ `toboe`）に変えて、`toboe` グループ以外から接続できないようにする。方法の検証は #11 の調査メモ（`docs/herdr-api-notes.md`）を参照
 - **エージェントは herdr と同じユーザーで動くため、そのままではソケットに接続できてしまう**。エージェントがソケットから pane を作れば、プロファイルの制限を回避して任意のコマンドを起動できる。そのため、エージェントは必ずサンドボックスの中で起動し、ソケットのディレクトリ・toboe のファイル・ワークスペース外のホームを見えなくする。方法は bubblewrap、または systemd の `ProtectHome=` / `InaccessiblePaths=` などを想定する（11章）
 - サンドボックスが用意できるまで、この経路は残る。そのことを README などに明記する
 - 外部への窓口は toboe だけにする
-- herdr の pane は、エージェントのプロセスが終了したあとにシェルへ戻らない設定で起動する。戻ってしまうと、`/keys` や問い合わせへの回答がシェルへの入力になるため。toboe 側でも、`exited` のセッションには入力を送らない（6.2）
+- herdr の pane は素のシェルで、エージェントはそのシェルの中のプロセスとして動く。**エージェントが終了すると pane はシェルのプロンプトに戻り**、戻らないようにする設定はない。そのまま `/keys` や問い合わせへの回答を送るとシェルへの入力になるため、次の対策をとる
+  - toboe はエージェントの終了を検知したら、すぐに `pane.close` で pane を閉じる
+  - 入力を送る直前に `agent.get` で、エージェントが動いていること（`agent` が空でないこと）を確認する。確認から送信までの間に終了する競合は残るため、エージェントを `exec` で起動してシェルを残さない方法も試す（未検証）
+  - `exited` / `lost` のセッションには入力を送らない（6.2）
 
 ### 5.6 リソースの制限
 
@@ -187,21 +190,26 @@ tailnet の中であっても、端末が乗っ取られた場合に備えて次
 
 [herdr](https://herdr.dev/) は、コーディングエージェント向けのターミナルマルチプレクサです。ローカルの Unix ソケット上で、1 行 1 リクエストの JSON（NDJSON）を受け付けます。
 
-起動時に herdr の API バージョンを確認し、対応していないバージョンなら起動を拒否する。
+起動時に `ping` を送り、返ってきた `protocol`（整数。herdr 0.9.5 は `22`）が対応する値でなければ、起動を拒否する。`version` は監査ログに記録する。herdr は 1.0 未満なので、対応するバージョンを README に書き、`herdr api schema --json` の出力を CI で保存して、更新時に差分を確認する。デシリアライズでは未知のフィールドを無視する。
+
+パラメータとレスポンスの詳細は調査メモ（`docs/herdr-api-notes.md`）にまとめている。
 
 ### 6.1 toboe の操作と herdr のメソッドの対応
 
-| toboe の操作 | herdr のメソッド（予定） |
-|--------------|---------------------------|
-| 起動 | `agent.start` |
+| toboe の操作 | herdr のメソッド |
+|--------------|-------------------|
+| 起動 | `workspace.create`（または `pane.split`）で pane を作り、`pane.rename` でセッション ID を `label` に書き、`agent.start` で起動する |
 | 指示 | `agent.prompt` |
 | 状態の取得 | `agent.get` / `agent.list` |
-| 画面の取得 | `agent.read` / `pane.read` |
-| 問い合わせへの回答 | `pane.send_keys` / `pane.send_text` |
+| 画面の取得 | `pane.read`（`source: visible`） |
+| 問い合わせへの回答 | `pane.send_keys` |
 | 状態変化の購読 | `events.subscribe`（`pane.agent_status_changed`） |
+| 起動時の突き合わせ | `pane.list`（`label`）、`session.snapshot` |
 | 終了 | `pane.close` |
 
-各メソッドのパラメータは実装時に herdr の socket API ドキュメントで確認する。
+- `agent.start` は、シェルのプロンプトで待っている**既存の pane**（`pane_id`）が必須。pane は toboe が先に作る
+- 作業ディレクトリ（`cwd`）と環境変数（`env`）は pane を作るときに渡し、`agent.start` の引数（`args`）と合わせて、サーバ側のプロファイルから決める（5.3）
+- `pane_id`（`w1:p1` など）は場所に基づく ID で、再利用されうる。toboe は `pane_id` を永続的な識別子として使わず、`label` に書いたセッション ID で引く
 
 ### 6.2 セッションの状態
 
@@ -224,8 +232,8 @@ toboe は herdr の状態をそのまま返さず、独自の状態に変換し�
 
 - クライアントが切断しても、エージェントは herdr のバックグラウンドサーバ上で動き続ける
 - toboe を再起動しても、herdr 側のエージェントは影響を受けない。toboe は起動時に SQLite と `agent.list` を突き合わせて状態を復元する。herdr に見つからないセッションは `lost` にする
-- 起動時、herdr の pane の名前（またはラベルなどのメタデータ）に toboe のセッション ID を書き込んでおく
-- マシンを再起動した場合、herdr はレイアウトと対応エージェントの会話を復元するが、元のプロセスは戻らない。toboe は、復元された pane の名前に書かれたセッション ID を手がかりに、既存のセッションへ結び付け直す。herdr が名前やメタデータを復元しない場合の方法は要検討
+- 起動時、`pane.rename` で pane の `label` に toboe のセッション ID を書き込んでおく（`label` はサーバの再起動後も残ることを確認済み）
+- マシンを再起動した場合、herdr はレイアウトと対応エージェントの会話を復元するが、元のプロセスは戻らない。toboe は、`pane.list` で復元された pane の `label` を手がかりに、既存のセッションへ結び付け直す。`label` が空の pane や、`restore_error` がある pane は `lost` にする。マシンそのものの再起動での復元は未検証
 
 ### 6.4 問い合わせの扱い
 
@@ -389,6 +397,7 @@ data: {"session_id":"ses_01JF...","inquiry_id":"inq_01JF...","screen":"Allow edi
   - `Last-Event-ID` の起動 ID が今のものと違う（toboe が再起動した）
   - 指定された ID がすでにバッファから溢れている
 - 送信が追いつかないクライアント（内部のチャネルが `Lagged` を返した場合）には、`reset` を送ってから接続を切る。黙って配信を止めることはしない
+- herdr からのイベントは永続化されず、遅れると `events_lost` エラーで接続が閉じる。その場合、`HerdrRuntime` は再購読し、`subscription_started` を待ってから、別の接続で `session.snapshot` を取って状態を突き合わせる（6.3 の起動時の突き合わせと共通にする）。購読は pane を指定せずに全体で行う（指定した pane がないとリクエスト全体が拒否されるため）。突き合わせで取りこぼしがあった場合は、該当するセッションの SSE に `reset` を送る
 
 ### 8.6 問い合わせへの回答
 
@@ -400,10 +409,10 @@ Content-Type: application/json
 ```
 
 ```http
-{ "keys": ["y", "Enter"] }
+{ "keys": ["y", "enter"] }
 ```
 
-- `keys` はキーの配列。1 文字はそのまま、特殊キーは名前で書く（`Enter`、`Escape`、`Tab`、`Up`、`Down`、`Left`、`Right`、`Backspace`、`Ctrl-C` など）。キー名の一覧は herdr の `send_keys` の仕様に合わせて確定する
+- `keys` はキーの配列で、herdr の `pane.send_keys` の表記をそのまま使う。1 文字はそのまま、特殊キーは小文字の名前で書く（`enter`、`esc`、`tab`、`up`、`ctrl+c`、`alt+x`、`shift+tab`、`f1` など）。完全な一覧は公開されていないため、未対応のキーは herdr が返す `invalid_key` を、そのまま `400 invalid_key` として返す
 - 問い合わせが `open` でなければ `409 inquiry_not_open`、画面が変わっていれば `409 inquiry_stale` を返す（6.4）
 - `POST /v1/sessions/{id}/keys` も同じ `keys` の形式を使う
 
@@ -453,7 +462,7 @@ retention_days = 30
 agent = "claude"
 workspace_roots = ["/var/lib/toboe-agent/src"]
 permission_mode = "default"   # 許可要求を省略するモードは allow_unsafe = true のときだけ
-stop_keys = ["Ctrl-C", "Ctrl-C"]
+stop_keys = ["ctrl+c", "ctrl+c"]
 
 [profiles.codex]
 agent = "codex"
@@ -473,11 +482,16 @@ workspace_roots = ["/var/lib/toboe-agent/src"]
 
 ## 11. 未決事項
 
-- [ ] herdr の socket API の各メソッドのパラメータとレスポンスの確認
-- [ ] herdr の pane が、エージェントの終了後にシェルへ戻らないようにできるか
-- [ ] herdr の pane に名前やメタデータを付けられるか。マシン再起動後に復元されるか（6.3）
-- [ ] herdr がスクロールバックや会話をディスクに保存するか。保存する場合の場所と権限（N3）
-- [ ] herdr の成熟度、ライセンス、バージョンを固定する方針
+- [x] herdr の socket API の各メソッドのパラメータとレスポンスの確認（`docs/herdr-api-notes.md`）
+- [x] herdr の pane が、エージェントの終了後にシェルへ戻らないようにできるか → できない。pane を閉じて対処する（5.5）
+- [x] herdr の pane に名前を付けられるか → `label` を付けられ、サーバの再起動後も残る（6.3）
+- [x] herdr がスクロールバックや会話をディスクに保存するか → 画面の履歴は既定で保存しない。保存ファイルは `0644`（5.5、`docs/herdr-api-notes.md` の 8 章）
+- [x] herdr の成熟度、ライセンス、バージョンを固定する方針 → Apache-2.0、1.0 未満。`protocol` で確認する（6章）
+- [ ] マシンそのものの再起動後に、`label` と会話が復元されるか
+- [ ] エージェントを `exec` で起動して、終了後にシェルを残さない方法が使えるか
+- [ ] herdr のソケットを `0660` に変えて、別ユーザーの toboe が接続する方法の検証（5.5）
+- [ ] claude などを実際に `agent.start` で起動したときの、`blocked` への遷移と画面の内容
+- [ ] herdr のログ（`herdr-server.log`）に、入力や画面の内容が出るか（N3）
 - [ ] エージェントのサンドボックス化の方法（bubblewrap か systemd か。herdr の子プロセスにどう適用するか）
 - [ ] スマートフォンでクライアント証明書を運用できるか。難しい場合に Tailscale の `whois` を使うか
 - [ ] 証明書の発行・失効をどこまで toboe のサブコマンドで面倒を見るか
