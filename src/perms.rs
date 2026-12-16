@@ -24,6 +24,10 @@ use crate::config::Config;
 /// 問題の一覧。空なら、問題なし。
 pub fn check(config: &Config, config_path: &Path) -> Vec<String> {
     let me = Me::current();
+    // 相対パスの親が空にならないように
+    let config_path =
+        std::path::absolute(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let config_path = config_path.as_path();
     let mut problems = Vec::new();
 
     // toboe だけが読み書きできるもの
@@ -57,6 +61,8 @@ pub fn check(config: &Config, config_path: &Path) -> Vec<String> {
     }
 
     // herdr のソケットは、toboe のグループだけが開けられる。無関係なユーザーが開けてはいけない
+    // （所有者が `toboe-agent` であることは、`toboe-check-perms herdr` が確かめる。名前を解決しない
+    // ここでは、`toboe-agent` の ID が分からない）
     let socket = &config.runtime.herdr.socket;
     check_socket("runtime.herdr.socket", socket, &me, &mut problems);
     if let Some(dir) = socket.parent() {
@@ -66,6 +72,12 @@ pub fn check(config: &Config, config_path: &Path) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     problems.retain(|p| seen.insert(p.clone()));
     problems
+}
+
+/// 設定ファイルの所有者として動いているか。`--check-config` を、別のユーザー（root など）で
+/// 実行したときは、「自分の所有」の検査が、すべて外れてしまうので、飛ばす。
+pub fn runs_as_owner_of(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.uid() == Me::current().uid)
 }
 
 /// 厳格に扱うか。`TOBOE_PERMS_STRICT=0` で、警告だけにする。
@@ -363,10 +375,13 @@ workspace_roots = ["{root}"]
             std::fs::write(&path, "").unwrap();
             chmod(&path, 0o644);
             assert_eq!(problems(&s), Vec::<String>::new(), "{f} readable is fine");
-            chmod(&path, 0o666);
-            let p = problems(&s);
-            assert_eq!(p.len(), 1, "{f}: {p:?}");
-            assert!(p[0].contains(name), "{p:?}");
+            // group だけでも、other だけでも、書き込めれば報告する
+            for mode in [0o666, 0o664, 0o646] {
+                chmod(&path, mode);
+                let p = problems(&s);
+                assert_eq!(p.len(), 1, "{f} {mode:o}: {p:?}");
+                assert!(p[0].contains(name), "{p:?}");
+            }
         }
     }
 

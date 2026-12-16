@@ -525,3 +525,42 @@ async fn refuses_to_start_when_the_private_key_is_readable_by_others() {
         d.log()
     );
 }
+
+/// `--check-config` も、権限を確かめる（`ExecStartPre=` で、起動の前に分かる）。
+#[tokio::test]
+async fn check_config_also_checks_permissions() {
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let port = free_port();
+    let config = config_text(
+        pki.dir.path(),
+        port,
+        "127.0.0.1",
+        &[("laptop", &laptop.cert)],
+        "",
+    );
+    let path = write(pki.dir.path(), "config.toml", &config);
+    let run = |strict: Option<&str>| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_toboe"));
+        c.args(["--config", path.to_str().unwrap(), "--check-config"])
+            .env_remove("TOBOE_PERMS_STRICT");
+        if let Some(v) = strict {
+            c.env("TOBOE_PERMS_STRICT", v);
+        }
+        c.output().unwrap()
+    };
+    assert!(run(None).status.success());
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = run(None);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("config file") && err.contains("644"), "{err}");
+
+    let out = run(Some("0"));
+    assert!(
+        out.status.success(),
+        "warnings only with TOBOE_PERMS_STRICT=0"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("config file"));
+}

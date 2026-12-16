@@ -127,7 +127,7 @@ systemctl reload toboe.service   # SIGHUP を送る
 
 端末をなくしたら、`[[clients]]` から外して、同じく `systemctl reload toboe.service` を送る。**開いている接続（SSE を含む）も切断される**。
 
-- 設定が不正だと、再読み込みは**失敗し、今の許可リストが残る**（ログに `keeping the current allow list` と出る）。失効のつもりが反映されていないことに注意する。`toboe --config /etc/toboe/config.toml --check-config` で、先に確認できる
+- 設定が不正だと、再読み込みは**失敗し、今の許可リストが残る**（ログに `keeping the current allow list` と出る）。失効のつもりが反映されていないことに注意する。`sudo -u toboe toboe --config /etc/toboe/config.toml --check-config` で、先に確認できる（権限の検査も行う。設定ファイルの所有者以外、たとえば root で実行すると、権限の検査は飛ばして、その旨を表示する）
 - 再読み込みされるのは許可リスト（`[[clients]]`）だけ。`listen` などの変更は、再起動が必要
 
 ## 起動時の bind
