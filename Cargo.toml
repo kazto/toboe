@@ -3,18 +3,24 @@ name = "toboe"
 version = "0.1.0"
 edition = "2024"
 
-# axum、tokio-rustls は、mTLS（#2）、bind（#3）、API（#7）で使う。
-# それまでは未使用なので、cargo の「未使用の依存」の警告を許可している。使い始めたら外す。
-[lints.cargo]
-unused_dependencies = "allow"
-
 [dependencies]
+arc-swap = "1.9.5"
 axum = "0.8.9"
+hyper = { version = "1.13.1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["server-auto", "tokio", "service"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.3"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "signal", "net"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 toml = "1.2.3"
+tower = "0.5.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+x509-parser = "0.18.1"
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+tempfile = "3.27.0"
