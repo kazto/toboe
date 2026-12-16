@@ -30,6 +30,11 @@ spki_sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
 [[clients]]
 name = "kazto-phone"
 spki_sha256 = "0000000000000000000000000000000000000000000000000000000000000002"
+# 端末ごとの権限。省略すると、role = "operator"、allow_keys = false、すべてのプロファイル
+#   role       = "viewer"（読み取りだけ） / "responder"（＋問い合わせへの回答） / "operator"（＋作成・停止・プロンプト）
+#   allow_keys = true にすると、生のキー入力（POST .../keys）も使える。answer_keys の制限を迂回できるので、必要な端末にだけ
+#   profiles   = ["claude"]  起動できるプロファイル（operator のみ）
+role = "responder"
 
 [runtime.herdr]
 socket = "/run/toboe-herdr/herdr.sock"   # toboe-agent のホーム（0700）の外。toboe が通れる

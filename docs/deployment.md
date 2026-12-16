@@ -105,6 +105,8 @@ systemctl reload toboe.service   # SIGHUP を送る
 
 ### 失効
 
+端末ごとの権限は、`role`（`viewer` / `responder` / `operator`。既定は `operator`）、`allow_keys`（生のキー入力。既定は**使えない**）、`profiles`（起動できるプロファイル）で決める。詳しくは `docs/design.md` の 5.3。権限を変えて reload すると、その端末の開いている接続は切断される。
+
 端末をなくしたら、`[[clients]]` から外して、同じく `systemctl reload toboe.service` を送る。**開いている接続（SSE を含む）も切断される**。
 
 - 設定が不正だと、再読み込みは**失敗し、今の許可リストが残る**（ログに `keeping the current allow list` と出る）。失効のつもりが反映されていないことに注意する。`toboe --config /etc/toboe/config.toml --check-config` で、先に確認できる

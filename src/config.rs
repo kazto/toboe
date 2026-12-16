@@ -109,6 +109,29 @@ pub struct Client {
     pub name: String,
     /// クライアント証明書の公開鍵（SPKI）の SHA-256。
     pub spki_sha256: Spki,
+    /// できる操作の範囲。省略すると `operator`。
+    #[serde(default)]
+    pub role: Role,
+    /// 生のキー入力（`POST /v1/sessions/{id}/keys`）を許すか。ロールとは独立した権限（設計 5.3）。
+    /// 問い合わせの回答で送れるキーの制限（`answer_keys`）を、迂回できてしまうので、既定では許さない。
+    #[serde(default)]
+    pub allow_keys: bool,
+    /// 起動できるプロファイル。省略すると、すべて。
+    #[serde(default)]
+    pub profiles: Option<Vec<String>>,
+}
+
+/// 端末のロール。上のものは、下のものの操作もできる。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// 読み取りだけ（一覧、画面、イベント、問い合わせの一覧）。
+    Viewer,
+    /// 読み取りと、問い合わせへの回答。
+    Responder,
+    /// 加えて、セッションの作成・停止・プロンプトの送信。
+    #[default]
+    Operator,
 }
 
 /// SPKI の SHA-256（32 バイト）。`sha256:` の接頭辞つきでも書ける。
@@ -377,6 +400,19 @@ impl Config {
                 ));
             } else if !names.insert(c.name.as_str()) {
                 p.push(format!("{at}.name: duplicate name {:?}", c.name));
+            }
+            if let Some(list) = &c.profiles {
+                if c.role < Role::Operator {
+                    p.push(format!(
+                        "{at}.profiles: only an operator starts sessions (client {:?} is a {:?})",
+                        c.name, c.role
+                    ));
+                }
+                for name in list {
+                    if !self.profiles.contains_key(name) {
+                        p.push(format!("{at}.profiles: unknown profile {name:?}"));
+                    }
+                }
             }
             if !spkis.insert(c.spki_sha256) {
                 p.push(format!(

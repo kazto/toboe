@@ -227,6 +227,7 @@ struct App {
     extra: (String, String),
     /// 監査ログのディレクトリと、`log_payloads`。
     audit: Option<(std::path::PathBuf, bool)>,
+    perms: Option<toboe::auth::Permissions>,
     _dir: Arc<tempfile::TempDir>,
 }
 
@@ -245,6 +246,7 @@ fn app_with(extra: &str, claude_extra: &str) -> App {
         root,
         extra: (extra.into(), claude_extra.into()),
         audit: None,
+        perms: None,
         _dir: dir,
     };
     a.boot()
@@ -263,10 +265,7 @@ impl App {
                 .unwrap()
                 .with_event_buffer(cfg.limits.event_buffer as usize),
         );
-        let who = ClientIdentity {
-            name: "phone".into(),
-            spki: toboe::config::Spki([0u8; 32]),
-        };
+        let who = self.who();
         let mut state = AppState::new(Arc::new(cfg), sessions);
         if let Some((dir, payloads)) = &self.audit {
             state = state.with_audit(Arc::new(
@@ -275,6 +274,19 @@ impl App {
         }
         let app = router(state).layer(axum::Extension(who));
         App { app, ..self }
+    }
+
+    /// 既定の端末は、すべてできる（`/keys` も）。権限のテストは、`perms` を差し替える。
+    fn who(&self) -> ClientIdentity {
+        ClientIdentity {
+            name: "phone".into(),
+            spki: toboe::config::Spki([0u8; 32]),
+            perms: self.perms.clone().unwrap_or(toboe::auth::Permissions {
+                role: toboe::config::Role::Operator,
+                allow_keys: true,
+                profiles: None,
+            }),
+        }
     }
 
     fn restart(self) -> App {
@@ -294,10 +306,7 @@ impl App {
                 .with_event_buffer(cfg.limits.event_buffer as usize),
         );
         sessions.spawn_monitor(Duration::from_millis(30));
-        let who = ClientIdentity {
-            name: "phone".into(),
-            spki: toboe::config::Spki([0u8; 32]),
-        };
+        let who = self.who();
         let app = router(AppState::new(Arc::new(cfg), sessions)).layer(axum::Extension(who));
         App { app, ..self }
     }
@@ -2336,4 +2345,197 @@ async fn only_successes_are_remembered_and_replays_spend_rate_tokens() {
     let (s, _, _) = send_keyed(&a, &p, "k", r#"{"text":"hi"}"#).await; // 5（制限）
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(a.fake.prompts.lock().unwrap().len(), 1);
+}
+
+// ---- 端末ごとの権限（#23） ----
+
+fn with_perms(role: toboe::config::Role, allow_keys: bool, profiles: Option<&[&str]>) -> App {
+    let mut a = app("");
+    a.perms = Some(toboe::auth::Permissions {
+        role,
+        allow_keys,
+        profiles: profiles.map(|l| l.iter().map(|s| s.to_string()).collect::<Vec<_>>().into()),
+    });
+    a.boot()
+}
+
+/// どのロールが、どの操作をできるか。拒否されるときは、ハンドラに届かない（副作用がない）。
+#[tokio::test]
+async fn roles_decide_which_operations_are_allowed() {
+    use toboe::config::Role::*;
+    for (role, answers, operates) in [
+        (Viewer, false, false),
+        (Responder, true, false),
+        (Operator, true, true),
+    ] {
+        let a = with_perms(role, false, None);
+        // 準備には、権限が要らない経路を使う（フェイクを直接動かす）
+        a.fake.agents.lock().unwrap().push(RuntimeAgent {
+            session_id: SessionId::parse("ses_00000000000000000001").unwrap(),
+            status: Status::Blocked,
+            agent: Some("claude".into()),
+            restore_error: None,
+        });
+        let id = "ses_00000000000000000001".to_string();
+        let check = |name: &str, st: StatusCode, v: &Value, allowed: bool| {
+            if allowed {
+                assert_ne!(st, StatusCode::FORBIDDEN, "{role:?} {name}: {v}");
+            } else {
+                assert_eq!(
+                    (st, code(v)),
+                    (StatusCode::FORBIDDEN, "forbidden"),
+                    "{role:?} {name}"
+                );
+            }
+        };
+        for (name, path) in [
+            ("profiles", "/v1/profiles".to_string()),
+            ("list", "/v1/sessions".to_string()),
+            ("screen", format!("/v1/sessions/{id}/screen")),
+            ("inquiries", format!("/v1/sessions/{id}/inquiries")),
+        ] {
+            let (st, v) = a.send("GET", &path, None).await;
+            check(name, st, &v, true);
+        }
+        let (st, v) = a
+            .send(
+                "POST",
+                &format!("/v1/sessions/{id}/inquiries/inq_0123456789abcdef"),
+                Some(r#"{"keys":["4"]}"#),
+            )
+            .await;
+        check("answer", st, &v, answers);
+        let (st, v) = a
+            .send(
+                "POST",
+                &format!("/v1/sessions/{id}/prompts"),
+                Some(r#"{"text":"x"}"#),
+            )
+            .await;
+        check("prompt", st, &v, operates);
+        let (st, v) = a
+            .send(
+                "POST",
+                "/v1/sessions",
+                Some(r#"{"profile":"claude","workspace":"w"}"#),
+            )
+            .await;
+        check("create", st, &v, operates);
+        let (st, v) = a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+        check("stop", st, &v, operates);
+        if !operates {
+            assert!(
+                a.fake.prompts.lock().unwrap().is_empty(),
+                "{role:?}: nothing was sent"
+            );
+            assert_eq!(
+                a.fake.agents.lock().unwrap().len(),
+                1,
+                "{role:?}: nothing was started or stopped"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn raw_keys_need_their_own_permission_even_for_an_operator() {
+    let a = with_perms(toboe::config::Role::Operator, false, None);
+    let id = a.create().await;
+    let (st, v) = a
+        .send(
+            "POST",
+            &format!("/v1/sessions/{id}/keys"),
+            Some(r#"{"keys":["2"]}"#),
+        )
+        .await;
+    assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "keys_not_allowed"));
+    assert!(a.fake.keys.lock().unwrap().is_empty(), "nothing was sent");
+    let a = with_perms(toboe::config::Role::Operator, true, None);
+    let id = a.create().await;
+    let (st, _) = a
+        .send(
+            "POST",
+            &format!("/v1/sessions/{id}/keys"),
+            Some(r#"{"keys":["2"]}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    // `allow_keys` だけでは、ほかの操作は増えない
+    let a = with_perms(toboe::config::Role::Viewer, true, None);
+    let (st, v) = a.send("GET", "/v1/sessions", None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"w"}"#),
+        )
+        .await;
+    assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "forbidden"));
+}
+
+#[tokio::test]
+async fn a_client_can_only_use_its_profiles() {
+    let a = with_perms(toboe::config::Role::Operator, false, Some(&["other"]));
+    let (_, v) = a.send("GET", "/v1/profiles", None).await;
+    let names: Vec<_> = v["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["other"], "{v}");
+    let body = format!(r#"{{"profile":"claude","workspace":"{}"}}"#, "w");
+    let (st, v) = a.send("POST", "/v1/sessions", Some(&body)).await;
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::FORBIDDEN, "profile_not_allowed")
+    );
+    // 存在しないプロファイルは、これまでどおり
+    let (st, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"nope","workspace":"w"}"#),
+        )
+        .await;
+    assert_eq!((st, code(&v)), (StatusCode::BAD_REQUEST, "unknown_profile"));
+    assert!(
+        a.fake.agents.lock().unwrap().is_empty(),
+        "nothing was started"
+    );
+    // 使えるプロファイルなら、起動できる
+    let a = with_perms(toboe::config::Role::Operator, false, Some(&["claude"]));
+    let (_, v) = a.send("GET", "/v1/profiles", None).await;
+    assert_eq!(v["profiles"].as_array().unwrap().len(), 1);
+    a.create().await;
+}
+
+#[tokio::test]
+async fn denied_operations_are_audited_as_denied() {
+    let mut a = app("");
+    a.perms = Some(toboe::auth::Permissions {
+        role: toboe::config::Role::Viewer,
+        allow_keys: false,
+        profiles: None,
+    });
+    a.audit = Some((a.root.join("audit"), false));
+    let a = a.boot();
+    let (st, _) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"w"}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let rows = audit_rows(&a);
+    assert_eq!(
+        (
+            rows[0]["op"].clone(),
+            rows[0]["result"].clone(),
+            rows[0]["status"].clone()
+        ),
+        (json!("session.create"), json!("denied"), json!(403))
+    );
 }

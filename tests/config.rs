@@ -389,3 +389,38 @@ fn missing_file_is_a_read_error() {
     assert!(matches!(err, ConfigError::Read { .. }), "{err}");
     assert!(err.to_string().contains("/nonexistent/toboe.toml"));
 }
+
+#[test]
+fn client_permissions_default_to_operator_without_raw_keys() {
+    use toboe::config::Role;
+    let c = Config::parse(MINIMAL).unwrap();
+    assert_eq!(c.clients[0].role, Role::Operator);
+    assert!(!c.clients[0].allow_keys, "raw keys are off by default");
+    assert!(c.clients[0].profiles.is_none());
+}
+
+#[test]
+fn client_permissions_are_parsed_and_validated() {
+    use toboe::config::Role;
+    let with = |extra: &str| MINIMAL.replacen("[[clients]]", &format!("[[clients]]\n{extra}"), 1);
+    let c = Config::parse(&with("role = \"viewer\"")).unwrap();
+    assert_eq!(c.clients[0].role, Role::Viewer);
+    let c = Config::parse(&with(
+        "role = \"operator\"\nallow_keys = true\nprofiles = [\"claude\"]",
+    ))
+    .unwrap();
+    assert!(c.clients[0].allow_keys);
+    assert_eq!(
+        c.clients[0].profiles.as_deref(),
+        Some(&["claude".to_string()][..])
+    );
+    let e = Config::parse(&with("role = \"admin\""))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("unknown variant `admin`"), "{e}");
+    assert_rejected(&with("profiles = [\"nope\"]"), "unknown profile");
+    assert_rejected(
+        &with("role = \"responder\"\nprofiles = [\"claude\"]"),
+        "only an operator",
+    );
+}

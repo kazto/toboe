@@ -60,6 +60,9 @@ pub fn client(name: &str, cert: &Certificate) -> Client {
     Client {
         name: name.to_string(),
         spki_sha256: spki_of(cert),
+        role: Default::default(),
+        allow_keys: false,
+        profiles: None,
     }
 }
 

@@ -37,8 +37,8 @@ use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
-use crate::auth::{AllowList, SharedAllowList, spki_sha256};
-use crate::config::{Client, Spki};
+use crate::auth::{AllowList, ClientIdentity, SharedAllowList, spki_sha256};
+use crate::config::Client;
 
 /// TLS のハンドシェイクを待つ時間。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -309,20 +309,20 @@ async fn handle_connection(
                 tracing::debug!(client = %identity.name, error = %e, "connection ended with an error");
             }
         }
-        () = removed(&mut generation, &handle.allow, &identity.spki) => {
+        () = removed(&mut generation, &handle.allow, &identity) => {
             tracing::info!(
                 client = %identity.name,
-                "closing the connection: the client was removed from the allow list"
+                "closing the connection: the client was removed from the allow list, or its permissions changed"
             );
         }
     }
 }
 
 /// 許可リストから外れたら完了する。
-async fn removed(rx: &mut watch::Receiver<u64>, allow: &SharedAllowList, spki: &Spki) {
+async fn removed(rx: &mut watch::Receiver<u64>, allow: &SharedAllowList, who: &ClientIdentity) {
     loop {
         // 購読してから確認までの間の差し替えを取りこぼさないよう、先に確認する
-        if !allow.load().contains(spki) {
+        if !allow.load().is_current(who) {
             return;
         }
         if rx.changed().await.is_err() {

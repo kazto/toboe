@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::AuditLog;
 use crate::auth::ClientIdentity;
+use crate::config::Role;
 use crate::config::{Config, Profile};
 use crate::idempotency::{self, Begin, IdempotencyStore, Saved};
 use crate::limits::{RateLimiter, SseLimiter};
@@ -133,6 +134,8 @@ pub fn router(state: AppState) -> Router {
             idempotency,
         ))
         .layer(DefaultBodyLimit::max(body_limit))
+        // レート制限の内側。権限がなければ、ハンドラに届かない
+        .layer(axum::middleware::from_fn(authorize))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             rate_limit,
@@ -203,11 +206,16 @@ struct ProfilesResponse<'a> {
 
 /// 使えるプロファイルの一覧。クライアントが指定できるのは、この名前だけ。
 /// ワークスペースのルート（サーバ内部のパス）は返さない。
-async fn profiles(State(state): State<AppState>) -> Response {
+async fn profiles(
+    State(state): State<AppState>,
+    Extension(who): Extension<ClientIdentity>,
+) -> Response {
+    // 使えるプロファイルだけ見せる
     let profiles = state
         .config
         .profiles
         .iter()
+        .filter(|(name, _)| who.perms.may_use_profile(name))
         .map(|(name, p)| ProfileInfo {
             name,
             agent: &p.agent,
@@ -308,6 +316,14 @@ async fn create_session(
             "unknown_profile",
             "unknown profile",
         ))?;
+    if !who.perms.may_use_profile(&req.profile) {
+        tracing::warn!(client = %who.name, profile = %req.profile, "profile not allowed for this client");
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "profile_not_allowed",
+            "this client is not allowed to use that profile",
+        ));
+    }
     if let Some(name) = &req.name
         && (name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control))
     {
@@ -819,6 +835,51 @@ async fn all_events(
     let sub = hub.subscribe_all(last.as_deref());
     tracing::info!(client = %who.name, resumed = last.is_some(), "all-sessions event stream opened");
     Ok(event_stream(hub, sub, permit, None, false))
+}
+
+/// 操作に必要な権限（設計 5.3）。
+fn required(op: &str) -> Need {
+    match op {
+        "session.create" | "session.stop" | "session.prompt" => Need::Role(Role::Operator),
+        "inquiry.answer" => Need::Role(Role::Responder),
+        "session.keys" => Need::Keys,
+        // 一覧、取得、画面、イベント、問い合わせの一覧
+        _ => Need::Role(Role::Viewer),
+    }
+}
+
+enum Need {
+    Role(Role),
+    Keys,
+}
+
+/// 端末の権限を確かめる。足りなければ `403 forbidden`（`session.keys` は `keys_not_allowed`）。
+async fn authorize(req: Request, next: axum::middleware::Next) -> Response {
+    let op = operation(
+        req.method(),
+        req.extensions()
+            .get::<MatchedPath>()
+            .map(MatchedPath::as_str),
+    );
+    if let (Some(op), Some(who)) = (op, req.extensions().get::<ClientIdentity>()) {
+        let (ok, code, message) = match required(op) {
+            Need::Role(r) => (
+                who.perms.role >= r,
+                "forbidden",
+                "this client is not allowed to do that",
+            ),
+            Need::Keys => (
+                who.perms.allow_keys,
+                "keys_not_allowed",
+                "this client is not allowed to send raw keys",
+            ),
+        };
+        if !ok {
+            tracing::warn!(client = %who.name, op, "denied: not permitted");
+            return ApiError::new(StatusCode::FORBIDDEN, code, message).into_response();
+        }
+    }
+    next.run(req).await
 }
 
 /// 操作の名前。ルートの形（`MatchedPath`）と、メソッドから決める。

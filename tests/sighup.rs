@@ -84,3 +84,32 @@ async fn sighup_reloads_the_allow_list_and_a_bad_file_keeps_the_old_one() {
 
     task.abort();
 }
+
+/// 権限を変えると、すでに続いている接続は「古い」とみなされ、閉じられる（外したときと同じ）。
+#[test]
+fn a_changed_permission_makes_the_open_connection_stale() {
+    use toboe::config::Role;
+    let (hex, spki) = spki(0xc);
+    let load = |extra: &str| {
+        let text =
+            config(&[("phone", &hex)]).replacen("[[clients]]", &format!("[[clients]]\n{extra}"), 1);
+        toboe::config::Config::parse(&text).unwrap()
+    };
+    let before = AllowList::from_clients(&load("").clients);
+    let who = before.identify(&spki).unwrap();
+    assert!(before.is_current(&who));
+    assert!(
+        AllowList::from_clients(&load("").clients).is_current(&who),
+        "a reload without changes keeps it"
+    );
+    for change in [
+        "role = \"viewer\"",
+        "allow_keys = true",
+        "profiles = [\"claude\"]",
+    ] {
+        let after = AllowList::from_clients(&load(change).clients);
+        assert!(!after.is_current(&who), "{change}");
+    }
+    assert_eq!(who.perms.role, Role::Operator);
+    assert!(!AllowList::default().is_current(&who), "removed");
+}

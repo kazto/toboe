@@ -12,7 +12,9 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use sha2::{Digest, Sha256};
 
-use crate::config::{Client, Spki};
+use crate::config::{
+    Role, {Client, Spki},
+};
 
 #[derive(Debug, thiserror::Error)]
 #[error("cannot parse the client certificate: {0}")]
@@ -32,12 +34,38 @@ pub struct ClientIdentity {
     /// 許可リストの名前（監査ログの「誰が」）。証明書の CN ではない。
     pub name: Arc<str>,
     pub spki: Spki,
+    pub perms: Permissions,
+}
+
+/// 端末の権限（`[[clients]]` の `role`、`allow_keys`、`profiles`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Permissions {
+    pub role: Role,
+    pub allow_keys: bool,
+    /// `None` は、すべてのプロファイル。
+    pub profiles: Option<Arc<[String]>>,
+}
+
+impl Permissions {
+    pub fn of(c: &Client) -> Self {
+        Self {
+            role: c.role,
+            allow_keys: c.allow_keys,
+            profiles: c.profiles.as_ref().map(|l| l.as_slice().into()),
+        }
+    }
+
+    pub fn may_use_profile(&self, name: &str) -> bool {
+        self.profiles
+            .as_ref()
+            .is_none_or(|l| l.iter().any(|p| p == name))
+    }
 }
 
 /// 許可する端末の一覧。
 #[derive(Debug, Default)]
 pub struct AllowList {
-    by_spki: HashMap<Spki, Arc<str>>,
+    by_spki: HashMap<Spki, (Arc<str>, Permissions)>,
 }
 
 impl AllowList {
@@ -45,16 +73,29 @@ impl AllowList {
         Self {
             by_spki: clients
                 .iter()
-                .map(|c| (c.spki_sha256, Arc::from(c.name.as_str())))
+                .map(|c| {
+                    (
+                        c.spki_sha256,
+                        (Arc::from(c.name.as_str()), Permissions::of(c)),
+                    )
+                })
                 .collect(),
         }
     }
 
     pub fn identify(&self, spki: &Spki) -> Option<ClientIdentity> {
-        self.by_spki.get(spki).map(|name| ClientIdentity {
+        self.by_spki.get(spki).map(|(name, perms)| ClientIdentity {
             name: Arc::clone(name),
             spki: *spki,
+            perms: perms.clone(),
         })
+    }
+
+    /// 接続が始まったときの権限のまま、許可リストにあるか。外された、または権限が変わったら、偽。
+    pub fn is_current(&self, who: &ClientIdentity) -> bool {
+        self.by_spki
+            .get(&who.spki)
+            .is_some_and(|(name, perms)| *name == who.name && *perms == who.perms)
     }
 
     pub fn contains(&self, spki: &Spki) -> bool {
