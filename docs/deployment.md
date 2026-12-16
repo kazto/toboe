@@ -127,4 +127,4 @@ tailnet のアドレスは、tailscaled が起動するまで存在しない。b
 
 - 検証済み：unit の構文（`systemd-analyze verify`）、`sysusers.d` / `tmpfiles.d` の解釈、検査スクリプトの動作、`toboe` と `toboe-agent` を別ユーザーにした権限（ユーザー名前空間の中で、herdr を実際に動かして確認）
 - **未検証：実際の systemd での起動**。root 権限が必要なため、まだ動かしていない。`ExecStartPre=+` / `ExecStartPost=+` の動作、`ProtectSystem=full` が herdr とエージェントの動作に影響しないか（書き込み先は `/var/lib/toboe-agent` と `/run/toboe-herdr` のみ）、`tailscaled.service` の名前などを、実機で確認すること
-- `toboe` のコマンドラインは `toboe --config <path> [--check-config]`。起動すると mTLS で待ち受け、今のところ `/healthz` だけに応答する（API は #7）
+- `toboe` のコマンドラインは `toboe --config <path> [--check-config]`。起動すると mTLS で待ち受け、セッションの API の一部（起動・一覧・指示・画面・キー入力）に応答する（残りは #8 以降）。herdr がまだ起動していなくても起動し、最初の API 呼び出しで接続を確認する（対応しないバージョンなら、その呼び出しはエラーになる）

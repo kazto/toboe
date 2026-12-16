@@ -13,12 +13,17 @@ use crate::auth::{AllowList, SharedAllowList};
 use crate::bind::bind_with_retry;
 use crate::config::Config;
 use crate::reload::watch_sighup;
+use crate::runtime::RuntimeError;
+use crate::runtime::herdr::HerdrRuntime;
+use crate::sessions::Sessions;
 use crate::tls::{AllowListHandle, MtlsServer, TlsError, server_config};
 
 const BIND_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
+    #[error("herdr is not usable: {0}")]
+    Runtime(RuntimeError),
     #[error("TLS setup failed: {0}")]
     Tls(#[from] TlsError),
     #[error("cannot bind {addr}: {source}")]
@@ -80,12 +85,32 @@ pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError
     };
     tracing::info!(%addr, clients = config.clients.len(), "listening (mTLS required)");
 
+    let runtime = herdr_runtime(&config).await?;
+    let sessions = Arc::new(Sessions::new(runtime, config.limits.max_sessions as usize));
     let state = AppState {
         config: Arc::new(config),
+        sessions,
     };
     MtlsServer::new(listener, tls, handle, router(state))
         .serve(async move { shutdown.wait().await })
         .await;
     tracing::info!("stopped");
     Ok(())
+}
+
+/// herdr に接続する。herdr がまだ起動していなくても、toboe は起動する（最初の呼び出しで確認する）。
+/// 対応しないバージョンの herdr なら、起動を拒否する。
+async fn herdr_runtime(config: &Config) -> Result<Arc<dyn crate::runtime::Runtime>, ServerError> {
+    let socket = &config.runtime.herdr.socket;
+    match HerdrRuntime::connect(socket).await {
+        Ok(rt) => {
+            tracing::info!(herdr = %rt.version(), "connected to herdr");
+            Ok(rt)
+        }
+        Err(RuntimeError::Unavailable(why)) => {
+            tracing::warn!(%why, "herdr is not reachable yet; will retry on each request");
+            Ok(HerdrRuntime::lazy(socket))
+        }
+        Err(e) => Err(ServerError::Runtime(e)),
+    }
 }

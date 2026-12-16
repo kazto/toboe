@@ -1,0 +1,576 @@
+//! セッション API（#7）。実行基盤は、状態を自由に作れる偽物にして、HTTP の層だけを試す。
+//! mTLS は、`tests/mtls.rs` と `tests/e2e.rs` で試している。ここでは、認証済みの端末を直接差し込む。
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use futures::stream::{self, BoxStream};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use toboe::api::{AppState, router};
+use toboe::auth::ClientIdentity;
+use toboe::config::Config;
+use toboe::runtime::{
+    AgentSpec, Answer, Inquiry, Key, Runtime, RuntimeAgent, RuntimeError, RuntimeEvent,
+    RuntimeHandle, SessionId, Snapshot, Status, StopMode, StopOutcome,
+};
+use toboe::sessions::Sessions;
+
+#[derive(Default)]
+struct Fake {
+    agents: Mutex<Vec<RuntimeAgent>>,
+    specs: Mutex<Vec<AgentSpec>>,
+    prompts: Mutex<Vec<String>>,
+    keys: Mutex<Vec<Vec<String>>>,
+    fail_start: Mutex<bool>,
+    down: Mutex<bool>,
+    blocked: Mutex<bool>,
+}
+
+impl Fake {
+    fn set(&self, id: &str, status: Status) {
+        let mut a = self.agents.lock().unwrap();
+        a.retain(|x| x.session_id.as_str() != id);
+        a.push(RuntimeAgent {
+            session_id: SessionId::parse(id).unwrap(),
+            status,
+            agent: Some("claude".into()),
+            restore_error: None,
+        });
+    }
+    fn remove(&self, id: &str) {
+        self.agents
+            .lock()
+            .unwrap()
+            .retain(|x| x.session_id.as_str() != id);
+    }
+}
+
+#[async_trait]
+impl Runtime for Fake {
+    async fn start(&self, spec: &AgentSpec) -> Result<RuntimeHandle, RuntimeError> {
+        if *self.down.lock().unwrap() {
+            return Err(RuntimeError::Unavailable("/secret/path/herdr.sock".into()));
+        }
+        if *self.fail_start.lock().unwrap() {
+            return Err(RuntimeError::StartFailed("/secret/path boom".into()));
+        }
+        self.specs.lock().unwrap().push(spec.clone());
+        self.agents.lock().unwrap().push(RuntimeAgent {
+            session_id: spec.session_id.clone(),
+            status: Status::Idle,
+            agent: Some(spec.agent.clone()),
+            restore_error: None,
+        });
+        Ok(RuntimeHandle::new(spec.session_id.clone()))
+    }
+    async fn list(&self) -> Result<Vec<RuntimeAgent>, RuntimeError> {
+        if *self.down.lock().unwrap() {
+            return Err(RuntimeError::Unavailable("/secret/path/herdr.sock".into()));
+        }
+        Ok(self.agents.lock().unwrap().clone())
+    }
+    async fn prompt(&self, _: &RuntimeHandle, text: &str) -> Result<(), RuntimeError> {
+        if *self.blocked.lock().unwrap() {
+            return Err(RuntimeError::AgentBlocked);
+        }
+        self.prompts.lock().unwrap().push(text.into());
+        Ok(())
+    }
+    async fn answer(&self, _: &RuntimeHandle, _: &Inquiry, _: &Answer) -> Result<(), RuntimeError> {
+        unreachable!()
+    }
+    async fn send_keys(&self, _: &RuntimeHandle, keys: &[Key]) -> Result<(), RuntimeError> {
+        if keys.iter().any(|k| k.as_str() == "bogus") {
+            return Err(RuntimeError::InvalidKey("bogus".into()));
+        }
+        self.keys
+            .lock()
+            .unwrap()
+            .push(keys.iter().map(|k| k.as_str().to_string()).collect());
+        Ok(())
+    }
+    async fn snapshot(&self, _: &RuntimeHandle) -> Result<Snapshot, RuntimeError> {
+        Ok(Snapshot {
+            text: "hello\nscreen".into(),
+            hash: [0xab; 32],
+        })
+    }
+    async fn stop(
+        &self,
+        _: &RuntimeHandle,
+        _: &StopMode,
+        _: Duration,
+    ) -> Result<StopOutcome, RuntimeError> {
+        unreachable!()
+    }
+    fn events(&self) -> BoxStream<'static, RuntimeEvent> {
+        stream::empty().boxed()
+    }
+}
+
+use futures::StreamExt;
+
+fn config(extra: &str) -> Config {
+    let ws = std::env::temp_dir();
+    Config::parse(&format!(
+        r#"
+[server]
+listen = "100.64.0.10:8443"
+tls_cert = "/etc/toboe/server.crt"
+tls_key = "/etc/toboe/server.key"
+client_ca = "/etc/toboe/ca.crt"
+[[clients]]
+name = "phone"
+spki_sha256 = "00000000000000000000000000000000000000000000000000000000000000aa"
+[runtime.herdr]
+socket = "/run/toboe-herdr/herdr.sock"
+[profiles.claude]
+agent = "claude"
+workspace_roots = ["{}"]
+[profiles.other]
+agent = "codex"
+workspace_roots = ["{}"]
+{extra}
+"#,
+        ws.display(),
+        ws.display()
+    ))
+    .unwrap()
+}
+
+struct App {
+    app: Router,
+    fake: Arc<Fake>,
+    root: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+fn app(extra: &str) -> App {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir_all(root.join("proj")).unwrap();
+    let mut cfg = config(extra);
+    for p in cfg.profiles.values_mut() {
+        p.workspace_roots = vec![root.clone()];
+    }
+    let fake = Arc::new(Fake::default());
+    let sessions = Arc::new(Sessions::new(
+        fake.clone(),
+        cfg.limits.max_sessions as usize,
+    ));
+    let who = ClientIdentity {
+        name: "phone".into(),
+        spki: toboe::config::Spki([0u8; 32]),
+    };
+    let app = router(AppState {
+        config: Arc::new(cfg),
+        sessions,
+    })
+    .layer(axum::Extension(who));
+    App {
+        app,
+        fake,
+        root,
+        _dir: dir,
+    }
+}
+
+impl App {
+    async fn send(&self, method: &str, path: &str, body: Option<&str>) -> (StatusCode, Value) {
+        let mut b = Request::builder().method(method).uri(path);
+        if body.is_some() {
+            b = b.header("content-type", "application/json");
+        }
+        let req = b.body(Body::from(body.unwrap_or("").to_string())).unwrap();
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v = serde_json::from_slice(&bytes)
+            .unwrap_or(Value::String(String::from_utf8_lossy(&bytes).into()));
+        (status, v)
+    }
+
+    async fn create(&self) -> String {
+        let (s, v) = self
+            .send(
+                "POST",
+                "/v1/sessions",
+                Some(r#"{"profile":"claude","workspace":"proj","name":"n1"}"#),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        v["id"].as_str().unwrap().to_string()
+    }
+}
+
+fn code(v: &Value) -> &str {
+    v["error"]["code"]
+        .as_str()
+        .unwrap_or_else(|| panic!("not an error body: {v}"))
+}
+
+#[tokio::test]
+async fn starting_a_session_uses_the_server_side_profile_only() {
+    let a = app("");
+    let id = a.create().await;
+    let spec = a.fake.specs.lock().unwrap()[0].clone();
+    assert_eq!(spec.agent, "claude");
+    // 権限モードは、プロファイルから、起動引数で明示される
+    assert_eq!(spec.args, ["--permission-mode", "default"]);
+    assert_eq!(spec.cwd, a.root.join("proj"));
+    assert_eq!(spec.session_id.as_str(), id);
+
+    let (s, v) = a.send("GET", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["status"], "idle");
+    assert_eq!(v["name"], "n1");
+    assert_eq!(v["profile"], "claude");
+    assert_eq!(
+        v["workspace"], "proj",
+        "the relative path, never the absolute one"
+    );
+    assert_eq!(v["created_by"], "phone");
+    assert!(v["created_at"].as_str().unwrap().ends_with('Z'));
+    assert!(!v.to_string().contains(a.root.to_str().unwrap()));
+}
+
+#[tokio::test]
+async fn the_client_cannot_choose_commands_args_or_env() {
+    let a = app("");
+    for body in [
+        r#"{"profile":"claude","workspace":"proj","command":"rm -rf /"}"#,
+        r#"{"profile":"claude","workspace":"proj","args":["--dangerously-skip-permissions"]}"#,
+        r#"{"profile":"claude","workspace":"proj","env":{"A":"b"}}"#,
+        r#"{"profile":"claude","workspace":"proj","permission_mode":"bypassPermissions"}"#,
+    ] {
+        let (s, v) = a.send("POST", "/v1/sessions", Some(body)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(code(&v), "invalid_request");
+    }
+    assert!(a.fake.specs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn start_validation_errors() {
+    let a = app("");
+    let post = |b: &'static str| {
+        let a = &a;
+        async move { a.send("POST", "/v1/sessions", Some(b)).await }
+    };
+    let (s, v) = post(r#"{"profile":"nope","workspace":"proj"}"#).await;
+    assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "unknown_profile"));
+    let (s, v) = post(r#"{"profile":"claude","workspace":"../etc"}"#).await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::BAD_REQUEST, "invalid_workspace")
+    );
+    let (s, v) = post(r#"{"profile":"claude","workspace":"missing"}"#).await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::NOT_FOUND, "workspace_not_found")
+    );
+    let (s, v) = post(r#"{"profile":"claude","workspace":"proj","name":""}"#).await;
+    assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "invalid_name"));
+    let (s, v) = post(r#"{"profile":"claude","workspace":"proj","name":"a\nb"}"#).await;
+    assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "invalid_name"));
+    // 権限モードを引数で固定できないエージェントは、起動しない
+    let (s, v) = post(r#"{"profile":"other","workspace":"proj"}"#).await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::NOT_IMPLEMENTED, "agent_not_supported")
+    );
+    let (s, v) = post("not json").await;
+    assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "invalid_request"));
+    assert!(a.fake.specs.lock().unwrap().is_empty());
+    // Content-Type がない
+    let req = Request::post("/v1/sessions")
+        .body(Body::from("{}"))
+        .unwrap();
+    let resp = a.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[tokio::test]
+async fn a_symlink_escape_is_reported_as_not_found() {
+    let a = app("");
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), a.root.join("escape")).unwrap();
+    let (s, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"escape"}"#),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::NOT_FOUND, "workspace_not_found")
+    );
+}
+
+#[tokio::test]
+async fn the_session_limit_is_enforced_and_failed_starts_release_the_slot() {
+    let a = app("[limits]\nmax_sessions = 2\n");
+    *a.fake.fail_start.lock().unwrap() = true;
+    let (s, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!((s, code(&v)), (StatusCode::BAD_GATEWAY, "start_failed"));
+    assert!(
+        !v.to_string().contains("secret"),
+        "no internal details: {v}"
+    );
+    *a.fake.fail_start.lock().unwrap() = false;
+    // 失敗した起動は、枠を使い続けない
+    let first = a.create().await;
+    let _second = a.create().await;
+    let (s, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::TOO_MANY_REQUESTS, "too_many_sessions")
+    );
+    // 終了したセッションは、枠を空ける
+    a.fake.remove(&first);
+    let (_, v) = a.send("GET", &format!("/v1/sessions/{first}"), None).await;
+    assert_eq!(v["status"], "exited");
+    a.create().await;
+}
+
+#[tokio::test]
+async fn list_and_get() {
+    let a = app("");
+    let (s, v) = a.send("GET", "/v1/sessions", None).await;
+    assert_eq!(
+        (s, v["sessions"].as_array().unwrap().len()),
+        (StatusCode::OK, 0)
+    );
+    let first = a.create().await;
+    let second = a.create().await;
+    let (_, v) = a.send("GET", "/v1/sessions", None).await;
+    let ids: Vec<_> = v["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [second.as_str(), first.as_str()], "newest first");
+
+    for bad in [
+        "nope",
+        "ses_UPPER",
+        "ses_short",
+        "ses_0123456789abcdef",
+        "..%2f",
+    ] {
+        let (s, v) = a.send("GET", &format!("/v1/sessions/{bad}"), None).await;
+        assert_eq!(
+            (s, code(&v)),
+            (StatusCode::NOT_FOUND, "session_not_found"),
+            "{bad}"
+        );
+    }
+    // herdr に pane があっても、toboe が起動していないものは見えない
+    a.fake.set("ses_ffffffffffffffff", Status::Idle);
+    let (s, _) = a
+        .send("GET", "/v1/sessions/ses_ffffffffffffffff", None)
+        .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, v) = a.send("GET", "/v1/sessions", None).await;
+    assert_eq!(v["sessions"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn status_follows_the_runtime_and_exited_is_sticky() {
+    let a = app("");
+    let id = a.create().await;
+    for (st, want) in [
+        (Status::Working, "working"),
+        (Status::Blocked, "blocked"),
+        (Status::Unknown, "unknown"),
+        (Status::Idle, "idle"),
+    ] {
+        a.fake.set(&id, st);
+        let (_, v) = a.send("GET", &format!("/v1/sessions/{id}"), None).await;
+        assert_eq!(v["status"], want);
+    }
+    a.fake.remove(&id);
+    let (_, v) = a.send("GET", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(v["status"], "exited");
+    // 同じ label が現れても、終わったセッションは、終わったまま
+    a.fake.set(&id, Status::Idle);
+    let (_, v) = a.send("GET", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(v["status"], "exited");
+}
+
+#[tokio::test]
+async fn prompts_screen_and_keys() {
+    let a = app("");
+    let id = a.create().await;
+    let (s, v) = a
+        .send(
+            "POST",
+            &format!("/v1/sessions/{id}/prompts"),
+            Some(r#"{"text":"テストを追加して"}"#),
+        )
+        .await;
+    assert_eq!(
+        (s, v["accepted"].clone()),
+        (StatusCode::ACCEPTED, json!(true))
+    );
+    assert_eq!(
+        a.fake.prompts.lock().unwrap().as_slice(),
+        ["テストを追加して"]
+    );
+
+    let (s, v) = a
+        .send("GET", &format!("/v1/sessions/{id}/screen"), None)
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["text"], "hello\nscreen");
+    assert_eq!(v["hash"], "ab".repeat(32));
+
+    let (s, _) = a
+        .send(
+            "POST",
+            &format!("/v1/sessions/{id}/keys"),
+            Some(r#"{"keys":["1","enter"]}"#),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(a.fake.keys.lock().unwrap()[0], ["1", "enter"]);
+    let (s, v) = a
+        .send(
+            "POST",
+            &format!("/v1/sessions/{id}/keys"),
+            Some(r#"{"keys":["bogus"]}"#),
+        )
+        .await;
+    assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "invalid_key"));
+    for bad in [
+        r#"{"keys":[]}"#,
+        r#"{"keys":[""]}"#,
+        r#"{"keys":["a\nb"]}"#,
+        r#"{"text":"x"}"#,
+    ] {
+        let (s, _) = a
+            .send("POST", &format!("/v1/sessions/{id}/keys"), Some(bad))
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let many = format!(r#"{{"keys":[{}]}}"#, vec![r#""a""#; 65].join(","));
+    let (s, _) = a
+        .send("POST", &format!("/v1/sessions/{id}/keys"), Some(&many))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        a.fake.keys.lock().unwrap().len(),
+        1,
+        "invalid requests send nothing"
+    );
+}
+
+#[tokio::test]
+async fn prompt_limits_and_blocked_agents() {
+    let a = app("[limits]\nmax_prompt_bytes = 100\n");
+    let id = a.create().await;
+    let path = format!("/v1/sessions/{id}/prompts");
+    let (s, v) = a.send("POST", &path, Some(r#"{"text":""}"#)).await;
+    assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "invalid_request"));
+    let big = format!(r#"{{"text":"{}"}}"#, "x".repeat(101));
+    let (s, v) = a.send("POST", &path, Some(&big)).await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
+    );
+    // ボディ自体が、上限を大きく超える場合
+    let huge = format!(r#"{{"text":"{}"}}"#, "x".repeat(100_000));
+    let (s, v) = a.send("POST", &path, Some(&huge)).await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
+    );
+    let exact = format!(r#"{{"text":"{}"}}"#, "x".repeat(100));
+    let (s, _) = a.send("POST", &path, Some(&exact)).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    assert_eq!(a.fake.prompts.lock().unwrap().len(), 1);
+    // blocked のエージェントに、指示は送らない
+    *a.fake.blocked.lock().unwrap() = true;
+    let (s, v) = a.send("POST", &path, Some(r#"{"text":"hi"}"#)).await;
+    assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "agent_blocked"));
+}
+
+#[tokio::test]
+async fn input_to_sessions_that_are_not_running_is_a_conflict() {
+    let a = app("");
+    let id = a.create().await;
+    a.fake.remove(&id);
+    let p = format!("/v1/sessions/{id}");
+    for (m, path, body) in [
+        ("POST", format!("{p}/prompts"), Some(r#"{"text":"x"}"#)),
+        ("POST", format!("{p}/keys"), Some(r#"{"keys":["a"]}"#)),
+        ("GET", format!("{p}/screen"), None),
+    ] {
+        let (s, v) = a.send(m, &path, body).await;
+        assert_eq!(
+            (s, code(&v)),
+            (StatusCode::CONFLICT, "session_not_running"),
+            "{path}"
+        );
+    }
+    assert!(a.fake.prompts.lock().unwrap().is_empty() && a.fake.keys.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_dead_runtime_is_a_503_without_internal_details() {
+    let a = app("");
+    let id = a.create().await;
+    *a.fake.down.lock().unwrap() = true;
+    for path in ["/v1/sessions".to_string(), format!("/v1/sessions/{id}")] {
+        let (s, v) = a.send("GET", &path, None).await;
+        assert_eq!(
+            (s, code(&v)),
+            (StatusCode::SERVICE_UNAVAILABLE, "runtime_unavailable")
+        );
+        assert!(
+            !v.to_string().contains("secret") && !v.to_string().contains("sock"),
+            "{v}"
+        );
+    }
+    let (s, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, "runtime_unavailable")
+    );
+}
+
+#[tokio::test]
+async fn unknown_routes_and_methods_use_the_error_format() {
+    let a = app("");
+    let (s, v) = a.send("GET", "/v1/nope", None).await;
+    assert_eq!((s, code(&v)), (StatusCode::NOT_FOUND, "not_found"));
+    let (s, _) = a.send("DELETE", "/v1/sessions", None).await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+}

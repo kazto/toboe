@@ -9,7 +9,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -55,7 +56,9 @@ pub fn map_status(agent_status: &str, agent: Option<&str>) -> Status {
 
 pub struct HerdrRuntime {
     socket: PathBuf,
-    version: String,
+    version: Mutex<String>,
+    /// `ping` の `protocol` を確認し終えたか。確認するまでは、他のメソッドを送らない。
+    verified: AtomicBool,
     start_timeout: Duration,
     tx: broadcast::Sender<RuntimeEvent>,
 }
@@ -71,8 +74,38 @@ impl HerdrRuntime {
         socket: impl Into<PathBuf>,
         start_timeout: Duration,
     ) -> Result<Arc<Self>, RuntimeError> {
-        let socket = socket.into();
-        let pong = call(&socket, "ping", json!({})).await?;
+        let rt = Self::build(socket.into(), start_timeout);
+        rt.verify().await?;
+        rt.spawn_subscription();
+        Ok(rt)
+    }
+
+    /// まだ確認せずに作る。herdr より先に toboe が起動しても、動けるようにするため。最初の呼び出しで
+    /// `protocol` を確認し、対応していなければ、その呼び出しはエラーになる。
+    pub fn lazy(socket: impl Into<PathBuf>) -> Arc<Self> {
+        let rt = Self::build(socket.into(), START_TIMEOUT);
+        rt.spawn_subscription();
+        rt
+    }
+
+    fn build(socket: PathBuf, start_timeout: Duration) -> Arc<Self> {
+        let (tx, _) = broadcast::channel(1024);
+        Arc::new(Self {
+            socket,
+            version: Mutex::new("unknown".into()),
+            verified: AtomicBool::new(false),
+            start_timeout,
+            tx,
+        })
+    }
+
+    fn spawn_subscription(&self) {
+        tokio::spawn(subscribe_loop(self.socket.clone(), self.tx.clone()));
+    }
+
+    /// `ping` を送って、`protocol` が対応する値かを確かめる。
+    pub async fn verify(&self) -> Result<(), RuntimeError> {
+        let pong = call(&self.socket, "ping", json!({})).await?;
         let found = pong["protocol"]
             .as_u64()
             .ok_or_else(|| RuntimeError::Protocol("ping has no protocol".into()))?
@@ -83,24 +116,21 @@ impl HerdrRuntime {
                 expected: SUPPORTED_PROTOCOL,
             });
         }
-        let version = pong["version"].as_str().unwrap_or("unknown").to_string();
-        let (tx, _) = broadcast::channel(1024);
-        let rt = Arc::new(Self {
-            socket,
-            version,
-            start_timeout,
-            tx,
-        });
-        tokio::spawn(subscribe_loop(rt.socket.clone(), rt.tx.clone()));
-        Ok(rt)
+        *self.version.lock().expect("not poisoned") =
+            pong["version"].as_str().unwrap_or("unknown").to_string();
+        self.verified.store(true, Ordering::Release);
+        Ok(())
     }
 
-    /// herdr のバージョン（監査ログ用）。
-    pub fn version(&self) -> &str {
-        &self.version
+    /// herdr のバージョン（監査ログ用）。確認する前は `unknown`。
+    pub fn version(&self) -> String {
+        self.version.lock().expect("not poisoned").clone()
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
+        if !self.verified.load(Ordering::Acquire) {
+            self.verify().await?;
+        }
         call(&self.socket, method, params).await
     }
 

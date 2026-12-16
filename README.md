@@ -2,7 +2,7 @@
 
 リモートマシン上で動く AI コーディングエージェント（Claude Code、Codex など）を、HTTP 経由で操作するためのゲートウェイです。
 
-- 状態: **開発中**（mTLS で待ち受け、`/healthz` だけに応答します。セッションの API は未実装です）
+- 状態: **開発中**（mTLS で待ち受け、セッションの起動・一覧・指示・画面・キー入力ができます。停止、イベント配信、問い合わせへの回答は未実装です）
 - 設計: [docs/design.md](docs/design.md)
 - herdr の調査メモ: [docs/herdr-api-notes.md](docs/herdr-api-notes.md)
 - デプロイ手順（ユーザー分離と権限）: [docs/deployment.md](docs/deployment.md)

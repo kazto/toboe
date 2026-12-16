@@ -135,7 +135,7 @@ async fn full_session_lifecycle_against_a_real_herdr() {
     }
     let h = Herdr::start().await;
     let rt = HerdrRuntime::connect(h.socket()).await.unwrap();
-    assert!(!rt.version().is_empty());
+    assert!(!rt.version().is_empty() && rt.version() != "unknown");
     let mut events = rt.events();
 
     // --- 起動：引数は、シェルに解釈されずに、そのまま届く ---
@@ -336,4 +336,37 @@ async fn refuses_an_unsupported_protocol_and_reports_an_unavailable_socket() {
     }
     let _: &Path = dir.path();
     let _: Option<RuntimeHandle> = None;
+}
+
+/// herdr より先に toboe が起動しても動ける。ソケットができたあとの最初の呼び出しで確認する。
+#[tokio::test]
+async fn a_lazy_runtime_waits_for_herdr_and_still_checks_the_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("late.sock");
+    let rt = HerdrRuntime::lazy(&sock);
+    assert!(matches!(rt.list().await, Err(RuntimeError::Unavailable(_))));
+    // 対応しない protocol の herdr が現れたら、拒否する（何も送らない）
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        loop {
+            let Ok((s, _)) = listener.accept().await else {
+                return;
+            };
+            let (r, mut w) = s.into_split();
+            let mut l = String::new();
+            let _ = BufReader::new(r).read_line(&mut l).await;
+            assert!(
+                l.contains("\"ping\""),
+                "nothing but ping before the check: {l}"
+            );
+            let _ = w
+                .write_all(b"{\"id\":\"toboe\",\"result\":{\"type\":\"pong\",\"version\":\"9\",\"protocol\":99}}\n")
+                .await;
+        }
+    });
+    assert!(matches!(
+        rt.list().await,
+        Err(RuntimeError::UnsupportedProtocol { found: 99, .. })
+    ));
 }

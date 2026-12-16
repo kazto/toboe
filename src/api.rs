@@ -4,18 +4,25 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::{Json, Router};
-use serde::Serialize;
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::auth::ClientIdentity;
+use crate::config::{Config, Profile};
+use crate::runtime::{AgentSpec, Key, RuntimeError, SessionId, Status};
+use crate::sessions::{NewSession, SessionView, Sessions};
+use crate::workspace::{self, WorkspaceError};
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
+    pub sessions: Arc<Sessions>,
 }
 
 /// エラーの形式：`{"error":{"code":"...","message":"..."}}`。
@@ -61,10 +68,20 @@ impl IntoResponse for ApiError {
 }
 
 pub fn router(state: AppState) -> Router {
+    // ボディの上限。指示の上限に、JSON の枠の分を足す
+    let body_limit = usize::try_from(state.config.limits.max_prompt_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_add(4096);
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/profiles", get(profiles))
+        .route("/v1/sessions", get(list_sessions).post(create_session))
+        .route("/v1/sessions/{id}", get(get_session))
+        .route("/v1/sessions/{id}/prompts", post(prompt))
+        .route("/v1/sessions/{id}/screen", get(screen))
+        .route("/v1/sessions/{id}/keys", post(keys))
         .fallback(not_found)
+        .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
 }
 
@@ -75,6 +92,45 @@ async fn healthz() -> &'static str {
 async fn not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not_found", "not found")
 }
+
+/// JSON のボディ。不正なときも、決まった形式のエラーを返す（`axum::Json` の既定は平文）。
+/// 未知のフィールドは、リクエストの型の `deny_unknown_fields` で拒否する。
+pub struct ApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(v)) => Ok(Self(v)),
+            Err(JsonRejection::BytesRejection(e))
+                if e.status() == StatusCode::PAYLOAD_TOO_LARGE =>
+            {
+                Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "payload_too_large",
+                    "request body is too large",
+                ))
+            }
+            Err(JsonRejection::MissingJsonContentType(_)) => Err(ApiError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "content-type must be application/json",
+            )),
+            Err(_) => Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid request body",
+            )),
+        }
+    }
+}
+
+// --- profiles ---
 
 #[derive(Serialize)]
 struct ProfileInfo<'a> {
@@ -102,4 +158,311 @@ async fn profiles(State(state): State<AppState>) -> Response {
         })
         .collect();
     Json(ProfilesResponse { profiles }).into_response()
+}
+
+// --- sessions ---
+
+/// 実行基盤のエラーを、API のエラーにする。内部の詳細は、ログにだけ残す。
+fn runtime_error(e: RuntimeError) -> ApiError {
+    match e {
+        RuntimeError::NotFound => ApiError::new(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "session not found",
+        ),
+        RuntimeError::AgentBlocked => ApiError::new(
+            StatusCode::CONFLICT,
+            "agent_blocked",
+            "the agent is waiting for an answer",
+        ),
+        RuntimeError::InvalidKey(_) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid_key", "unsupported key")
+        }
+        RuntimeError::AlreadyExists | RuntimeError::StartFailed(_) => {
+            tracing::warn!(error = %e, "failed to start a session");
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "start_failed",
+                "the agent could not be started",
+            )
+        }
+        other => {
+            tracing::error!(error = %other, "the runtime failed");
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "runtime_unavailable",
+                "the agent runtime is unavailable",
+            )
+        }
+    }
+}
+
+fn session_not_found() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "session_not_found",
+        "session not found",
+    )
+}
+
+fn parse_id(raw: &str) -> Result<SessionId, ApiError> {
+    SessionId::parse(raw).ok_or_else(session_not_found)
+}
+
+/// 起動引数。権限モードは、プロファイルで固定し、起動引数で明示する（設計 5.3）。
+/// 権限モードを引数で固定できないエージェントは、安全に起動できないので、起動しない。
+fn agent_args(profile: &Profile) -> Option<Vec<String>> {
+    match profile.agent.as_str() {
+        "claude" => Some(vec![
+            "--permission-mode".into(),
+            profile.permission_mode.clone(),
+        ]),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateSession {
+    profile: String,
+    workspace: String,
+    name: Option<String>,
+}
+
+async fn create_session(
+    State(state): State<AppState>,
+    Extension(who): Extension<ClientIdentity>,
+    ApiJson(req): ApiJson<CreateSession>,
+) -> Result<(StatusCode, Json<SessionView>), ApiError> {
+    let profile = state
+        .config
+        .profiles
+        .get(&req.profile)
+        .ok_or(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "unknown_profile",
+            "unknown profile",
+        ))?;
+    if let Some(name) = &req.name
+        && (name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_name",
+            "name must be 1-64 printable characters",
+        ));
+    }
+    let resolved = workspace::resolve(&profile.workspace_roots, &req.workspace).map_err(|e| {
+        if e == WorkspaceError::Outside {
+            // クライアントには「ない」と返す。ログには、脱出を試みたことを残す
+            tracing::warn!(client = %who.name, "workspace resolves outside of the roots");
+        }
+        let status = if e == WorkspaceError::Invalid {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        ApiError::new(status, e.code(), e.client_message())
+    })?;
+    let args = agent_args(profile).ok_or(ApiError::new(
+        StatusCode::NOT_IMPLEMENTED,
+        "agent_not_supported",
+        "this agent is not supported yet",
+    ))?;
+
+    let id = state
+        .sessions
+        .reserve(NewSession {
+            name: req.name,
+            profile: req.profile,
+            workspace: req.workspace,
+            created_by: who.name.to_string(),
+        })
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_sessions",
+                "the maximum number of sessions is reached",
+            )
+        })?;
+
+    let spec = AgentSpec {
+        session_id: id.clone(),
+        agent: profile.agent.clone(),
+        args,
+        cwd: resolved.path,
+        env: Default::default(),
+    };
+    if let Err(e) = state.sessions.runtime().start(&spec).await {
+        state.sessions.release(&id);
+        return Err(runtime_error(e));
+    }
+    state.sessions.activate(&id);
+    tracing::info!(client = %who.name, session = %id, profile = %spec.agent, "session started");
+    let view = state
+        .sessions
+        .get(&id)
+        .await
+        .map_err(runtime_error)?
+        .ok_or_else(session_not_found)?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+#[derive(Serialize)]
+struct SessionList {
+    sessions: Vec<SessionView>,
+}
+
+async fn list_sessions(State(state): State<AppState>) -> Result<Json<SessionList>, ApiError> {
+    let sessions = state.sessions.list().await.map_err(runtime_error)?;
+    Ok(Json(SessionList { sessions }))
+}
+
+async fn get_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<SessionView>, ApiError> {
+    let id = parse_id(&id)?;
+    let view = state.sessions.get(&id).await.map_err(runtime_error)?;
+    view.map(Json).ok_or_else(session_not_found)
+}
+
+/// 入力を受け付けられる状態のセッションか確かめる（設計 6.2）。
+async fn require_running(state: &AppState, id: &SessionId) -> Result<(), ApiError> {
+    let view = state
+        .sessions
+        .get(id)
+        .await
+        .map_err(runtime_error)?
+        .ok_or_else(session_not_found)?;
+    match view.status {
+        s if s == Status::Stopping.as_str()
+            || s == Status::Exited.as_str()
+            || s == Status::Lost.as_str()
+            || s == Status::Starting.as_str() =>
+        {
+            Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "session_not_running",
+                "the session is not running",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PromptRequest {
+    text: String,
+}
+
+async fn prompt(
+    State(state): State<AppState>,
+    Extension(who): Extension<ClientIdentity>,
+    Path(id): Path<String>,
+    ApiJson(req): ApiJson<PromptRequest>,
+) -> Result<(StatusCode, Json<Accepted>), ApiError> {
+    let id = parse_id(&id)?;
+    if req.text.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "text must not be empty",
+        ));
+    }
+    if req.text.len() as u64 > state.config.limits.max_prompt_bytes {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "the prompt is too large",
+        ));
+    }
+    require_running(&state, &id).await?;
+    let handle = crate::runtime::RuntimeHandle::new(id.clone());
+    state
+        .sessions
+        .runtime()
+        .prompt(&handle, &req.text)
+        .await
+        .map_err(runtime_error)?;
+    // 本文は、記録しない（設計 5.4）。長さだけ
+    tracing::info!(client = %who.name, session = %id, bytes = req.text.len(), "prompt sent");
+    Ok((StatusCode::ACCEPTED, Json(Accepted { accepted: true })))
+}
+
+#[derive(Serialize)]
+struct Accepted {
+    accepted: bool,
+}
+
+#[derive(Serialize)]
+struct Screen {
+    text: String,
+    /// 画面の SHA-256（16 進）。
+    hash: String,
+}
+
+async fn screen(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Screen>, ApiError> {
+    let id = parse_id(&id)?;
+    // 終了したセッションの画面は、もうない
+    require_running(&state, &id).await?;
+    let handle = crate::runtime::RuntimeHandle::new(id);
+    let snap = state
+        .sessions
+        .runtime()
+        .snapshot(&handle)
+        .await
+        .map_err(runtime_error)?;
+    Ok(Json(Screen {
+        text: snap.text,
+        hash: snap.hash.iter().map(|b| format!("{b:02x}")).collect(),
+    }))
+}
+
+const MAX_KEYS: usize = 64;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeysRequest {
+    keys: Vec<String>,
+}
+
+async fn keys(
+    State(state): State<AppState>,
+    Extension(who): Extension<ClientIdentity>,
+    Path(id): Path<String>,
+    ApiJson(req): ApiJson<KeysRequest>,
+) -> Result<Json<Accepted>, ApiError> {
+    let id = parse_id(&id)?;
+    if req.keys.is_empty() || req.keys.len() > MAX_KEYS {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "keys must have 1 to 64 entries",
+        ));
+    }
+    let keys: Vec<Key> = req
+        .keys
+        .iter()
+        .map(|k| {
+            Key::parse(k).ok_or_else(|| {
+                ApiError::new(StatusCode::BAD_REQUEST, "invalid_key", "unsupported key")
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    require_running(&state, &id).await?;
+    let handle = crate::runtime::RuntimeHandle::new(id.clone());
+    state
+        .sessions
+        .runtime()
+        .send_keys(&handle, &keys)
+        .await
+        .map_err(runtime_error)?;
+    // どのキーかは、記録しない（回答の内容になりうる）。個数だけ
+    tracing::info!(client = %who.name, session = %id, count = keys.len(), "keys sent");
+    Ok(Json(Accepted { accepted: true }))
 }
