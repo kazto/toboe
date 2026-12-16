@@ -1,0 +1,37 @@
+[Unit]
+Description=toboe gateway
+Documentation=https://github.com/kazto/toboe/blob/main/docs/deployment.md
+# tailnet のアドレスに bind するので、tailscaled の後に起動する
+After=network-online.target tailscaled.service toboe-herdr.service
+Wants=network-online.target tailscaled.service
+Requires=toboe-herdr.service
+
+[Service]
+Type=simple
+User=toboe
+Group=toboe
+UMask=0077
+# TODO: サブコマンドと引数は実装（#1）に合わせる
+ExecStart=/usr/bin/toboe --config /etc/toboe/config.toml
+ExecStartPre=/usr/lib/toboe/toboe-check-perms gateway
+# 許可リストの再読み込み（設計 5.2）
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/toboe
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -168,8 +168,8 @@ trait Runtime {
 | `toboe-agent` | herdr サーバ、エージェント | ワークスペース、エージェントの認証情報 |
 
 - toboe の設定・鍵・SQLite は `toboe` だけが読み書きできるようにする（`0700` / `0600`）
-- herdr のソケットには認証の仕組みがない。しかも herdr はソケットを `0600` で作るため、そのままでは別ユーザーの toboe が接続できない。ソケットのあるディレクトリを `toboe-agent:toboe` の `0750` にし、herdr の起動後（systemd の `ExecStartPost=` など。herdr を再起動するたびに必要）にソケットを `0660`（グループ `toboe`）に変えて、`toboe` グループ以外から接続できないようにする。この方式で、別ユーザーの `toboe` が接続でき、無関係なユーザーは接続できないこと、再起動で `0600` に戻ることを確認した（`docs/herdr-api-notes.md` の 12.7、12.8）。エージェントからソケットを隠すには、`bwrap` の `--tmpfs` でソケットのディレクトリを覆う方法が使える（接続できなくなることを確認済み）
-- herdr は systemd の `UMask=0077` で起動し、保存ファイル（`session.json`、スナップショット、ログ）を `0600` / `0700` にする。設定ディレクトリは事前に `0750`（`toboe-agent:toboe`）で作っておく
+- herdr のソケットには認証の仕組みがない。しかも herdr はソケットを `0600` で作るため、そのままでは別ユーザーの toboe が接続できない。ソケットは `toboe-agent` のホーム（`0700`）の外の `/run/toboe-herdr/`（`toboe-agent:toboe`、`0750`）に置き、herdr の起動後（systemd の `ExecStartPost=` など。herdr を再起動するたびに必要）にソケットを `0660`（グループ `toboe`）に変えて、`toboe` グループ以外から接続できないようにする。この方式で、別ユーザーの `toboe` が接続でき、無関係なユーザーは接続できないこと、再起動で `0600` に戻ることを確認した（`docs/herdr-api-notes.md` の 12.7、12.8）。エージェントからソケットを隠すには、`bwrap` の `--tmpfs` でソケットのディレクトリを覆う方法が使える（接続できなくなることを確認済み）
+- herdr は systemd の `UMask=0077` で起動し、保存ファイル（`session.json`、スナップショット、ログ）を `0600` / `0700` にする。herdr の設定ディレクトリは `toboe-agent` だけが使える `0700` で、ソケットのディレクトリとは別にする。構成と手順は `docs/deployment.md` を参照
 - **エージェントは herdr と同じユーザーで動くため、そのままではソケットに接続できてしまう**。エージェントがソケットから pane を作れば、プロファイルの制限を回避して任意のコマンドを起動できる。そのため、エージェントは必ずサンドボックスの中で起動し、ソケットのディレクトリ・toboe のファイル・ワークスペース外のホームを見えなくする。方法は bubblewrap、または systemd の `ProtectHome=` / `InaccessiblePaths=` などを想定する（11章）
 - サンドボックスが用意できるまで、この経路は残る。そのことを README などに明記する
 - 外部への窓口は toboe だけにする
@@ -455,7 +455,7 @@ name = "kazto-phone"
 spki_sha256 = "..."
 
 [runtime.herdr]
-socket = "/var/lib/toboe-agent/.config/herdr/herdr.sock"
+socket = "/run/toboe-herdr/herdr.sock"   # toboe-agent のホーム（0700）の外。toboe が通れる
 
 [audit]
 log_payloads = false
