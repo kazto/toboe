@@ -103,8 +103,11 @@ impl Store {
         if version > SCHEMA_VERSION {
             return Err(StoreError::NewerSchema(version));
         }
+        // 移行は、1 つのトランザクションで行う。途中で止まっても、`user_version` と中身が食い違って、
+        // 次の起動が失敗する（`duplicate column`）ことがないように
+        let tx = conn.unchecked_transaction()?;
         if version < 1 {
-            conn.execute_batch(
+            tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS sessions (
                     id          TEXT PRIMARY KEY,
                     name        TEXT,
@@ -117,18 +120,19 @@ impl Store {
                     stop_failed INTEGER NOT NULL DEFAULT 0
                 ) STRICT;",
             )?;
-            conn.pragma_update(None, "user_version", 1)?;
+            tx.pragma_update(None, "user_version", 1)?;
         }
         if version < 2 {
             // 終了した時刻。保持期間（`sessions.retention_days`）の起点になる。
             // 前の版で終了していたものは、移行した時刻から数える
-            conn.execute_batch("ALTER TABLE sessions ADD COLUMN ended_at TEXT;")?;
-            conn.execute(
+            tx.execute_batch("ALTER TABLE sessions ADD COLUMN ended_at TEXT;")?;
+            tx.execute(
                 "UPDATE sessions SET ended_at = ?1 WHERE state = 'exited'",
                 params![rfc3339(OffsetDateTime::now_utc())],
             )?;
-            conn.pragma_update(None, "user_version", 2)?;
+            tx.pragma_update(None, "user_version", 2)?;
         }
+        tx.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
         })

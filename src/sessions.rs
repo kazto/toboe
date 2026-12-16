@@ -218,6 +218,10 @@ impl Sessions {
                     .is_some_and(|r| matches!(r.local, Local::Exited))
             {
                 map.remove(&sid);
+                // 問い合わせ、ロック、イベントのバッファ（閉じた印）も、忘れる
+                self.inquiries.lock().expect("not poisoned").remove(&sid);
+                self.locks.lock().expect("not poisoned").remove(&sid);
+                self.hub.forget(&sid);
             }
         }
         if !ids.is_empty() {
@@ -426,6 +430,11 @@ impl Sessions {
             }
             self.save(id, rec);
             if gone {
+                // 終了したセッションの問い合わせは、すぐに解放する（設計 6.6）。次に状態を取り直す
+                // のを待たない
+                self.close_open_inquiries(id);
+                self.inquiries.lock().expect("not poisoned").remove(id);
+                self.locks.lock().expect("not poisoned").remove(id);
                 self.hub.announce_status(id, Status::Exited.as_str(), false);
             } else {
                 self.hub
