@@ -1,0 +1,48 @@
+# toboe の設定ファイルの例（設計 9章）。
+# /etc/toboe/config.toml に、toboe ユーザーの所有・0600 で置く（docs/deployment.md）。
+# パスはすべて絶対パスで書く。`~` は使えない。
+# 未知のキーはエラーになる（綴り間違いを黙って無視しないため）。
+
+[server]
+listen = "100.64.0.10:8443"   # tailnet のアドレス。0.0.0.0 / :: は allow_unspecified_listen = true が必要
+tls_cert = "/etc/toboe/server.crt"
+tls_key = "/etc/toboe/server.key"
+client_ca = "/etc/toboe/ca.crt"
+
+[limits]
+max_sessions = 8
+max_prompt_bytes = 262144
+event_buffer = 1000           # セッションごとに保持するイベント数
+
+# 許可する端末。1 件以上が必要（空だと誰も接続できない）。
+# spki_sha256 は、クライアント証明書の公開鍵（SPKI）の SHA-256（16 進 64 文字）。
+# 次の値は例なので、実際の端末の値に置き換えること。
+[[clients]]
+name = "kazto-laptop"
+spki_sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+
+[[clients]]
+name = "kazto-phone"
+spki_sha256 = "0000000000000000000000000000000000000000000000000000000000000002"
+
+[runtime.herdr]
+socket = "/run/toboe-herdr/herdr.sock"   # toboe-agent のホーム（0700）の外。toboe が通れる
+
+[audit]
+log_payloads = false
+retention_days = 365
+
+[sessions]
+retention_days = 30
+
+# agent と permission_mode は、`exec <agent> ...` としてシェルに入力されるため、
+# [A-Za-z0-9_-] の 1〜32 文字に限る。
+[profiles.claude]
+agent = "claude"
+workspace_roots = ["/var/lib/toboe-agent/src"]
+permission_mode = "default"   # default / plan 以外は allow_unsafe = true が必要
+stop_keys = ["ctrl+c", "ctrl+c"]
+
+[profiles.codex]
+agent = "codex"
+workspace_roots = ["/var/lib/toboe-agent/src"]

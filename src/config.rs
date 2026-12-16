@@ -1,0 +1,405 @@
+//! 設定ファイル（TOML）の読み込みと検証。設計 9章。
+//!
+//! 方針:
+//! - 未知のキーは拒否する（`deny_unknown_fields`）。セキュリティに関わる設定の綴り間違いを、
+//!   黙って無視しないため。
+//! - パスはすべて絶対パスだけを受け付ける。`~`（どのユーザーのホームか紛らわしい）と、
+//!   `..` を含むパスは拒否する。
+//! - 起動コマンドの一部になる値（`agent`、`permission_mode`）は、安全な文字だけに限る。
+//!   `exec <agent> ...` としてシェルに入力されるため、シェルの注入を設定の段階で防ぐ。
+//! - 検証の誤りは、最初の 1 件で止めずに、まとめて報告する。
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Deserializer};
+
+/// 許可要求を省略しない権限モード。これ以外は `allow_unsafe = true` が必要。
+const SAFE_PERMISSION_MODES: &[&str] = &["default", "plan"];
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read {path}: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("cannot parse config: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("invalid config:\n{}", format_problems(.0))]
+    Invalid(Vec<String>),
+}
+
+fn format_problems(problems: &[String]) -> String {
+    problems
+        .iter()
+        .map(|p| format!("  - {p}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub server: Server,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub clients: Vec<Client>,
+    pub runtime: Runtime,
+    #[serde(default)]
+    pub audit: Audit,
+    #[serde(default)]
+    pub sessions: Sessions,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, Profile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Server {
+    /// bind するアドレス（tailnet のアドレスなど）。
+    pub listen: SocketAddr,
+    /// `0.0.0.0` / `::` への bind を許す。既定は拒否（設計 5.1）。
+    #[serde(default)]
+    pub allow_unspecified_listen: bool,
+    pub tls_cert: PathBuf,
+    pub tls_key: PathBuf,
+    pub client_ca: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Limits {
+    pub max_sessions: u32,
+    pub max_prompt_bytes: u64,
+    /// セッションごとに保持するイベント数。
+    pub event_buffer: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_sessions: 8,
+            max_prompt_bytes: 256 * 1024,
+            event_buffer: 1000,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Client {
+    /// 監査ログの「誰が」に使う端末名。証明書の CN は使わない（設計 5.2）。
+    pub name: String,
+    /// クライアント証明書の公開鍵（SPKI）の SHA-256。
+    pub spki_sha256: Spki,
+}
+
+/// SPKI の SHA-256（32 バイト）。`sha256:` の接頭辞つきでも書ける。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Spki(pub [u8; 32]);
+
+impl fmt::Debug for Spki {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Spki({self})")
+    }
+}
+
+impl fmt::Display for Spki {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for Spki {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let hex = s.strip_prefix("sha256:").unwrap_or(s);
+        if hex.len() != 64 || !hex.is_ascii() {
+            return Err("must be 64 hex characters (SHA-256 of the SPKI)".into());
+        }
+        let mut out = [0u8; 32];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16)
+                .map_err(|_| "must contain only hex characters".to_string())?;
+        }
+        Ok(Spki(out))
+    }
+}
+
+impl<'de> Deserialize<'de> for Spki {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Runtime {
+    pub herdr: Herdr,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Herdr {
+    pub socket: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Audit {
+    /// プロンプトや回答の本文を監査ログに記録する。既定は記録しない（設計 5.4）。
+    pub log_payloads: bool,
+    pub retention_days: u32,
+}
+
+impl Default for Audit {
+    fn default() -> Self {
+        Self {
+            log_payloads: false,
+            retention_days: 365,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Sessions {
+    pub retention_days: u32,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self { retention_days: 30 }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    /// 起動するエージェント（`claude`、`codex` など）。
+    pub agent: String,
+    pub workspace_roots: Vec<PathBuf>,
+    /// 起動引数で明示する権限モード。
+    #[serde(default = "default_permission_mode")]
+    pub permission_mode: String,
+    /// 許可要求を省略する権限モードを許す。
+    #[serde(default)]
+    pub allow_unsafe: bool,
+    /// 正常終了を求めるときに送るキー。
+    #[serde(default = "default_stop_keys")]
+    pub stop_keys: Vec<String>,
+}
+
+fn default_permission_mode() -> String {
+    "default".into()
+}
+
+fn default_stop_keys() -> Vec<String> {
+    vec!["ctrl+c".into(), "ctrl+c".into()]
+}
+
+impl Config {
+    /// ファイルから読み込み、検証する。
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::parse(&text)
+    }
+
+    /// 文字列から読み込み、検証する。
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        let config: Config = toml::from_str(text)?;
+        let problems = config.validate();
+        if problems.is_empty() {
+            Ok(config)
+        } else {
+            Err(ConfigError::Invalid(problems))
+        }
+    }
+
+    /// 検証の誤りをすべて返す。空なら問題なし。
+    pub fn validate(&self) -> Vec<String> {
+        let mut p = Vec::new();
+
+        // server
+        let s = &self.server;
+        if s.listen.port() == 0 {
+            p.push("server.listen: port must not be 0".into());
+        }
+        if s.listen.ip().is_unspecified() && !s.allow_unspecified_listen {
+            p.push(format!(
+                "server.listen: {} binds every interface; use a tailnet address, \
+                 or set server.allow_unspecified_listen = true",
+                s.listen.ip()
+            ));
+        }
+        check_path("server.tls_cert", &s.tls_cert, &mut p);
+        check_path("server.tls_key", &s.tls_key, &mut p);
+        check_path("server.client_ca", &s.client_ca, &mut p);
+        check_path("runtime.herdr.socket", &self.runtime.herdr.socket, &mut p);
+
+        // limits
+        let l = &self.limits;
+        check_range(
+            "limits.max_sessions",
+            u64::from(l.max_sessions),
+            1,
+            1024,
+            &mut p,
+        );
+        check_range(
+            "limits.max_prompt_bytes",
+            l.max_prompt_bytes,
+            1,
+            16 * 1024 * 1024,
+            &mut p,
+        );
+        check_range(
+            "limits.event_buffer",
+            u64::from(l.event_buffer),
+            1,
+            100_000,
+            &mut p,
+        );
+        check_range(
+            "audit.retention_days",
+            u64::from(self.audit.retention_days),
+            1,
+            36_500,
+            &mut p,
+        );
+        check_range(
+            "sessions.retention_days",
+            u64::from(self.sessions.retention_days),
+            1,
+            36_500,
+            &mut p,
+        );
+
+        // clients: 許可リストが空だと、誰も接続できない
+        if self.clients.is_empty() {
+            p.push("clients: at least one [[clients]] entry is required".into());
+        }
+        let mut names = HashSet::new();
+        let mut spkis = HashSet::new();
+        for (i, c) in self.clients.iter().enumerate() {
+            let at = format!("clients[{i}]");
+            if !is_ident(&c.name, 64, |ch| {
+                ch.is_ascii_alphanumeric() || "._-".contains(ch)
+            }) {
+                p.push(format!(
+                    "{at}.name: must be 1-64 characters of [A-Za-z0-9._-]"
+                ));
+            } else if !names.insert(c.name.as_str()) {
+                p.push(format!("{at}.name: duplicate name {:?}", c.name));
+            }
+            if !spkis.insert(c.spki_sha256) {
+                p.push(format!(
+                    "{at}.spki_sha256: duplicate fingerprint (client {:?})",
+                    c.name
+                ));
+            }
+        }
+
+        // profiles
+        if self.profiles.is_empty() {
+            p.push("profiles: at least one [profiles.<name>] entry is required".into());
+        }
+        for (name, prof) in &self.profiles {
+            let at = format!("profiles.{name}");
+            if !is_ident(name, 32, is_word_char) {
+                p.push(format!(
+                    "{at}: profile name must be 1-32 characters of [A-Za-z0-9_-]"
+                ));
+            }
+            // agent と permission_mode は `exec <agent> --permission-mode <mode>` に埋め込まれる
+            if !is_ident(&prof.agent, 32, is_word_char) {
+                p.push(format!(
+                    "{at}.agent: must be 1-32 characters of [A-Za-z0-9_-]"
+                ));
+            }
+            if !is_ident(&prof.permission_mode, 32, is_word_char) {
+                p.push(format!(
+                    "{at}.permission_mode: must be 1-32 characters of [A-Za-z0-9_-]"
+                ));
+            } else if !SAFE_PERMISSION_MODES.contains(&prof.permission_mode.as_str())
+                && !prof.allow_unsafe
+            {
+                p.push(format!(
+                    "{at}.permission_mode: {:?} may skip permission prompts; \
+                     set allow_unsafe = true to allow it (safe modes: {})",
+                    prof.permission_mode,
+                    SAFE_PERMISSION_MODES.join(", ")
+                ));
+            }
+            if prof.workspace_roots.is_empty() {
+                p.push(format!(
+                    "{at}.workspace_roots: at least one root is required"
+                ));
+            }
+            for (i, root) in prof.workspace_roots.iter().enumerate() {
+                let field = format!("{at}.workspace_roots[{i}]");
+                check_path(&field, root, &mut p);
+                if root == Path::new("/") {
+                    p.push(format!("{field}: the filesystem root is not allowed"));
+                }
+            }
+            if prof.stop_keys.is_empty() {
+                p.push(format!("{at}.stop_keys: must not be empty"));
+            }
+            for (i, key) in prof.stop_keys.iter().enumerate() {
+                if key.is_empty() || key.len() > 32 || key.chars().any(char::is_control) {
+                    p.push(format!(
+                        "{at}.stop_keys[{i}]: must be 1-32 printable characters"
+                    ));
+                }
+            }
+        }
+
+        p
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+fn is_ident(s: &str, max: usize, ok: impl Fn(char) -> bool) -> bool {
+    !s.is_empty() && s.len() <= max && s.chars().all(ok)
+}
+
+fn check_range(field: &str, v: u64, min: u64, max: u64, p: &mut Vec<String>) {
+    if v < min || v > max {
+        p.push(format!("{field}: {v} is out of range ({min}..={max})"));
+    }
+}
+
+/// 絶対パスだけを受け付ける。`~` と `..` は拒否する。
+fn check_path(field: &str, path: &Path, p: &mut Vec<String>) {
+    let Some(s) = path.to_str() else {
+        p.push(format!("{field}: path must be valid UTF-8"));
+        return;
+    };
+    if s.is_empty() {
+        p.push(format!("{field}: path must not be empty"));
+    } else if s.starts_with('~') {
+        p.push(format!("{field}: {s:?} uses '~'; write an absolute path"));
+    } else if !path.is_absolute() {
+        p.push(format!("{field}: {s:?} is not an absolute path"));
+    } else if s.contains('\0') {
+        p.push(format!("{field}: path must not contain NUL"));
+    } else if path.components().any(|c| c == Component::ParentDir) {
+        p.push(format!("{field}: {s:?} must not contain '..'"));
+    }
+}

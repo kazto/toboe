@@ -1,0 +1,284 @@
+use toboe::config::{Config, ConfigError};
+
+const EXAMPLE: &str = include_str!("../config.example.toml");
+
+/// 検証に通る最小の設定。
+const MINIMAL: &str = r#"
+[server]
+listen = "100.64.0.10:8443"
+tls_cert = "/etc/toboe/server.crt"
+tls_key = "/etc/toboe/server.key"
+client_ca = "/etc/toboe/ca.crt"
+
+[[clients]]
+name = "laptop"
+spki_sha256 = "00000000000000000000000000000000000000000000000000000000000000aa"
+
+[runtime.herdr]
+socket = "/run/toboe-herdr/herdr.sock"
+
+[profiles.claude]
+agent = "claude"
+workspace_roots = ["/var/lib/toboe-agent/src"]
+"#;
+
+/// `MINIMAL` の一部を置き換える。置き換え元が見つからなければテストを失敗させる。
+fn with(from: &str, to: &str) -> String {
+    assert!(MINIMAL.contains(from), "test bug: {from:?} not in MINIMAL");
+    MINIMAL.replacen(from, to, 1)
+}
+
+fn problems(text: &str) -> Vec<String> {
+    match Config::parse(text) {
+        Err(ConfigError::Invalid(p)) => p,
+        Err(e) => panic!("expected a validation error, got: {e}"),
+        Ok(_) => panic!("expected a validation error, but the config was accepted"),
+    }
+}
+
+fn assert_rejected(text: &str, needle: &str) {
+    let p = problems(text);
+    assert!(
+        p.iter().any(|m| m.contains(needle)),
+        "no problem mentions {needle:?}: {p:#?}"
+    );
+}
+
+#[test]
+fn example_config_is_valid() {
+    let c = Config::parse(EXAMPLE).expect("config.example.toml must be valid");
+    assert_eq!(c.clients.len(), 2);
+    assert_eq!(c.profiles.len(), 2);
+}
+
+#[test]
+fn minimal_config_is_valid_and_uses_defaults() {
+    let c = Config::parse(MINIMAL).unwrap();
+    assert_eq!(c.limits.max_sessions, 8);
+    assert_eq!(c.limits.max_prompt_bytes, 262_144);
+    assert_eq!(c.limits.event_buffer, 1000);
+    assert!(!c.audit.log_payloads);
+    assert_eq!(c.audit.retention_days, 365);
+    assert_eq!(c.sessions.retention_days, 30);
+    let p = &c.profiles["claude"];
+    assert_eq!(p.permission_mode, "default");
+    assert!(!p.allow_unsafe);
+    assert_eq!(p.stop_keys, ["ctrl+c", "ctrl+c"]);
+}
+
+#[test]
+fn rejects_tilde_paths() {
+    assert_rejected(
+        &with("/etc/toboe/server.key", "~/server.key"),
+        "server.tls_key",
+    );
+    assert_rejected(
+        &with("/var/lib/toboe-agent/src", "~/src"),
+        "workspace_roots[0]",
+    );
+    assert_rejected(
+        &with("/run/toboe-herdr/herdr.sock", "~/herdr.sock"),
+        "uses '~'",
+    );
+}
+
+#[test]
+fn rejects_relative_and_parent_paths() {
+    assert_rejected(&with("/etc/toboe/ca.crt", "ca.crt"), "not an absolute path");
+    assert_rejected(&with("/etc/toboe/ca.crt", "/etc/toboe/../ca.crt"), "'..'");
+    assert_rejected(&with("/etc/toboe/ca.crt", ""), "server.client_ca");
+}
+
+#[test]
+fn rejects_filesystem_root_as_workspace_root() {
+    assert_rejected(
+        &with("\"/var/lib/toboe-agent/src\"", "\"/\""),
+        "filesystem root",
+    );
+}
+
+#[test]
+fn rejects_wildcard_listen_unless_allowed() {
+    for addr in ["0.0.0.0:8443", "[::]:8443"] {
+        assert_rejected(&with("100.64.0.10:8443", addr), "binds every interface");
+        let allowed = with(
+            "listen = \"100.64.0.10:8443\"",
+            &format!("listen = \"{addr}\"\nallow_unspecified_listen = true"),
+        );
+        Config::parse(&allowed).expect("explicitly allowed wildcard bind");
+    }
+    assert_rejected(&with("100.64.0.10:8443", "100.64.0.10:0"), "port");
+}
+
+#[test]
+fn requires_clients_and_profiles() {
+    let no_clients = MINIMAL.replace(
+        "[[clients]]\nname = \"laptop\"\nspki_sha256 = \"00000000000000000000000000000000000000000000000000000000000000aa\"\n",
+        "",
+    );
+    assert_rejected(&no_clients, "at least one [[clients]]");
+    let no_profiles = MINIMAL.split("[profiles.claude]").next().unwrap();
+    assert_rejected(no_profiles, "at least one [profiles.");
+}
+
+#[test]
+fn rejects_bad_fingerprints() {
+    for bad in ["abc", &"g".repeat(64), &"0".repeat(63), &"0".repeat(65)] {
+        let text = with(
+            "00000000000000000000000000000000000000000000000000000000000000aa",
+            bad,
+        );
+        assert!(
+            matches!(Config::parse(&text), Err(ConfigError::Parse(_))),
+            "{bad:?} must fail to parse"
+        );
+    }
+}
+
+#[test]
+fn accepts_sha256_prefix_and_uppercase() {
+    let hex = "00000000000000000000000000000000000000000000000000000000000000AA";
+    let text = with(
+        "00000000000000000000000000000000000000000000000000000000000000aa",
+        &format!("sha256:{hex}"),
+    );
+    let c = Config::parse(&text).unwrap();
+    assert!(c.clients[0].spki_sha256.to_string().ends_with("aa"));
+}
+
+#[test]
+fn rejects_duplicate_clients() {
+    let dup_name = format!(
+        "{MINIMAL}\n[[clients]]\nname = \"laptop\"\nspki_sha256 = \"{}\"\n",
+        "1".repeat(64)
+    );
+    assert_rejected(&dup_name, "duplicate name");
+    let dup_key = format!(
+        "{MINIMAL}\n[[clients]]\nname = \"phone\"\nspki_sha256 = \"{}aa\"\n",
+        "0".repeat(62)
+    );
+    assert_rejected(&dup_key, "duplicate fingerprint");
+}
+
+#[test]
+fn rejects_unsafe_names() {
+    for bad in ["", "a b", "a/b", "a\"b", "evil;rm"] {
+        assert_rejected(
+            &with("name = \"laptop\"", &format!("name = {bad:?}")),
+            "clients[0].name",
+        );
+    }
+}
+
+/// `agent` と `permission_mode` はシェルに入力するコマンドラインの一部になる。
+#[test]
+fn rejects_shell_metacharacters_in_command_fields() {
+    for bad in [
+        "claude; rm -rf ~",
+        "claude && id",
+        "$(id)",
+        "a b",
+        "`id`",
+        "a\nb",
+        "a'b",
+        "",
+    ] {
+        assert_rejected(
+            &with("agent = \"claude\"", &format!("agent = {bad:?}")),
+            ".agent",
+        );
+        let mode = format!("agent = \"claude\"\npermission_mode = {bad:?}\nallow_unsafe = true");
+        assert_rejected(&with("agent = \"claude\"", &mode), ".permission_mode");
+    }
+}
+
+#[test]
+fn unsafe_permission_modes_need_allow_unsafe() {
+    for mode in ["auto", "bypassPermissions", "acceptEdits"] {
+        let text = with(
+            "agent = \"claude\"",
+            &format!("agent = \"claude\"\npermission_mode = \"{mode}\""),
+        );
+        assert_rejected(&text, "allow_unsafe");
+        let allowed = with(
+            "agent = \"claude\"",
+            &format!("agent = \"claude\"\npermission_mode = \"{mode}\"\nallow_unsafe = true"),
+        );
+        Config::parse(&allowed).unwrap_or_else(|e| panic!("{mode} with allow_unsafe: {e}"));
+    }
+    let plan = with(
+        "agent = \"claude\"",
+        "agent = \"claude\"\npermission_mode = \"plan\"",
+    );
+    Config::parse(&plan).unwrap();
+}
+
+#[test]
+fn rejects_out_of_range_limits() {
+    for (k, v) in [
+        ("max_sessions", "0"),
+        ("max_sessions", "100000"),
+        ("max_prompt_bytes", "0"),
+        ("event_buffer", "0"),
+    ] {
+        let text = format!("{MINIMAL}\n[limits]\n{k} = {v}\n");
+        assert_rejected(&text, &format!("limits.{k}"));
+    }
+    assert_rejected(
+        &format!("{MINIMAL}\n[audit]\nretention_days = 0\n"),
+        "audit.retention_days",
+    );
+}
+
+#[test]
+fn rejects_bad_stop_keys() {
+    assert_rejected(
+        &with("agent = \"claude\"", "agent = \"claude\"\nstop_keys = []"),
+        "stop_keys",
+    );
+    assert_rejected(
+        &with(
+            "agent = \"claude\"",
+            "agent = \"claude\"\nstop_keys = [\"\"]",
+        ),
+        "stop_keys[0]",
+    );
+}
+
+/// 綴り間違いを黙って無視しない。
+#[test]
+fn rejects_unknown_keys() {
+    for text in [
+        with("[runtime.herdr]", "[surprise]\nx = 1\n\n[runtime.herdr]"),
+        with(
+            "client_ca = \"/etc/toboe/ca.crt\"",
+            "client_ca = \"/etc/toboe/ca.crt\"\nallow_unspecfied_listen = true",
+        ),
+        with(
+            "agent = \"claude\"",
+            "agent = \"claude\"\nallow_unsafee = true",
+        ),
+        format!("{MINIMAL}\n[audit]\nlog_payload = true\n"),
+    ] {
+        assert!(
+            matches!(Config::parse(&text), Err(ConfigError::Parse(_))),
+            "unknown key must be rejected:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn reports_all_problems_at_once() {
+    let text = with("/etc/toboe/server.key", "~/k")
+        .replace("/etc/toboe/ca.crt", "ca.crt")
+        .replace("agent = \"claude\"", "agent = \"x y\"");
+    let p = problems(&text);
+    assert!(p.len() >= 3, "{p:#?}");
+}
+
+#[test]
+fn missing_file_is_a_read_error() {
+    let err = Config::load(std::path::Path::new("/nonexistent/toboe.toml")).unwrap_err();
+    assert!(matches!(err, ConfigError::Read { .. }), "{err}");
+    assert!(err.to_string().contains("/nonexistent/toboe.toml"));
+}

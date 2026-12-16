@@ -11,9 +11,10 @@ Type=simple
 User=toboe
 Group=toboe
 UMask=0077
-# TODO: サブコマンドと引数は実装（#1）に合わせる
-ExecStart=/usr/bin/toboe --config /etc/toboe/config.toml
 ExecStartPre=/usr/lib/toboe/toboe-check-perms gateway
+# 設定の誤り（`~`、0.0.0.0 への bind、未知のキーなど）は、起動前に分かる
+ExecStartPre=/usr/bin/toboe --config /etc/toboe/config.toml --check-config
+ExecStart=/usr/bin/toboe --config /etc/toboe/config.toml
 # 許可リストの再読み込み（設計 5.2）
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure

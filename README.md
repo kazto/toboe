@@ -2,10 +2,11 @@
 
 リモートマシン上で動く AI コーディングエージェント（Claude Code、Codex など）を、HTTP 経由で操作するためのゲートウェイです。
 
-- 状態: **設計中**（実装はまだありません）
+- 状態: **設計中**（設定ファイルの読み込みと検証だけを実装済み。サーバはまだ動きません）
 - 設計: [docs/design.md](docs/design.md)
 - herdr の調査メモ: [docs/herdr-api-notes.md](docs/herdr-api-notes.md)
 - デプロイ手順（ユーザー分離と権限）: [docs/deployment.md](docs/deployment.md)
+- 開発手順（ビルド、テスト、ログの方針）: [docs/development.md](docs/development.md)
 
 ## セキュリティ上の注意
 

@@ -86,4 +86,4 @@ toboe 本体を実装したら（#1）、同じ検査を起動時にコードで
 
 - 検証済み：unit の構文（`systemd-analyze verify`）、`sysusers.d` / `tmpfiles.d` の解釈、検査スクリプトの動作、`toboe` と `toboe-agent` を別ユーザーにした権限（ユーザー名前空間の中で、herdr を実際に動かして確認）
 - **未検証：実際の systemd での起動**。root 権限が必要なため、まだ動かしていない。`ExecStartPre=+` / `ExecStartPost=+` の動作、`ProtectSystem=full` が herdr とエージェントの動作に影響しないか（書き込み先は `/var/lib/toboe-agent` と `/run/toboe-herdr` のみ）、`tailscaled.service` の名前などを、実機で確認すること
-- `toboe` のコマンドライン（`ExecStart=`）は仮置き（#1 で確定）
+- `toboe` のコマンドラインは `toboe --config <path> [--check-config]`（#1 で確定）。サーバ本体は未実装で、`ExecStart=` のプロセスは「not implemented yet」で終了する
