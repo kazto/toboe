@@ -181,6 +181,15 @@ impl<'de> Deserialize<'de> for Spki {
 #[serde(deny_unknown_fields)]
 pub struct Runtime {
     pub herdr: Herdr,
+    /// ACP のホスト（`toboe acp-host`）。`backend = "acp"` のプロファイルがあるときだけ要る。
+    #[serde(default)]
+    pub acp: Option<AcpHost>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpHost {
+    pub socket: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,6 +257,20 @@ pub struct Profile {
     /// 権限を永続的に広げる選択肢（claude の「今後は許可」など）を、送れなくするため（設計 6.4）。
     #[serde(default = "default_answer_keys")]
     pub answer_keys: Vec<String>,
+    /// 実行基盤。既定は `herdr`。`acp` は、ACP のアダプタを `toboe acp-host` で動かす（設計 7 章）。
+    #[serde(default)]
+    pub backend: ProfileBackend,
+    /// `backend = "acp"` のとき、起動するアダプタ（絶対パスの実行ファイルと、その引数）。
+    /// ホストの `--allow` に、同じ実行ファイルが要る。
+    #[serde(default)]
+    pub acp_command: Vec<String>,
+    /// アダプタが `session/request_permission` を送ることを、確かめた（`true` が必要）。
+    /// 送らずに自動承認するアダプタがある（設計 7.1）ので、確かめずには使えない。
+    #[serde(default)]
+    pub acp_verified: bool,
+    /// ACP の問い合わせで、回答に使える選択肢の種類。`allow_always` は権限を永続的に広げる。
+    #[serde(default = "default_answer_kinds")]
+    pub answer_kinds: Vec<String>,
     /// このプロファイルで同時に動かせるセッション数。省略すると、全体の上限だけ。
     #[serde(default)]
     pub max_sessions: Option<u32>,
@@ -259,6 +282,18 @@ fn default_bind_timeout_secs() -> u32 {
 
 fn default_permission_mode() -> String {
     "default".into()
+}
+
+fn default_answer_kinds() -> Vec<String> {
+    ["allow_once", "reject_once"].map(String::from).to_vec()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileBackend {
+    #[default]
+    Herdr,
+    Acp,
 }
 
 fn default_answer_keys() -> Vec<String> {
@@ -472,6 +507,30 @@ impl Config {
             }
             if !(1..=300).contains(&prof.stop_grace_secs) {
                 p.push(format!("{at}.stop_grace_secs: must be between 1 and 300"));
+            }
+            for k in &prof.answer_kinds {
+                if !crate::acp::OPTION_KINDS.contains(&k.as_str()) {
+                    p.push(format!("{at}.answer_kinds: unknown kind {k:?}"));
+                }
+            }
+            if prof.backend == ProfileBackend::Acp {
+                if prof.acp_command.is_empty() || !prof.acp_command[0].starts_with('/') {
+                    p.push(format!(
+                        "{at}.acp_command: the first element must be an absolute path of the adapter"
+                    ));
+                }
+                if self.runtime.acp.is_none() {
+                    p.push(format!(
+                        "{at}: backend = \"acp\" needs [runtime.acp] socket = ..."
+                    ));
+                }
+                if !prof.acp_verified {
+                    p.push(format!(
+                        "{at}.acp_verified: set to true after checking that the adapter sends session/request_permission (some adapters approve tool calls without asking; see docs/design.md 7.1)"
+                    ));
+                }
+            } else if !prof.acp_command.is_empty() {
+                p.push(format!("{at}.acp_command: only for backend = \"acp\""));
             }
             for (i, key) in prof.answer_keys.iter().enumerate() {
                 if key.is_empty() || key.len() > 32 || key.chars().any(char::is_control) {

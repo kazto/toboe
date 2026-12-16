@@ -42,6 +42,9 @@ struct Fake {
     answers: Mutex<Vec<Vec<String>>>,
     force_stale: Mutex<bool>,
     answer_fails: Mutex<bool>,
+    /// 構造化された選択肢（ACP の許可要求）と、`option_id` での回答の記録。
+    options: Mutex<Vec<toboe::runtime::ChoiceOption>>,
+    option_answers: Mutex<Vec<String>>,
 }
 
 impl Fake {
@@ -120,8 +123,12 @@ impl Runtime for Fake {
         {
             return Err(RuntimeError::InquiryStale);
         }
-        let Answer::Keys(keys) = answer else {
-            unreachable!()
+        let keys = match answer {
+            Answer::Keys(keys) => keys,
+            Answer::OptionId(o) => {
+                self.option_answers.lock().unwrap().push(o.clone());
+                return Ok(());
+            }
         };
         self.answers
             .lock()
@@ -149,7 +156,11 @@ impl Runtime for Fake {
             }
         };
         let hash = toboe::runtime::herdr::screen_hash(&text);
-        Ok(Snapshot { text, hash })
+        Ok(Snapshot {
+            text,
+            hash,
+            options: self.options.lock().unwrap().clone(),
+        })
     }
     async fn stop(
         &self,
@@ -2684,4 +2695,169 @@ async fn an_operation_that_ran_after_a_disconnect_is_still_audited() {
             assert_eq!(a.fake.prompts.lock().unwrap().len(), 1);
         }
     }
+}
+
+// ---- ACP の問い合わせ（#22） ----
+
+fn acp_app() -> App {
+    app(r#"
+[runtime.acp]
+socket = "/run/toboe-acp/acp.sock"
+[profiles.gemini]
+agent = "gemini"
+backend = "acp"
+acp_command = ["/usr/bin/gemini", "--acp"]
+acp_verified = true
+workspace_roots = ["/tmp"]
+"#)
+}
+
+fn set_options(a: &App) {
+    use toboe::runtime::ChoiceOption;
+    *a.fake.options.lock().unwrap() = [
+        ("allow", "Allow once", "allow_once"),
+        ("always", "Always allow", "allow_always"),
+        ("deny", "Reject", "reject_once"),
+    ]
+    .map(|(id, name, kind)| ChoiceOption {
+        id: id.into(),
+        name: name.into(),
+        kind: kind.into(),
+    })
+    .to_vec();
+}
+
+#[tokio::test]
+async fn an_acp_profile_starts_the_adapter_from_its_command_through_the_acp_backend() {
+    let a = acp_app();
+    let (st, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"gemini","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(spec.backend, toboe::runtime::Backend::Acp);
+    assert_eq!(spec.agent, "/usr/bin/gemini");
+    assert_eq!(spec.args, ["--acp"]);
+    // herdr のプロファイルは、これまでどおり
+    a.create().await;
+    let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(spec.backend, toboe::runtime::Backend::Herdr);
+    assert_eq!(spec.agent, "claude");
+}
+
+#[tokio::test]
+async fn inquiries_carry_the_options_and_are_answered_by_option_id() {
+    let a = acp_app();
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    *a.fake.screen.lock().unwrap() = "Permission requested (request 7)".into();
+    set_options(&a);
+    let mut s = a.sse(&id, None).await.unwrap();
+    s.catch_up().await;
+    let list = inquiries(&a, &id).await;
+    assert_eq!(list.len(), 1);
+    assert_eq!(
+        list[0]["options"][0],
+        json!({"id":"allow","name":"Allow once","kind":"allow_once"})
+    );
+    assert_eq!(list[0]["options"].as_array().unwrap().len(), 3);
+    let e = s.until("inquiry", |e| e.event == "inquiry").await;
+    assert_eq!(e.data["options"].as_array().unwrap().len(), 3, "{}", e.data);
+    let q = list[0]["id"].as_str().unwrap().to_string();
+
+    let (st, v) = answer(&a, &id, &q, r#"{"option_id":"allow"}"#).await;
+    assert_eq!(
+        (st, v["accepted"].clone()),
+        (StatusCode::OK, json!(true)),
+        "{v}"
+    );
+    assert_eq!(a.fake.option_answers.lock().unwrap().as_slice(), ["allow"]);
+    assert!(
+        a.fake.answers.lock().unwrap().is_empty(),
+        "no keys were sent"
+    );
+}
+
+#[tokio::test]
+async fn options_that_widen_permissions_or_do_not_exist_are_refused_before_anything_changes() {
+    let a = acp_app();
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    set_options(&a);
+    let q = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // `allow_always` は、既定では許可されない
+    let (st, v) = answer(&a, &id, &q, r#"{"option_id":"always"}"#).await;
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::FORBIDDEN, "option_not_allowed")
+    );
+    // 選択肢にない
+    let (st, v) = answer(&a, &id, &q, r#"{"option_id":"nope"}"#).await;
+    assert_eq!((st, code(&v)), (StatusCode::BAD_REQUEST, "invalid_option"));
+    assert!(a.fake.option_answers.lock().unwrap().is_empty());
+    // 問い合わせは、まだ `open`
+    assert_eq!(inquiries(&a, &id).await.len(), 1);
+    let (st, _) = answer(&a, &id, &q, r#"{"option_id":"deny"}"#).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_allowed_option_kinds_come_from_the_profile() {
+    let a = app_with("", "answer_kinds = [\"allow_always\"]");
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    set_options(&a);
+    let q = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, v) = answer(&a, &id, &q, r#"{"option_id":"allow"}"#).await;
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::FORBIDDEN, "option_not_allowed")
+    );
+    let (st, _) = answer(&a, &id, &q, r#"{"option_id":"always"}"#).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_answer_needs_exactly_one_of_keys_and_option_id() {
+    let a = acp_app();
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    set_options(&a);
+    let q = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for body in [
+        r#"{}"#,
+        r#"{"option_id":""}"#,
+        r#"{"keys":["1"],"option_id":"allow"}"#,
+    ] {
+        let (st, _) = answer(&a, &id, &q, body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert!(a.fake.option_answers.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_option_answer_to_a_screen_runtime_has_no_such_option() {
+    let a = app("");
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    let q = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // 画面を読む実行基盤には、選択肢がない
+    let (st, v) = answer(&a, &id, &q, r#"{"option_id":"allow"}"#).await;
+    assert_eq!((st, code(&v)), (StatusCode::BAD_REQUEST, "invalid_option"));
 }

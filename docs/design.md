@@ -347,20 +347,20 @@ herdr の `blocked` 状態で「エージェントが返答を待っている」
 - 記録を消すときは、問い合わせ、ロック、イベントのバッファ（閉じた印）も忘れる
 - `exited` になったら、イベントのバッファ（セッションごと）と問い合わせは、その場で解放する（6.4、8.5）。横断のバッファには、`exit` イベントまで残り、容量の上限で押し出される
 
-## 7. 将来の実行基盤：ACP
+## 7. ACP の実行基盤
 
-ACP（Agent Client Protocol）は、エディタとコーディングエージェントの間をつなぐ、stdio 上の JSON-RPC プロトコルです。
+ACP（Agent Client Protocol）は、エディタとコーディングエージェントの間をつなぐ、stdio 上の JSON-RPC プロトコルです。toboe は、herdr のほかに、ACP で動くエージェントを扱えます（#22。**偽のアダプタでの検証のみ。実際のアダプタは未検証**）。
 
 - 指示は `session/prompt`、進捗は `session/update` で届く
 - 許可要求は `session/request_permission` として選択肢付きで届くため、画面を読まずに問い合わせを扱える
-- 会話の再開は、エージェントが対応していれば `session/load` で行える
+- 会話の再開は、エージェントが対応していれば `session/load` で行える（未実装）
 
 注意点：
 
 - アダプタによって実装に差がある（7.1）
-- エージェントのプロセスが toboe（または別のホストプロセス）の子になるため、herdr ほど簡単にはプロセスを生かし続けられない（7.3）
+- エージェントのプロセスが toboe の子になると、toboe の再起動で失われる。そのため、`toboe acp-host` が持つ（7.3）
 
-### 7.1 調査結果（2026-12-16。実装はしていない）
+### 7.1 調査結果（2026-12-16）
 
 出典は検索結果の抜粋で、仕様の本文は確認していない。実装する前に、一次資料（<https://agentclientprotocol.com>）で、そのときの版を確かめる。
 
@@ -370,7 +370,7 @@ ACP（Agent Client Protocol）は、エディタとコーディングエージ�
 - **アダプタ**: Gemini CLI は ACP をネイティブに話す（フラグは版により `--experimental-acp` または `--acp`）。Claude Code と Codex は、変換するアダプタ（`@agentclientprotocol/claude-agent-acp`、`@agentclientprotocol/codex-acp` など。名前は版で変わる）が要る。名前・フラグは、実装時に確かめる
 - 失敗した許可要求の応答は、Copilot CLI では、ユーザーの拒否として記録される（[#5514](https://github.com/github/copilot-cli/issues/5514)）。toboe 側の障害（再接続中など）で応答できないときは、エラーではなく `cancelled` で答える
 
-### 7.2 `AcpRuntime` の設計案
+### 7.2 `AcpRuntime` の設計（実装は 7.4。差分は 7.4 が優先）
 
 - `Runtime` trait を、そのまま実装する。`start` はアダプタを子プロセスとして起動し（`initialize` → `session/new`、`cwd` と環境変数はプロファイルから）、`prompt` は `session/prompt`、`stop` は `session/cancel` のあとにプロセスを終える
 - 状態：`working`（`session/prompt` の応答待ち）、`blocked`（許可要求が保留中）、`idle`（それ以外）。herdr のような画面の推定ではなく、**プロトコルから正確に決まる**
@@ -380,19 +380,51 @@ ACP（Agent Client Protocol）は、エディタとコーディングエージ�
 
 ### 7.3 プロセスを生かし続ける方法
 
-アダプタは、stdio の子プロセスなので、親（toboe）が死ぬと、標準入出力が切れる。選択肢：
+アダプタは stdio の子プロセスなので、親が死ぬと標準入出力が切れる。選択肢は 3 つあった。
 
-1. **toboe の子にする**（最も簡単）: toboe を再起動すると、セッションは失われる（`lost`）。短い作業向き。`session/load` に対応するアダプタなら、再起動後に会話を復元できるが、実行中の作業は止まる
-2. **ホストプロセスを分ける**（推奨案）: `toboe acp-host` のような小さな常駐プロセスが、アダプタを子として持ち、Unix ソケットで toboe とつなぐ。toboe が再起動しても、ホストとアダプタは生き続ける。herdr と同じ構造（ユーザー分離とソケットの権限は 5.5 に従う）。systemd のユニットが 1 つ増える
-3. **herdr の pane の中でアダプタを動かす**: herdr のプロセスの生存の仕組みを借りられるが、stdio が pane の端末になるので、JSON-RPC には向かない（採らない）
+1. toboe の子にする：toboe の再起動で、セッションが失われる
+2. **ホストプロセスを分ける（採用）**：`toboe acp-host` が、アダプタを子として持ち、Unix ソケットで toboe とつなぐ。toboe を再起動しても、ホストとアダプタは生き続ける
+3. herdr の pane の中で動かす：stdio が端末になるので、JSON-RPC に向かない（採らない）
 
-実装するなら、2 を採る。1 は、最初の実装として許容する（`lost` の扱いは、#6 の仕組みに合う）。
+### 7.4 実装（#22）
 
-### 7.4 実装する前に決めること
+**構成**: `toboe`（`AcpRuntime`、`src/acp/client.rs`）→ Unix ソケット（改行区切りの JSON）→ `toboe acp-host`（`src/acp/host.rs`）→ アダプタ（stdio）。`RouterRuntime`（`src/runtime/router.rs`）が、プロファイルの `backend`（`herdr` または `acp`）で、herdr と `AcpRuntime` に振り分ける。`[runtime.acp]` がなければ、ACP は使えない（`501`）。一覧は両方に聞き、片方が応答しなければ失敗する（応答しなかった側のセッションを、終了と誤って扱わないため）。
 
-- 実際に使うアダプタ（claude、codex、gemini のどれか）。アダプタが決まれば、7.1 の「許可要求が来ること」の確認を、そのアダプタで行える（認証情報が要る）
-- 7.3 の 1 と 2 のどちらにするか
-- `inquiry` の形を、画面の問い合わせ（`screen`）と、構造化した問い合わせ（`details`）で、どう両立させるか（API の `GET .../inquiries` に、`options` を足す）
+**ホスト**:
+
+- 起動してよい実行ファイルは、`--allow`（絶対パス）で列挙したものだけ。それ以外は、toboe の設定が誤っていても起動しない（`not_allowed`）
+- ソケットは `0660`（`--mode`。others に権限を与える値は拒否）。デプロイでは、setgid の `/run/toboe-acp` に作り、グループが `toboe` になる（`docs/deployment.md`）
+- `start`：子を起動 → `initialize`（`protocolVersion: 1`） → `session/new`（`cwd` は絶対パス、`mcpServers: []`）。各 30 秒で諦め、失敗したら子を殺して何も残さない
+- 状態は、プロトコルから正確に決まる：`working`（`session/prompt` の応答待ち）、`blocked`（許可要求が保留中）、`idle`
+- `blocked` のあいだの `prompt` は、`409 agent_blocked`
+- 許可要求以外の、アダプタからのリクエスト（ファイル読み書き、端末など）は、`-32601` で断る。toboe は、`fs` と `terminal` の機能を宣言しない
+- 画面（`screen`）は、保留中の許可要求を文章にしたもの（JSON-RPC の ID、ツールの題名・種類・入力（2000 文字まで）、選択肢）。保留がなければ、出力の末尾（32 KiB まで。メモリにだけ持つ）
+- `stop`：`graceful` は、保留中の許可要求に `cancelled` で答え、`session/cancel` を送り、標準入力を閉じて、終了を待つ。待っても終わらなければ `still_present`（`force` で `kill`）
+
+**問い合わせと回答**:
+
+- 許可要求は、問い合わせになる。画面と同じ `screen` に加えて、`options`（`id`、`name`、`kind`）を持つ。`inquiry` イベントにも入る
+- 古さの検出は、画面のハッシュで行う。**JSON-RPC の ID が画面に入っているので、同じ内容の許可要求が続いても、別の問い合わせになる**。ホストは、回答のときにハッシュを照合する（`inquiry_stale`）
+- 回答は `{ "option_id": "..." }`（`keys` とは、どちらか 1 つ。両方・どちらもなければ `400`）。選択肢にない ID は `400 invalid_option`
+- **許可する `kind` は、プロファイルの `answer_kinds`（既定は `allow_once` と `reject_once`）**。それ以外は `403 option_not_allowed`。`allow_always` は権限を永続的に広げるため。検査は、問い合わせの状態を変える前に行う
+- ACP のセッションへの `keys` と、`keys` での回答は、`501 not_supported`
+- `toboe ctl answer <id> latest --option <option-id>`
+
+**安全の前提**（7.1）：`backend = "acp"` のプロファイルは、`acp_verified = true` がないと、設定を読み込めない。そのアダプタで、許可要求が実際に届くことを確かめた、という宣言。起動するのは `acp_command`（絶対パス）で、API からは変えられない。
+
+**制限**:
+
+- ホストを再起動すると、セッションは失われる（`lost` ではなく、ホストの一覧から消える）。toboe の再起動では、失われない（テストあり）
+- アダプタの子孫のプロセスは、アダプタが終わっても残りうる（プロセスグループでは殺さない）
+- 保留できる許可要求は、1 つだけ。出力はメモリだけで、ホストの再起動で消える
+- `session/load`（会話の復元）、ファイル・端末の機能、複数セッションを持つアダプタは、未対応
+- **実際のアダプタ（gemini、claude、codex）では、確かめていない**。偽のアダプタ（`tests/fixtures/fake_acp_agent.py`）での検証のみ。認証情報が要るため
+
+### 7.5 決めたこと
+
+- アダプタは、プロファイルごとに設定する（`acp_command`）。固定しない
+- プロセスの寿命は、7.3 の 2
+- 画面の問い合わせと構造化した問い合わせは、同じ `inquiry` に `options` を足して両立させた
 
 ## 8. API
 
@@ -549,7 +581,7 @@ Content-Type: application/json
 - 問い合わせが `open` でなければ `409 inquiry_not_open`、画面が変わっていれば `409 inquiry_stale` を返す（6.4）
 - `POST /v1/sessions/{id}/keys` も同じ `keys` の形式を使う
 
-ACP バックエンドを追加した場合は、`{ "option_id": "allow_once" }` のように選択肢 ID で回答できるようにする。
+ACP のセッションは、`{ "option_id": "allow" }` のように、問い合わせの `options` にある ID で回答する（`keys` とは、どちらか 1 つ。7.4）。許可していない `kind` は `403 option_not_allowed`、選択肢にない ID は `400 invalid_option`、キーは `501 not_supported`。
 
 ### 8.7 エラー
 
@@ -620,7 +652,7 @@ workspace_roots = ["/var/lib/toboe-agent/src"]
 クライアントの形（#21）：
 
 - **CLI を、toboe 自身に同梱する**: `toboe ctl [--url ..] [--cert ..] [--key ..] [--ca ..] <command>`（環境変数 `TOBOE_URL`、`TOBOE_CERT`、`TOBOE_KEY`、`TOBOE_CA` も使える）。HTTPS + mTLS で API を呼ぶ。サーバの証明書は、`--ca` で与えた CA で検証する。`http://` は断る
-- コマンド：`profiles`、`ls`、`start <profile> <workspace> [--name]`、`show`、`prompt <id> <text|->`、`screen`、`inquiries`、`answer <id> <inquiry-id|latest> <key>...`、`keys`、`stop`、`events [<id>]`。`--json` で、応答をそのまま出す
+- コマンド：`profiles`、`ls`、`start <profile> <workspace> [--name]`、`show`、`prompt <id> <text|->`、`screen`、`inquiries`、`answer <id> <inquiry-id|latest> <key>...|--option <id>`、`keys`、`stop`、`events [<id>]`。`--json` で、応答をそのまま出す
 - `start` と `prompt` には、操作ごとに新しい `Idempotency-Key` を付ける（8.3）。再送しても、二重に実行されない
 - `events` は、切れたら、最後の ID（`Last-Event-ID`）から、つなぎ直す（`--no-reconnect` で止める）。1 つのセッションを見ているときは、`exit` で終わる。`inquiry` イベントが来たら、`toboe ctl answer <id> latest 1` のように答える
 - 画面・問い合わせ・イベントの内容は、標準出力に出すだけで、ファイルにもログにも書かない。秘密鍵は、読むだけ

@@ -424,3 +424,65 @@ fn client_permissions_are_parsed_and_validated() {
         "only an operator",
     );
 }
+
+const ACP_PROFILE: &str = r#"
+[runtime.acp]
+socket = "/run/toboe-acp/acp.sock"
+[profiles.gemini]
+agent = "gemini"
+backend = "acp"
+acp_command = ["/usr/bin/gemini", "--acp"]
+acp_verified = true
+workspace_roots = ["/srv/src"]
+"#;
+
+#[test]
+fn an_acp_profile_needs_a_command_a_host_and_the_verified_flag() {
+    use toboe::config::ProfileBackend;
+    let ok = format!("{MINIMAL}{ACP_PROFILE}");
+    let c = Config::parse(&ok).unwrap();
+    assert_eq!(c.profiles["gemini"].backend, ProfileBackend::Acp);
+    assert_eq!(c.profiles["claude"].backend, ProfileBackend::Herdr);
+    // 許可する選択肢の既定は、権限を広げないもの
+    assert_eq!(
+        c.profiles["gemini"].answer_kinds,
+        ["allow_once", "reject_once"]
+    );
+    assert_rejected(
+        &ok.replace("acp_verified = true", "acp_verified = false"),
+        "acp_verified",
+    );
+    assert_rejected(&ok.replace("acp_verified = true\n", ""), "acp_verified");
+    assert_rejected(
+        &ok.replace("[runtime.acp]\nsocket = \"/run/toboe-acp/acp.sock\"\n", ""),
+        "[runtime.acp]",
+    );
+    assert_rejected(
+        &ok.replace("\"/usr/bin/gemini\"", "\"gemini\""),
+        "absolute path",
+    );
+    assert_rejected(
+        &ok.replace("acp_command = [\"/usr/bin/gemini\", \"--acp\"]\n", ""),
+        "acp_command",
+    );
+    // herdr のプロファイルに、acp_command は書けない
+    assert_rejected(
+        &format!("{MINIMAL}acp_command = [\"/bin/x\"]\n"),
+        "only for backend",
+    );
+}
+
+#[test]
+fn answer_kinds_are_validated() {
+    let ok = format!("{MINIMAL}answer_kinds = [\"allow_once\", \"allow_always\"]\n");
+    assert_eq!(
+        Config::parse(&ok).unwrap().profiles["claude"]
+            .answer_kinds
+            .len(),
+        2
+    );
+    assert_rejected(
+        &format!("{MINIMAL}answer_kinds = [\"allow\"]\n"),
+        "answer_kinds",
+    );
+}

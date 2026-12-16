@@ -6,6 +6,7 @@ use toboe::config::Config;
 const USAGE: &str = "\
 usage: toboe --config <path> [--check-config]
        toboe cert <issue|fingerprint|revoke> ...
+       toboe acp-host --socket <path> --allow <adapter> ...   (runs ACP adapters; see docs/design.md 7)
        toboe ctl [options] <command> ...            (the client; run `toboe ctl` for help)
 
   --config <path>   path of the config file (TOML)
@@ -45,6 +46,60 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args { config, check_only })
 }
 
+const ACP_HOST_USAGE: &str = "\
+usage: toboe acp-host --socket <path> --allow <adapter> [--allow <adapter>]... [--mode <octal>]
+
+  --socket <path>   Unix socket to listen on (an existing socket file is replaced)
+  --allow <path>    absolute path of an adapter that may be started (required, repeatable)
+  --mode <octal>    permissions of the socket (default 660)
+";
+
+/// `toboe acp-host`: ACP のアダプタを持つ常駐プロセス（設計 7 章）。
+async fn acp_host(args: &[String]) -> Result<(), String> {
+    let (mut socket, mut allow, mut mode) = (None, Vec::new(), 0o660u32);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().ok_or(format!("{a} needs a value"));
+        match a.as_str() {
+            "--socket" => socket = Some(PathBuf::from(value()?)),
+            "--allow" => {
+                let p = PathBuf::from(value()?);
+                if !p.is_absolute() {
+                    return Err("--allow needs an absolute path".into());
+                }
+                allow.push(p);
+            }
+            "--mode" => {
+                mode = u32::from_str_radix(value()?, 8).map_err(|_| "--mode must be octal")?;
+                if mode & !0o770 != 0 {
+                    return Err("--mode must not give anything to others".into());
+                }
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    let socket = socket.ok_or("--socket is required")?;
+    if allow.is_empty() {
+        return Err("at least one --allow is required".into());
+    }
+    toboe::logging::init();
+    let listener = toboe::acp::host::bind(&socket, mode)
+        .map_err(|e| format!("cannot listen on {}: {e}", socket.display()))?;
+    tracing::info!(socket = %socket.display(), adapters = allow.len(), "acp host listening");
+    let host = toboe::acp::host::Host::new(toboe::acp::host::HostConfig { allow });
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| e.to_string())?;
+    host.serve(listener, async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    })
+    .await;
+    let _ = std::fs::remove_file(&socket);
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     // `toboe cert ...`: 証明書の発行と許可リストの編集（サーバは起動しない）
@@ -61,6 +116,15 @@ async fn main() -> ExitCode {
                 if matches!(e, toboe::ctl::CtlError::Usage(_)) {
                     eprintln!("(toboe ctl --help shows the usage)");
                 }
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if argv.first().map(String::as_str) == Some("acp-host") {
+        return match acp_host(&argv[1..]).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("toboe acp-host: {e}\n\n{ACP_HOST_USAGE}");
                 ExitCode::FAILURE
             }
         };

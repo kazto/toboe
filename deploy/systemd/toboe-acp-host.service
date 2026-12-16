@@ -1,0 +1,31 @@
+[Unit]
+Description=toboe ACP host (keeps the ACP adapters of coding agents alive across toboe restarts)
+Documentation=https://github.com/kazto/toboe/blob/main/docs/deployment.md
+After=network.target
+
+[Service]
+Type=simple
+User=toboe-agent
+Group=toboe-agent
+UMask=0077
+WorkingDirectory=/var/lib/toboe-agent
+Environment=HOME=/var/lib/toboe-agent
+ExecStartPre=+/usr/bin/systemd-tmpfiles --create /usr/lib/tmpfiles.d/toboe.conf
+# 起動してよいアダプタは --allow で、絶対パスで列挙する（これ以外は、toboe からも起動できない）。
+# 使うアダプタに合わせて、drop-in（systemctl edit）で書き換える。
+ExecStart=/usr/bin/toboe acp-host --socket /run/toboe-acp/acp.sock --mode 660 --allow /usr/bin/gemini
+# ソケットは、setgid の /run/toboe-acp（グループ toboe）に作られるので、toboe が接続できる
+Restart=on-failure
+RestartSec=2
+# toboe を再起動しても、ホストとアダプタは動き続ける（toboe.service からは、依存しない）
+KillMode=control-group
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -101,7 +101,23 @@ pub enum AnswerError {
     NotOpen,
     /// 送る直前に、画面が変わっていた。
     Stale,
+    /// 選択肢に、その ID がない。
+    InvalidOption,
+    /// 選択肢の種類（`kind`）が、プロファイルで許可されていない。
+    OptionNotAllowed,
     Runtime(RuntimeError),
+}
+
+/// 回答の中身。
+#[derive(Debug)]
+pub enum Reply {
+    /// キー入力（画面を読む実行基盤）。呼び出し側が、許可したキーかを確かめておく。
+    Keys(Vec<Key>),
+    /// 選択肢での回答（ACP）。`allowed_kinds` にない種類は、断る。
+    Option {
+        id: String,
+        allowed_kinds: Vec<String>,
+    },
 }
 
 /// `begin_stop` の結果。
@@ -500,8 +516,14 @@ impl Sessions {
     }
 
     /// 新しい問い合わせを作って、知らせる。古い終わったものは、捨てる。
-    fn open_inquiry(&self, id: &SessionId, screen: String, hash: [u8; 32]) {
-        let rec = InquiryRec::new(screen, hash);
+    fn open_inquiry(
+        &self,
+        id: &SessionId,
+        screen: String,
+        hash: [u8; 32],
+        options: Vec<crate::runtime::ChoiceOption>,
+    ) {
+        let rec = InquiryRec::new(screen, hash, options);
         let mut map = self.inquiries.lock().expect("not poisoned");
         let list = map.entry(id.clone()).or_default();
         self.hub.publish(
@@ -512,6 +534,7 @@ impl Sessions {
                 "inquiry_id": rec.id,
                 "screen": rec.screen,
                 "screen_hash": crate::inquiries::hex(&rec.hash),
+                "options": rec.options,
             })
             .to_string(),
         );
@@ -561,7 +584,7 @@ impl Sessions {
             Some(h) if h == snap.hash => {}
             Some(_) => {
                 self.close_open_inquiries(id);
-                self.open_inquiry(id, snap.text, snap.hash);
+                self.open_inquiry(id, snap.text, snap.hash, snap.options);
             }
             None => {
                 // 回答した直後は、同じ画面から作り直さない（エージェントが動き出すのを待つ）
@@ -578,7 +601,7 @@ impl Sessions {
                         })
                     });
                 if !just_answered {
-                    self.open_inquiry(id, snap.text, snap.hash);
+                    self.open_inquiry(id, snap.text, snap.hash, snap.options);
                 }
             }
         }
@@ -622,7 +645,7 @@ impl Sessions {
         &self,
         id: &SessionId,
         inquiry_id: &str,
-        keys: Vec<Key>,
+        reply: Reply,
     ) -> Result<(), AnswerError> {
         let lock = self.lock_for(id);
         // 同じセッションへの回答は、1 つずつ。2 台から同時に答えても、送られるのは 1 つだけ
@@ -638,20 +661,36 @@ impl Sessions {
             if q.status != InquiryStatus::Open {
                 return Err(AnswerError::NotOpen);
             }
+            // 選択肢での回答は、状態を変える前に、ID と種類を確かめる
+            if let Reply::Option {
+                id: opt,
+                allowed_kinds,
+            } = &reply
+            {
+                let found = q
+                    .options
+                    .iter()
+                    .find(|o| o.id == *opt)
+                    .ok_or(AnswerError::InvalidOption)?;
+                if !allowed_kinds.contains(&found.kind) {
+                    return Err(AnswerError::OptionNotAllowed);
+                }
+            }
             // 先に `answered` にする（compare-and-set）。送るのは、そのあと
             q.status = InquiryStatus::Answered;
             q.answered_at = Some(std::time::Instant::now());
             q.hash
+        };
+        let answer = match reply {
+            Reply::Keys(keys) => crate::runtime::Answer::Keys(keys),
+            Reply::Option { id, .. } => crate::runtime::Answer::OptionId(id),
         };
         let inquiry = crate::runtime::Inquiry {
             id: inquiry_id.to_string(),
             screen_hash: hash,
         };
         let handle = RuntimeHandle::new(id.clone());
-        let result = self
-            .runtime
-            .answer(&handle, &inquiry, &crate::runtime::Answer::Keys(keys))
-            .await;
+        let result = self.runtime.answer(&handle, &inquiry, &answer).await;
         let mut map = self.inquiries.lock().expect("not poisoned");
         let q = map
             .get_mut(id)

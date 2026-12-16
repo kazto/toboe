@@ -11,6 +11,8 @@
 //! - 問い合わせは、メモリ上だけ。保存しない。画面の内容は、イベントのバッファ（メモリ）にしか入らない
 
 use serde::Serialize;
+
+use crate::runtime::ChoiceOption;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -45,6 +47,8 @@ pub struct InquiryRec {
     pub status: InquiryStatus,
     pub screen: String,
     pub hash: [u8; 32],
+    /// 構造化された選択肢（ACP）。
+    pub options: Vec<ChoiceOption>,
     pub created_at: OffsetDateTime,
     /// 回答した時刻。
     pub answered_at: Option<std::time::Instant>,
@@ -57,6 +61,9 @@ pub struct InquiryView {
     pub status: InquiryStatus,
     pub screen: String,
     pub screen_hash: String,
+    /// ACP の選択肢。`option_id` で回答する。画面を読む実行基盤では、出さない。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ChoiceOption>,
     pub created_at: String,
 }
 
@@ -65,12 +72,13 @@ pub fn hex(hash: &[u8; 32]) -> String {
 }
 
 impl InquiryRec {
-    pub fn new(screen: String, hash: [u8; 32]) -> Self {
+    pub fn new(screen: String, hash: [u8; 32], options: Vec<ChoiceOption>) -> Self {
         Self {
             id: format!("inq_{}", uuid::Uuid::now_v7().simple()),
             status: InquiryStatus::Open,
             screen,
             hash,
+            options,
             created_at: OffsetDateTime::now_utc(),
             answered_at: None,
         }
@@ -82,6 +90,7 @@ impl InquiryRec {
             status: self.status,
             screen: self.screen.clone(),
             screen_hash: hex(&self.hash),
+            options: self.options.clone(),
             created_at: self
                 .created_at
                 .format(&Rfc3339)

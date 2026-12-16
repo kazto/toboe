@@ -94,6 +94,7 @@ impl Herdr {
             args: args.iter().map(|s| s.to_string()).collect(),
             cwd: self.work(),
             env: BTreeMap::from([("TOBOE_TEST".to_string(), "yes".to_string())]),
+            backend: Default::default(),
         }
     }
 }

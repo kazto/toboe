@@ -15,12 +15,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::AuditLog;
 use crate::auth::ClientIdentity;
-use crate::config::Role;
 use crate::config::{Config, Profile};
+use crate::config::{ProfileBackend, Role};
 use crate::idempotency::{self, Begin, IdempotencyStore, Saved};
 use crate::limits::{RateLimiter, SseLimiter};
+use crate::runtime::Backend;
 use crate::runtime::{AgentSpec, Key, RuntimeError, SessionId, Status};
-use crate::sessions::{AnswerError, Full, NewSession, SessionView, Sessions, StopStart};
+use crate::sessions::{AnswerError, Full, NewSession, Reply, SessionView, Sessions, StopStart};
 use crate::workspace::{self, WorkspaceError};
 
 #[derive(Clone)]
@@ -240,6 +241,14 @@ fn runtime_error(e: RuntimeError) -> ApiError {
             "agent_blocked",
             "the agent is waiting for an answer",
         ),
+        RuntimeError::Unsupported(what) => {
+            tracing::debug!(what, "not supported by the runtime");
+            ApiError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "not_supported",
+                "not supported by the runtime of this session",
+            )
+        }
         RuntimeError::InvalidKey(_) => {
             ApiError::new(StatusCode::BAD_REQUEST, "invalid_key", "unsupported key")
         }
@@ -345,11 +354,21 @@ async fn create_session(
         };
         ApiError::new(status, e.code(), e.client_message())
     })?;
-    let args = agent_args(profile).ok_or(ApiError::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "agent_not_supported",
-        "this agent is not supported yet",
-    ))?;
+    // ACP のアダプタは、プロファイルの `acp_command` で決める。ほかは、エージェントごとの起動引数
+    let (agent, args, backend) = if profile.backend == ProfileBackend::Acp {
+        (
+            profile.acp_command[0].clone(),
+            profile.acp_command[1..].to_vec(),
+            Backend::Acp,
+        )
+    } else {
+        let args = agent_args(profile).ok_or(ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "agent_not_supported",
+            "this agent is not supported yet",
+        ))?;
+        (profile.agent.clone(), args, Backend::Herdr)
+    };
 
     // 終わったセッションが、枠を占めたままにならないよう、先に状態を更新する
     state.sessions.list().await.map_err(runtime_error)?;
@@ -382,10 +401,11 @@ async fn create_session(
 
     let spec = AgentSpec {
         session_id: id.clone(),
-        agent: profile.agent.clone(),
+        agent,
         args,
         cwd: resolved.path,
         env: Default::default(),
+        backend,
     };
     if let Err(e) = state.sessions.runtime().start(&spec).await {
         state.sessions.release(&id);
@@ -540,6 +560,14 @@ async fn screen(
 }
 
 const MAX_KEYS: usize = 64;
+
+/// 問い合わせへの回答。`keys`（画面を読む実行基盤）か、`option_id`（ACP）の、どちらか 1 つ。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnswerRequest {
+    keys: Option<Vec<String>>,
+    option_id: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1009,7 +1037,7 @@ async fn answer_inquiry(
     State(state): State<AppState>,
     Extension(who): Extension<ClientIdentity>,
     Path((id, iid)): Path<(String, String)>,
-    ApiJson(req): ApiJson<KeysRequest>,
+    ApiJson(req): ApiJson<AnswerRequest>,
 ) -> Result<
     (
         Extension<AuditDetail>,
@@ -1029,22 +1057,32 @@ async fn answer_inquiry(
     if !crate::inquiries::is_inquiry_id(&iid) {
         return Err(not_found());
     }
-    if req.keys.is_empty() || req.keys.len() > MAX_KEYS {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "keys must have 1 to 64 entries",
-        ));
-    }
-    let keys: Vec<Key> = req
-        .keys
-        .iter()
-        .map(|k| {
-            Key::parse(k).ok_or_else(|| {
-                ApiError::new(StatusCode::BAD_REQUEST, "invalid_key", "unsupported key")
-            })
-        })
-        .collect::<Result<_, _>>()?;
+    // `keys` か `option_id`、どちらか 1 つ
+    let bad_request =
+        |m: &'static str| ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", m);
+    let (keys, option): (Vec<Key>, Option<String>) = match (&req.keys, &req.option_id) {
+        (Some(keys), None) => {
+            if keys.is_empty() || keys.len() > MAX_KEYS {
+                return Err(bad_request("keys must have 1 to 64 entries"));
+            }
+            let parsed = keys
+                .iter()
+                .map(|k| {
+                    Key::parse(k).ok_or_else(|| {
+                        ApiError::new(StatusCode::BAD_REQUEST, "invalid_key", "unsupported key")
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            (parsed, None)
+        }
+        (None, Some(o)) => {
+            if o.is_empty() || o.chars().count() > 128 || o.chars().any(char::is_control) {
+                return Err(bad_request("option_id must be 1-128 printable characters"));
+            }
+            (Vec::new(), Some(o.clone()))
+        }
+        _ => return Err(bad_request("give either keys or option_id")),
+    };
     let view = state
         .sessions
         .get(&id)
@@ -1073,10 +1111,17 @@ async fn answer_inquiry(
         ));
     }
     require_running(&state, &id).await?;
-    let count = keys.len();
+    let count = keys.len().max(1);
+    let reply = match option {
+        Some(id) => Reply::Option {
+            id,
+            allowed_kinds: profile.answer_kinds.clone(),
+        },
+        None => Reply::Keys(keys),
+    };
     state
         .sessions
-        .answer(&id, &iid, keys)
+        .answer(&id, &iid, reply)
         .await
         .map_err(|e| match e {
             AnswerError::NotFound => not_found(),
@@ -1090,6 +1135,16 @@ async fn answer_inquiry(
                 "inquiry_stale",
                 "the screen changed since the inquiry was created",
             ),
+            AnswerError::InvalidOption => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_option",
+                "the inquiry has no such option",
+            ),
+            AnswerError::OptionNotAllowed => ApiError::new(
+                StatusCode::FORBIDDEN,
+                "option_not_allowed",
+                "this option cannot be used to answer",
+            ),
             AnswerError::Runtime(e) => runtime_error(e),
         })?;
     // どのキーかは、記録しない（回答の内容）。個数だけ
@@ -1099,7 +1154,9 @@ async fn answer_inquiry(
         Extension(AuditDetail(
             serde_json::json!({ "inquiry": iid, "count": count }),
         )),
-        Extension(AuditPayload(serde_json::json!({ "keys": req.keys }))),
+        Extension(AuditPayload(
+            serde_json::json!({ "keys": req.keys, "option_id": req.option_id }),
+        )),
         Json(Accepted { accepted: true }),
     ))
 }

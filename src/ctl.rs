@@ -40,6 +40,7 @@ commands:
   screen <id>
   inquiries <id>                        list open inquiries (blocked prompts)
   answer <id> <inquiry-id | latest> <key>...    e.g. answer ses_.. latest 1
+  answer <id> <inquiry-id | latest> --option <option-id>   ACP sessions (see `inquiries`)
   keys <id> <key>...                    raw keys (needs allow_keys)
   stop <id>
   events [<id>] [--no-reconnect] [--last-event-id <id>]   follow events (all sessions without <id>)
@@ -499,16 +500,33 @@ pub async fn run(args: &[String], out: &mut dyn Write) -> Result<(), CtlError> {
                     s(q, "screen")
                 )
                 .map_err(w)?;
+                for o in q["options"].as_array().into_iter().flatten() {
+                    writeln!(
+                        out,
+                        "   option {} - {} ({})",
+                        s(o, "id"),
+                        s(o, "name"),
+                        s(o, "kind")
+                    )
+                    .map_err(w)?;
+                }
             }
             Ok(())
         }
         "answer" => {
             let [id, which, keys @ ..] = rest else {
-                return Err(usage("usage: answer <id> <inquiry-id | latest> <key>..."));
+                return Err(usage(
+                    "usage: answer <id> <inquiry-id | latest> <key>... | --option <option-id>",
+                ));
             };
-            if keys.is_empty() {
-                return Err(usage("answer needs at least one key"));
-            }
+            let body = match keys {
+                [] => return Err(usage("answer needs at least one key or --option")),
+                [flag, opt] if flag == "--option" => json!({ "option_id": opt }),
+                k if k.iter().any(|x| x.starts_with("--")) => {
+                    return Err(usage("use either keys or a single --option <option-id>"));
+                }
+                k => json!({ "keys": k }),
+            };
             let iid = if which == "latest" {
                 let r = get(session_path(id, "/inquiries")?).await?;
                 let v: Value = serde_json::from_str(&r.body).map_err(|e| failed(e.to_string()))?;
@@ -528,7 +546,7 @@ pub async fn run(args: &[String], out: &mut dyn Write) -> Result<(), CtlError> {
                 .call(
                     Method::POST,
                     &session_path(id, &format!("/inquiries/{iid}"))?,
-                    Some(&json!({ "keys": keys })),
+                    Some(&body),
                     None,
                 )
                 .await?;

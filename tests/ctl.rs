@@ -404,3 +404,25 @@ async fn plain_http_urls_and_missing_options_are_refused() {
     let e = ctl::run(&a(&["ls"]), &mut out).await.unwrap_err();
     assert!(e.to_string().contains("--url"), "{e}");
 }
+
+#[tokio::test]
+async fn answer_with_an_option_sends_option_id_and_mixing_is_a_usage_error() {
+    let f = start().await;
+    f.run(&["answer", "ses_aaaaaaaa", "latest", "--option", "allow"])
+        .await
+        .unwrap();
+    assert_eq!(
+        f.log().last().unwrap(),
+        r#"POST ses_aaaaaaaa inquiry inq_00000002 {"option_id":"allow"}"#
+    );
+    let n = f.log().len();
+    for args in [
+        &["answer", "ses_aaaaaaaa", "latest", "--option"][..],
+        &["answer", "ses_aaaaaaaa", "latest", "1", "--option", "allow"],
+        &["answer", "ses_aaaaaaaa", "latest", "--bogus", "x"],
+    ] {
+        let e = f.run(args).await.unwrap_err();
+        assert!(matches!(e, CtlError::Usage(_)), "{args:?}: {e:?}");
+    }
+    assert_eq!(f.log().len(), n, "nothing more was sent");
+}

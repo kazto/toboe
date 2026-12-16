@@ -487,7 +487,11 @@ impl Runtime for HerdrRuntime {
         let pane = self.find(&h.session_id).await?;
         let text = self.read_visible(&pane.pane_id).await?;
         let hash = screen_hash(&text);
-        Ok(Snapshot { text, hash })
+        Ok(Snapshot {
+            text,
+            hash,
+            options: Vec::new(),
+        })
     }
 
     async fn stop(

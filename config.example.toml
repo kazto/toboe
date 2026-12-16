@@ -39,6 +39,10 @@ role = "responder"
 [runtime.herdr]
 socket = "/run/toboe-herdr/herdr.sock"   # toboe-agent のホーム（0700）の外。toboe が通れる
 
+# ACP のエージェントを使うときだけ。`toboe acp-host`（toboe-acp-host.service）のソケット
+# [runtime.acp]
+# socket = "/run/toboe-acp/acp.sock"
+
 [audit]
 log_payloads = false
 retention_days = 365
@@ -58,6 +62,15 @@ stop_keys = ["ctrl+c", "ctrl+c"]
 # max_sessions = 4       # このプロファイルで同時に動かせる数（省略すると全体の上限だけ）
 # answer_keys = ["1", "4", "enter", "esc"]   # 問い合わせへの回答で送れるキー（2、3 は権限を広げるので、既定では送れない）
 # stop_grace_secs = 10   # 正常終了を求めてから、pane を閉じるまで待つ秒数
+
+# ACP で動かすエージェント（設計 7 章）。画面ではなく、プロトコルで許可要求を受ける
+# [profiles.gemini]
+# agent = "gemini"
+# backend = "acp"
+# acp_command = ["/usr/bin/gemini", "--acp"]   # 絶対パス。acp-host の --allow に同じものが要る
+# acp_verified = true    # 許可要求が実際に届くことを確かめた、という宣言（自動承認するアダプタがあるため）。必須
+# answer_kinds = ["allow_once", "reject_once"]   # 回答に使える選択肢の種類。allow_always は権限を広げる
+# workspace_roots = ["/var/lib/toboe-agent/src"]
 
 [profiles.codex]
 agent = "codex"

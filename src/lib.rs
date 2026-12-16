@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod api;
 pub mod audit;
 pub mod auth;

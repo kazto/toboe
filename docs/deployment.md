@@ -31,6 +31,7 @@ install -Dm644 deploy/sysusers.d/toboe.conf        /usr/lib/sysusers.d/toboe.con
 install -Dm644 deploy/tmpfiles.d/toboe.conf        /usr/lib/tmpfiles.d/toboe.conf
 install -Dm644 deploy/systemd/toboe.service        /usr/lib/systemd/system/toboe.service
 install -Dm644 deploy/systemd/toboe-herdr.service  /usr/lib/systemd/system/toboe-herdr.service
+install -Dm644 deploy/systemd/toboe-acp-host.service /usr/lib/systemd/system/toboe-acp-host.service   # ACP を使うときだけ
 install -Dm755 deploy/bin/toboe-check-perms        /usr/lib/toboe/toboe-check-perms
 install -Dm755 deploy/bin/toboe-herdr-socket-perms /usr/lib/toboe/toboe-herdr-socket-perms
 
@@ -59,6 +60,17 @@ systemctl enable --now toboe-herdr.service toboe.service
 ```
 
 `toboe.service` は `toboe-herdr.service` を必要とする（`Requires=`）。herdr を再起動すると、toboe も再起動される。
+
+## ACP のエージェント（任意）
+
+画面ではなくプロトコル（ACP）で動かすエージェント用（設計 7 章）。`toboe-acp-host.service` が `toboe acp-host` を動かし、アダプタ（エージェントの子プロセス）を持つ。**toboe を再起動しても、アダプタとセッションは生き続ける**（ホストを再起動すると失われる）。
+
+1. `toboe-acp-host.service` の `--allow` に、使うアダプタの絶対パスを書く（`systemctl edit`）。ここにないものは、toboe の設定でも起動できない
+2. 設定に `[runtime.acp] socket = "/run/toboe-acp/acp.sock"` と、`backend = "acp"` のプロファイルを足す（`config.example.toml`）
+3. **`acp_verified = true` は、そのアダプタで許可要求が実際に届くことを確かめてから書く。** Copilot CLI など、`--acp` で許可要求を送らずに自動承認するものがある。確かめずに使うと、承認なしで書き込まれる
+4. `systemctl enable --now toboe-acp-host.service`
+
+ソケットは `/run/toboe-acp`（`2750`、`toboe-agent:toboe`、setgid）に `0660` で作られる。ホストの出力は、メモリにだけ持つ（ディスクには書かない）。ほかの制限は、設計 7.5。
 
 ## 起動前の権限の検査
 

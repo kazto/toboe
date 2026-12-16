@@ -5,6 +5,7 @@
 //! 表す。実行基盤固有の値（herdr の `agent_status` や `pane_id`）は、この層の外に出さない。
 
 pub mod herdr;
+pub mod router;
 pub mod shell;
 
 use std::collections::BTreeMap;
@@ -65,6 +66,16 @@ impl Key {
     }
 }
 
+/// どの実行基盤で動かすか（プロファイルの `backend`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Backend {
+    /// herdr の pane（端末の画面を読む）。
+    #[default]
+    Herdr,
+    /// ACP のアダプタ（`toboe acp-host` が子として持つ。設計 7 章）。
+    Acp,
+}
+
 /// エージェントを起動する指定。サーバ側のプロファイルから作る（クライアントの入力は混ぜない）。
 #[derive(Clone, Debug)]
 pub struct AgentSpec {
@@ -77,6 +88,8 @@ pub struct AgentSpec {
     pub cwd: PathBuf,
     /// 環境変数（プロファイルから決める）。
     pub env: BTreeMap<String, String>,
+    /// 実行基盤。`Acp` のときは、`agent` が実行ファイル（絶対パス）、`args` がその引数。
+    pub backend: Backend,
 }
 
 /// 起動したセッションを指す。実行基盤の識別子は持たず、セッション ID で引く。
@@ -143,6 +156,17 @@ pub struct RuntimeAgent {
 pub struct Snapshot {
     pub text: String,
     pub hash: [u8; 32],
+    /// 構造化された選択肢（ACP の許可要求）。画面を読む実行基盤では、空。
+    pub options: Vec<ChoiceOption>,
+}
+
+/// 問い合わせの選択肢（ACP の `options`）。回答は `option_id` で行う。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ChoiceOption {
+    pub id: String,
+    pub name: String,
+    /// `allow_once`、`allow_always`、`reject_once`、`reject_always`。
+    pub kind: String,
 }
 
 /// 問い合わせ。回答の直前に、画面が `screen_hash` のままかを確かめる。
