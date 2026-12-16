@@ -67,7 +67,7 @@ impl Shutdown {
 
 /// サーバを起動し、SIGTERM / SIGINT で終了する。`config_path` は、SIGHUP での再読み込みに使う。
 pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError> {
-    // 権限が緩ければ、何も開く前に、起動を拒否する（設計 5.5）。`TOBOE_PERMS_STRICT=0` なら、警告だけ
+    // 権限が緩ければ、ソケットや鍵を開く前に、起動を拒否する（設計 5.5）。`TOBOE_PERMS_STRICT=0` なら、警告だけ
     let problems = crate::perms::check(&config, &config_path);
     if !problems.is_empty() {
         if crate::perms::strict() {

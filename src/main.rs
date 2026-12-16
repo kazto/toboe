@@ -97,6 +97,15 @@ async fn main() -> ExitCode {
     };
 
     if args.check_only {
+        // 権限の確認も行う（`ExecStartPre=` で、起動の前に分かる）。`TOBOE_PERMS_STRICT=0` なら、警告だけ
+        let problems = toboe::perms::check(&config, &args.config);
+        for p in &problems {
+            eprintln!("toboe: {p}");
+        }
+        if !problems.is_empty() && toboe::perms::strict() {
+            eprintln!("toboe: refusing to start: file permissions are too loose");
+            return ExitCode::FAILURE;
+        }
         // コマンドラインツールとしての出力
         println!(
             "ok: {} clients, {} profiles",

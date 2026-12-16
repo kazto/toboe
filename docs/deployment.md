@@ -66,10 +66,10 @@ systemctl enable --now toboe-herdr.service toboe.service
 
 | 検査 | どこで | 内容 |
 |------|--------|------|
-| toboe 本体（`src/perms.rs`） | `toboe` の起動時（何かを開く前） | 設定ファイル、TLS の秘密鍵、SQLite（と `-wal` / `-shm`）、監査ログのディレクトリ（配下も）が、`toboe` 自身の所有で、group / other に権限がない。herdr のソケットとそのディレクトリに、other の権限がない。シンボリックリンクは拒否する。存在しないものは、飛ばす（SQLite と監査ログは、起動の途中で、正しい権限で作られる） |
+| toboe 本体（`src/perms.rs`） | `toboe` の起動時（ソケットや鍵を開く前）と、`--check-config`（`ExecStartPre=` で、起動の前に分かる） | 設定ファイル、TLS の秘密鍵、SQLite（と `-wal` / `-shm` / `-journal`）、監査ログのディレクトリ（配下も）が、`toboe` 自身の所有で、group / other に権限がない。それらを置き換えられる場所も見る：直接の親ディレクトリ（`/etc/toboe`、`/var/lib/toboe`）は、自分の所有なら group / other に権限がなく、より上の祖先は、自分か root の所有で、group / other が書き込めない（スティッキービットのあるものは除く）。証明書と CA は、group / other が書き込めない。herdr のソケットとそのディレクトリは、other に権限がなく、group に権限があるなら、それは toboe の実効グループ。シンボリックリンクは拒否する。存在しないものは、飛ばす（SQLite と監査ログは、起動の途中で、正しい権限で作られる） |
 | `toboe-check-perms herdr` | `toboe-herdr.service` の `ExecStartPre=`（`toboe-agent` で実行） | ホームが `0700`。ソケットのディレクトリが `toboe-agent:toboe` の `0750`。herdr の設定に `pane_history = true` がない |
 
-toboe 本体は、グループ名の照合をしない（所有者と、モードのビットだけを見る）。ソケットのグループ（`toboe`）は、`tmpfiles.d` と `toboe-herdr-socket-perms` が受け持つ。
+toboe 本体は、名前を解決しない（ユーザーとグループの ID、モードのビットだけを見る）。ソケットのグループが `toboe` になることは、`tmpfiles.d` と `toboe-herdr-socket-perms` が受け持ち、toboe は、それが自分のグループであることを確かめる（`toboe.service` は `Group=toboe`）。
 
 `TOBOE_PERMS_STRICT=0` を環境変数に指定すると、どちらも拒否せずに警告だけ出す（移行時のみ）。
 

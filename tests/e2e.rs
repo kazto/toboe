@@ -3,6 +3,7 @@
 mod common;
 
 use std::net::TcpListener as StdListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -86,6 +87,8 @@ fn pki() -> Pki {
         ExtendedKeyUsagePurpose::ServerAuth,
     );
     let dir = tempfile::tempdir().unwrap();
+    // toboe は、設定や鍵を置くディレクトリが、ほかのユーザーに開いていると起動しない
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     write(dir.path(), "server.crt", &server_cert.pem());
     write(dir.path(), "server.key", &server_key.serialize_pem());
     write(dir.path(), "ca.crt", &client_ca.cert.pem());
