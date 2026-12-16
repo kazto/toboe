@@ -12,7 +12,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -57,8 +57,30 @@ pub fn result_of(status: u16) -> &'static str {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("cannot open the audit log directory: {0}")]
-pub struct AuditError(#[from] std::io::Error);
+#[error("cannot set up the audit log at {path}: {source}")]
+pub struct AuditError {
+    path: String,
+    source: std::io::Error,
+}
+
+impl AuditError {
+    fn new(path: &Path, source: std::io::Error) -> Self {
+        Self {
+            path: path.display().to_string(),
+            source,
+        }
+    }
+}
+
+/// シンボリックリンクでないことを確かめる。
+fn reject_symlink(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(std::io::Error::other("is a symbolic link")),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
 
 struct Current {
     date: Date,
@@ -86,10 +108,16 @@ impl AuditLog {
 
     /// ディレクトリを用意し、保持期間を過ぎたファイルを消す。書けなければ、起動しない。
     pub fn open(dir: &Path, log_payloads: bool, retention_days: u32) -> Result<Self, AuditError> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        let setup = || -> std::io::Result<()> {
+            reject_symlink(dir)?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+            // 先に作られていたディレクトリも、`0700` にする。自分のものでなければ、`chmod` が失敗する
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        };
+        setup().map_err(|e| AuditError::new(dir, e))?;
         let log = Self {
             dir: Some(dir.to_path_buf()),
             log_payloads,
@@ -98,7 +126,9 @@ impl AuditLog {
         };
         // 今日のファイルを作り、書けることを確かめる
         let now = OffsetDateTime::now_utc();
-        let file = log.open_day(now.date())?;
+        let file = log
+            .open_day(now.date())
+            .map_err(|e| AuditError::new(&Self::path_for(dir, now.date()), e))?;
         *log.current.lock().expect("not poisoned") = Some(Current {
             date: now.date(),
             file,
@@ -118,11 +148,16 @@ impl AuditLog {
 
     fn open_day(&self, date: Date) -> std::io::Result<File> {
         let dir = self.dir.as_ref().expect("enabled");
-        OpenOptions::new()
+        let path = Self::path_for(dir, date);
+        reject_symlink(&path)?;
+        let file = OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
-            .open(Self::path_for(dir, date))
+            .open(&path)?;
+        // 先に作られていたファイルも、`0600` にする
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(file)
     }
 
     /// 保持期間より古い日のファイルを消す。名前が決まった形でないファイルには触れない。
@@ -245,6 +280,37 @@ mod tests {
         for e in fs::read_dir(&dir).unwrap().flatten() {
             assert_eq!(e.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn existing_directory_and_file_are_tightened_and_symlinks_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("audit");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let today = OffsetDateTime::now_utc().date();
+        let file = AuditLog::path_for(&dir, today);
+        fs::write(&file, "").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let log = AuditLog::open(&dir, false, 30).unwrap();
+        log.record("c", "x", None, 200, None, None);
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(AuditLog::open(&link, false, 30).is_ok() == false);
+        let dir2 = tmp.path().join("audit2");
+        fs::create_dir(&dir2).unwrap();
+        std::os::unix::fs::symlink("/dev/null", AuditLog::path_for(&dir2, today)).unwrap();
+        let err = AuditLog::open(&dir2, false, 30).err().unwrap().to_string();
+        assert!(err.contains("audit-"), "{err}");
     }
 
     #[test]

@@ -55,6 +55,10 @@ impl AppState {
 #[derive(Clone)]
 struct AuditDetail(serde_json::Value);
 
+/// 監査ログの対象セッション。URI に ID がない操作（作成）で、ハンドラが渡す。
+#[derive(Clone)]
+struct AuditSession(String);
+
 /// 監査ログに足す本文（プロンプト、キー）。`audit.log_payloads` のときだけ書かれる。
 #[derive(Clone)]
 struct AuditPayload(serde_json::Value);
@@ -275,7 +279,15 @@ async fn create_session(
     State(state): State<AppState>,
     Extension(who): Extension<ClientIdentity>,
     ApiJson(req): ApiJson<CreateSession>,
-) -> Result<(StatusCode, Extension<AuditDetail>, Json<SessionView>), ApiError> {
+) -> Result<
+    (
+        StatusCode,
+        Extension<AuditDetail>,
+        Extension<AuditSession>,
+        Json<SessionView>,
+    ),
+    ApiError,
+> {
     let profile = state
         .config
         .profiles
@@ -364,7 +376,12 @@ async fn create_session(
         "profile": view.profile,
         "workspace": view.workspace,
     }));
-    Ok((StatusCode::CREATED, Extension(detail), Json(view)))
+    Ok((
+        StatusCode::CREATED,
+        Extension(detail),
+        Extension(AuditSession(view.id.clone())),
+        Json(view),
+    ))
 }
 
 #[derive(Serialize)]
@@ -805,6 +822,9 @@ fn operation(method: &axum::http::Method, route: Option<&str>) -> Option<&'stati
         (&Method::DELETE, "/v1/sessions/{id}") => "session.stop",
         (&Method::POST, "/v1/sessions/{id}/prompts") => "session.prompt",
         (&Method::GET, "/v1/sessions/{id}/screen") => "session.screen",
+        // ストリームの開始だけを記録する（終わりは記録しない。設計 5.4）
+        (&Method::GET, "/v1/sessions/{id}/events") => "session.events",
+        (&Method::GET, "/v1/events") => "events.stream",
         (&Method::POST, "/v1/sessions/{id}/keys") => "session.keys",
         _ => "other",
     })
@@ -840,7 +860,11 @@ async fn audit(
     state.audit.record(
         &who,
         op,
-        session.as_ref().map(SessionId::as_str),
+        session.as_ref().map(SessionId::as_str).or_else(|| {
+            resp.extensions()
+                .get::<AuditSession>()
+                .map(|s| s.0.as_str())
+        }),
         resp.status().as_u16(),
         resp.extensions().get::<AuditDetail>().map(|d| &d.0),
         resp.extensions().get::<AuditPayload>().map(|d| &d.0),

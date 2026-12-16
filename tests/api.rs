@@ -1666,6 +1666,7 @@ async fn operations_are_audited_without_bodies_by_default() {
         ]
     );
     assert!(rows.iter().all(|r| r["client"] == "phone"));
+    assert_eq!(rows[0]["session"], id, "a create row names the new session");
     assert_eq!(rows[0]["status"], 201);
     assert_eq!(rows[0]["result"], "ok");
     assert_eq!(rows[0]["detail"]["profile"], "claude");
@@ -1700,4 +1701,34 @@ async fn payloads_are_audited_only_when_enabled() {
     let rows = audit_rows(&a);
     assert_eq!(rows[1]["payload"]["text"], "hunter2");
     assert_eq!(rows[2]["payload"]["keys"], json!(["1", "enter"]));
+}
+
+#[tokio::test]
+async fn streams_and_rate_limited_requests_are_audited() {
+    let mut a = app("[limits]\nrate_per_minute = 60\nrate_burst = 4\n");
+    a.audit = Some((a.root.join("audit"), false));
+    let a = a.boot();
+    let id = a.create().await; // 1
+    drop(a.sse(&id, None).await.unwrap()); // 2
+    drop(a.sse_all(None).await.unwrap()); // 3
+    a.send("GET", &format!("/v1/sessions/{id}"), None).await; // 4
+    let (s, _) = a.send("GET", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    let rows = audit_rows(&a);
+    let ops: Vec<_> = rows.iter().map(|r| r["op"].as_str().unwrap()).collect();
+    assert_eq!(
+        ops,
+        [
+            "session.create",
+            "session.events",
+            "events.stream",
+            "session.get",
+            "session.get"
+        ]
+    );
+    assert_eq!(rows[1]["session"], id);
+    assert!(rows[2].get("session").is_none());
+    assert_eq!(rows[4]["status"], 429);
+    assert_eq!(rows[4]["result"], "denied");
+    assert_eq!(rows[4]["session"], id);
 }
