@@ -927,23 +927,52 @@ async fn audit(
         .strip_prefix("/v1/sessions/")
         .and_then(|rest| rest.split('/').next())
         .and_then(SessionId::parse);
-    let resp = next.run(req).await;
     let (Some(who), Some(op)) = (who, operation(&method, route.as_deref().or(Some("-")))) else {
-        return resp;
+        return next.run(req).await;
     };
-    state.audit.record(
-        &who,
-        op,
-        session.as_ref().map(SessionId::as_str).or_else(|| {
-            resp.extensions()
-                .get::<AuditSession>()
-                .map(|s| s.0.as_str())
-        }),
-        resp.status().as_u16(),
-        resp.extensions().get::<AuditDetail>().map(|d| &d.0),
-        resp.extensions().get::<AuditPayload>().map(|d| &d.0),
-    );
-    resp
+    // 処理と記録は、別のタスクで最後まで行う。クライアントが切断すると、このリクエストの future は
+    // 落とされるが、副作用（指示の送信、エージェントの起動）は、すでに起きていることがある。
+    // ここで記録まで落とされると、起きた操作が監査ログに残らない
+    let audit = state.audit.clone();
+    let task = {
+        let (who, session) = (who.clone(), session.clone());
+        tokio::spawn(async move {
+            let resp = next.run(req).await;
+            audit.record(
+                &who,
+                op,
+                session.as_ref().map(SessionId::as_str).or_else(|| {
+                    resp.extensions()
+                        .get::<AuditSession>()
+                        .map(|s| s.0.as_str())
+                }),
+                resp.status().as_u16(),
+                resp.extensions().get::<AuditDetail>().map(|d| &d.0),
+                resp.extensions().get::<AuditPayload>().map(|d| &d.0),
+            );
+            resp
+        })
+    };
+    match task.await {
+        Ok(resp) => resp,
+        Err(_) => {
+            // 処理が panic した。結果は分からないが、操作があったことは残す
+            state.audit.record(
+                &who,
+                op,
+                session.as_ref().map(SessionId::as_str),
+                500,
+                None,
+                None,
+            );
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "internal error",
+            )
+            .into_response()
+        }
+    }
 }
 
 #[derive(Serialize)]

@@ -2636,3 +2636,52 @@ async fn purging_also_forgets_the_event_log_of_the_session() {
     // 期限を過ぎて消したら、閉じた印も消える（新しく作り直される）
     assert!(sessions.hub().subscribe(&sid, None).live.is_some());
 }
+
+// ---- 切断されたリクエストの監査（#29） ----
+
+/// 処理中に切断（future を落とす）しても、起きた操作は、監査ログに残る。
+#[tokio::test]
+async fn an_operation_that_ran_after_a_disconnect_is_still_audited() {
+    for keyed in [false, true] {
+        let mut a = app("");
+        a.audit = Some((a.root.join("audit"), true));
+        let a = a.boot();
+        let id = a.create().await;
+        *a.fake.prompt_delay_ms.lock().unwrap() = 300;
+        let p = format!("/v1/sessions/{id}/prompts");
+        let first = {
+            let (app, p) = (a.app.clone(), p.clone());
+            tokio::spawn(async move {
+                let req = if keyed {
+                    keyed_post(&p, "k", r#"{"text":"hi"}"#)
+                } else {
+                    Request::post(p)
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"text":"hi"}"#))
+                        .unwrap()
+                };
+                let _ = app.oneshot(req).await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        first.abort(); // 切断
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // 指示は送られ（副作用は起きた）、記録も残る
+        assert_eq!(a.fake.prompts.lock().unwrap().len(), 1, "keyed = {keyed}");
+        let rows = audit_rows(&a);
+        let ops: Vec<_> = rows.iter().map(|r| r["op"].as_str().unwrap()).collect();
+        assert_eq!(ops, ["session.create", "session.prompt"], "keyed = {keyed}");
+        assert_eq!(rows[1]["status"], 202);
+        assert_eq!(rows[1]["session"], id);
+        assert_eq!(rows[1]["payload"]["text"], "hi");
+        if keyed {
+            // 再送は、再生として記録される。元の行は、すでにある
+            let (s, _, replayed) = send_keyed(&a, &p, "k", r#"{"text":"hi"}"#).await;
+            assert_eq!((s, replayed), (StatusCode::ACCEPTED, true));
+            let rows = audit_rows(&a);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[2]["detail"]["replayed"], true);
+            assert_eq!(a.fake.prompts.lock().unwrap().len(), 1);
+        }
+    }
+}
