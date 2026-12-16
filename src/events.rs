@@ -247,6 +247,11 @@ impl EventHub {
         }
     }
 
+    /// セッションを忘れる（保持期間を過ぎて、記録を消したとき）。バッファも、閉じた印も消す。
+    pub fn forget(&self, id: &SessionId) {
+        self.inner.lock().expect("not poisoned").logs.remove(id);
+    }
+
     /// 動作確認用：保持しているイベントの数。
     pub fn buffered(&self, id: &SessionId) -> usize {
         self.inner

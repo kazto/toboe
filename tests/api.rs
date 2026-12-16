@@ -2617,3 +2617,22 @@ async fn exiting_frees_the_inquiries_and_the_event_buffer_at_once() {
         (StatusCode::CONFLICT, "session_not_running")
     );
 }
+
+#[tokio::test]
+async fn purging_also_forgets_the_event_log_of_the_session() {
+    use time::OffsetDateTime;
+    let a = app("");
+    let gone = a.create().await;
+    a.fake.remove(&gone);
+    let (_, v) = a.send("GET", &format!("/v1/sessions/{gone}"), None).await;
+    assert_eq!(v["status"], "exited");
+    let sessions = a.sessions.clone().unwrap();
+    let sid = SessionId::parse(&gone).unwrap();
+    // 終了したセッションのログは、閉じた印として残る（購読しても、live はない）
+    assert!(sessions.hub().subscribe(&sid, None).live.is_none());
+    let day = Duration::from_secs(86_400);
+    let now = OffsetDateTime::now_utc();
+    assert_eq!(sessions.purge_exited(now + day * 31, day * 30), 1);
+    // 期限を過ぎて消したら、閉じた印も消える（新しく作り直される）
+    assert!(sessions.hub().subscribe(&sid, None).live.is_some());
+}

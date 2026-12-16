@@ -225,3 +225,40 @@ fn a_version_1_database_is_migrated_in_place() {
     drop(s);
     Store::open(&path).unwrap(); // 二度目は、移行しない
 }
+
+/// 移行は、1 つのトランザクション。途中で失敗したら、列も `user_version` も、元のまま。
+#[test]
+fn a_failed_migration_leaves_the_file_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v1.db");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, name TEXT, profile TEXT NOT NULL, workspace TEXT NOT NULL,
+                created_by TEXT NOT NULL, created_at TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('starting','active','stopping','exited','lost')),
+                stop_failed INTEGER NOT NULL DEFAULT 0) STRICT;
+             INSERT INTO sessions VALUES ('ses_oldexit1', NULL, 'claude', 'w', 'phone', '2025-01-01T00:00:00Z', 'exited', 0);
+             CREATE TRIGGER block BEFORE UPDATE ON sessions BEGIN SELECT RAISE(ABORT, 'blocked'); END;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    assert!(Store::open(&path).is_err());
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = c
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    let has_column: bool = c
+        .prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'ended_at'")
+        .unwrap()
+        .exists([])
+        .unwrap();
+    assert!(!has_column, "the ALTER was rolled back");
+    // 原因を取り除けば、次の起動で移行できる（`duplicate column` で詰まらない）
+    c.execute_batch("DROP TRIGGER block;").unwrap();
+    drop(c);
+    Store::open(&path).unwrap();
+}
