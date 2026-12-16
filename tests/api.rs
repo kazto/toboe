@@ -1533,7 +1533,7 @@ async fn an_exit_does_not_close_the_all_sessions_stream() {
         let e = s3.expect().await;
         if e.id.is_none() {
             ids.push(e.data["session_id"].clone());
-            if ids.len() >= 1 {
+            if !ids.is_empty() {
                 break;
             }
         }
