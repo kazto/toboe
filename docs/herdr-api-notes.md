@@ -169,8 +169,7 @@ toboe は起動時に `ping` を送り、`protocol` が対応する値（初期�
 #25 で確認した項目は 12 章に移した。残っているもの：
 
 - マシンを再起動したときの復元（サーバの再起動での確認にとどまる）
-- 認証済みの claude での `blocked` への遷移と、`visible` の画面の内容
-- 別ユーザーの toboe が、`0660` にしたソケットに接続できるか（#25 で、同じユーザーで `0660` にしても使えることまでは確認した。12.7 を参照）
+- マシンそのものの再起動後の復元（12.9 の強制終了で代用した。実機の再起動は未実施）
 - `exec` で起動する場合の、pane のシェルの種類（zsh、bash、fish）ごとの引用規則と、シェルの指定方法
 
 ## 11. 設計ドキュメントへの反映案
@@ -236,8 +235,59 @@ toboe は起動時に `ping` を送り、`protocol` が対応する値（初期�
 - **umask が効く**。`umask 077` で herdr を起動すると、`session.json`、`herdr-server.log`、`session-snapshots/` 内のファイルは `0600`、`session-snapshots/` は `0700` になった。ソケットのディレクトリ（設定ディレクトリ）の権限は umask ではなく、作成時の状態による。systemd の `UMask=0077` と、設定ディレクトリを事前に `0750` で作っておく方法で、保存ファイルの `0644` を締められる
 - 壊れた `session.json` を読み込ませると、`parse_error` で無視され、ファイルはそのまま残った。**`session-backups/` は作られなかった**。復旧用のコピーは `session-snapshots/` に書かれる（`persist.backup` のログ）。`session-backups/` が作られる条件は分からなかったため、権限は未確認のまま。`UMask=0077` で足りると考える
 
+### 12.8 別ユーザーでの接続（検証済み）
+
+`podman unshare` のユーザー名前空間の中で、`toboe`（1001）、`toboe-agent`（1002）、無関係なユーザー（1003）を作り、設計 5.5 の権限で herdr を `toboe-agent` として動かした（ソケットのディレクトリは `toboe-agent:toboe` の `0750`、`umask 077`）。
+
+| 操作 | 結果 |
+|------|------|
+| herdr の起動直後（`0600`）に `toboe` が接続 | **失敗**（権限エラー） |
+| ソケットを `chgrp toboe`・`chmod 0660` にして `toboe` が接続 | **成功**（`ping` の応答） |
+| 同じ状態で無関係なユーザー（1003）が接続 | **失敗**（ディレクトリが `0750` で通れない） |
+| 同じ状態で `toboe-agent`（エージェントと同じユーザー）が接続 | **成功**（脅威のとおり。サンドボックスが必要） |
+| `toboe` が `workspace.create` と `pane.send_input` で pane を操作 | 成功。pane のシェルは **uid 1002（`toboe-agent`）で動き、`umask` は 077** |
+| `toboe-agent` を `bwrap --bind / / --tmpfs <ソケットのディレクトリ>` で包んで接続 | **失敗**（`No such file`）。ソケットが見えなくなる |
+| herdr を再起動 | ソケットは `0600` に戻り、`toboe` は再び接続できない |
+
+結論：5.5 の方式（ディレクトリ `0750` ＋ソケット `0660`、起動のたびに `ExecStartPost=` で `chgrp`・`chmod`）で動く。エージェントからソケットを隠す方法として、`bwrap` の `--tmpfs` が使える（#12 の材料）。
+
+### 12.9 強制終了後の復元（マシンの再起動の代用）
+
+herdr のサーバを `kill -9` で止めて再起動し、`label` が残るかを確認した。電源断に近い状態で、終了時の保存は行われない。
+
+| `label` を付けてから強制終了までの時間 | 再起動後 |
+|---|---|
+| 1 秒 | **pane ごと消えた** |
+| 3 秒 | **pane ごと消えた** |
+| 6 秒 | 残った（`label` あり） |
+| 9 秒、12 秒 | 残った（`label` あり） |
+
+- herdr は状態を**数秒おき（3 秒から 6 秒の間）に保存する**。保存の前にクラッシュや電源断が起きると、直近の pane と `label` が失われる
+- この間に起きたものは、toboe の SQLite にだけ記録が残り、herdr には pane がない。起動時の突き合わせで `lost` にする（設計 6.3）
+- 実機の再起動そのものは未実施（あなたのマシンを再起動できないため）
+
+### 12.10 `blocked` への遷移と画面（検証済み）
+
+認証済みの claude（`--model haiku`）を、使い捨ての HOME に認証情報だけをコピーして動かした（終了後に削除）。
+
+- **claude の既定の権限モードは `auto`**（画面に `auto mode on` と出る）。この状態では、ファイルの作成も許可を求めずに実行された。**`blocked` にならない**。`--permission-mode default` を付けると `manual mode on` になり、許可を求める。toboe のプロファイルで、権限モードを明示的に指定する必要がある（設計 5.3）
+- `exec claude --model haiku --permission-mode default` で起動 → 約 5 秒で `claude idle`（途中で `unknown`）
+- `agent.prompt` で「note.txt を作って」→ `working`（約 2 秒）→ **`blocked`（約 3 秒）**
+- `blocked` のときの画面（`pane.read` の `visible`）：コマンドの内容、「Claude requested permissions to edit ... which is a sensitive file.」「Do you want to proceed?」と、番号つきの選択肢
+
+```
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to <ディレクトリ> from this project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+```
+
+- `pane.send_keys` で `enter`（既定の「1. Yes」）を送ると、約 2 秒で `idle` になり、ファイルが作られた
+- **選択肢 2 と 3 は、永続的に権限を広げる**（そのディレクトリを今後は許可する／auto モードに切り替える）。クライアントが `keys: ["2"]` や `["3"]` を送れてしまうと、toboe の権限モードの固定（5.3）が崩れる。問い合わせへの回答で送れるキーを制限できるようにする（設計 6.4、#23）
+- `ctrl+c` を 2 回送ると claude が終了し、**pane が閉じた**（`exec` 起動のため。pane の数は 0）
+- 画面には、最後に選択肢の番号が並ぶので、クライアントは画面を見て回答を決められる。構造化はされていない（ACP の動機のとおり）
+
 ### 12.6 検証できなかったこと
 
-- マシンそのものの再起動後の復元
-- 別ユーザーの toboe が herdr のソケットに接続する方法（この環境にはユーザーが 1 人しかなく、パスワードなしの `sudo` もない）
-- `blocked` への遷移と、その画面の内容（認証済みの claude が必要）
+- 実機の再起動後の復元（12.9 は強制終了での代用）
