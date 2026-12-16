@@ -77,7 +77,25 @@ toboe 本体を実装したら（#1）、同じ検査を起動時にコードで
 
 端末は、クライアント証明書の**公開鍵（SPKI）の SHA-256**で識別する。証明書全体ではなく公開鍵なので、同じ鍵で証明書を更新しても、設定を変えなくてよい。
 
+### 証明書を発行する（`toboe cert`）
+
+CA の証明書と鍵（暗号化していない PKCS#8 PEM）を用意して、端末ごとに発行する。**CA の鍵は、サーバとは別の安全な場所で扱うのが望ましい**（サーバが乗っ取られても、新しい端末を発行されないように）。
+
+```sh
+toboe cert issue kazto-phone --ca-cert ca.crt --ca-key ca.key --out-dir ./out --days 365
+#   ./out/kazto-phone.crt（証明書）と ./out/kazto-phone.key（秘密鍵、0600）を作り、指紋と設定の書き方を表示する
+toboe cert issue kazto-phone ... --config /etc/toboe/config.toml   # 許可リストにも追記する
+systemctl reload toboe.service
+```
+
+- 秘密鍵は、端末に安全に運ぶ。運んだら、発行した場所の鍵は消す。既存のファイルは上書きしない
+- 失効: `toboe cert revoke kazto-phone --config /etc/toboe/config.toml` のあと、`systemctl reload toboe.service`（`toboe` ユーザーが設定を所有しているので、`sudo -u toboe` などで実行する）
+- 証明書の期限が切れたら、同じ鍵で更新すれば、設定を変えなくてよい。`cert issue` は新しい鍵を作るので、鍵ごと入れ替えるときは、指紋も更新する
+- スマートフォンへ入れるときは、PKCS#12 にまとめる（`openssl pkcs12 -export -inkey kazto-phone.key -in kazto-phone.crt -certfile ca.crt -out kazto-phone.p12`）。**実機では未確認**（#10。iOS・Android が、この形式（暗号化方式）を受け付けるか、確かめる）
+
 ### 指紋を求める
+
+`toboe cert fingerprint kazto-phone.crt` で求められる。`openssl` でも計算できる（動作確認済み。値は一致する）。
 
 `openssl` で計算できる（動作確認済み。toboe の値と一致する）。
 

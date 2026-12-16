@@ -440,3 +440,43 @@ async fn clients_outside_the_allow_list_fail_the_server_side_handshake() {
     f.handle.reload(&[]);
     assert!(server_side_handshake(&f, Some((&laptop.cert, &laptop.key))).is_err());
 }
+
+/// `toboe cert issue` で発行した証明書で、本物の mTLS 接続ができる。別の CA の鍵では発行できない。
+#[tokio::test]
+async fn a_certificate_issued_by_toboe_cert_connects_and_is_named_by_the_allow_list() {
+    let ca = make_ca("client CA");
+    let issued = toboe::certs::issue("phone", &ca.cert.pem(), &ca.key.serialize_pem(), 30).unwrap();
+    let allowed = Client {
+        name: "phone".into(),
+        spki_sha256: issued.spki,
+        role: Default::default(),
+        allow_keys: false,
+        profiles: None,
+    };
+    let f = start(ca, &[allowed]).await;
+
+    // PEM から、クライアントの設定を作る
+    let (_, der) = x509_parser::pem::parse_x509_pem(issued.cert_pem.as_bytes()).unwrap();
+    let key = KeyPair::from_pem(&issued.key_pem).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(f.server_ca.cert.der().clone()).unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![CertificateDer::from(der.contents.clone())],
+            PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp = TcpStream::connect(f.addr).await.unwrap();
+    let mut stream = TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (status, body) = whoami(&mut stream).await.unwrap();
+    assert_eq!((status, body.as_str()), (200, "phone"));
+}

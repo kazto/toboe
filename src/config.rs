@@ -500,6 +500,11 @@ fn is_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
 }
 
+/// 端末名として使える文字列か（`[[clients]]` の `name`）。
+pub fn valid_client_name(s: &str) -> bool {
+    is_ident(s, 64, |ch| ch.is_ascii_alphanumeric() || "._-".contains(ch))
+}
+
 fn is_ident(s: &str, max: usize, ok: impl Fn(char) -> bool) -> bool {
     !s.is_empty() && s.len() <= max && s.chars().all(ok)
 }

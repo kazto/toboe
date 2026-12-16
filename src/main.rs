@@ -5,6 +5,7 @@ use toboe::config::Config;
 
 const USAGE: &str = "\
 usage: toboe --config <path> [--check-config]
+       toboe cert <issue|fingerprint|revoke> ...   (toboe cert for details)
 
   --config <path>   path of the config file (TOML)
   --check-config    validate the config and exit
@@ -45,6 +46,21 @@ fn parse_args() -> Result<Args, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // `toboe cert ...`: 証明書の発行と許可リストの編集（サーバは起動しない）
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("cert") {
+        return match toboe::certs::run(&argv[1..], &mut std::io::stdout()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("toboe: {e}");
+                if matches!(e, toboe::certs::CertError::Invalid(_)) {
+                    eprintln!("\n{}", toboe::certs::CERT_USAGE);
+                }
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
