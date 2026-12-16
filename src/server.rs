@@ -87,10 +87,7 @@ pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError
 
     let runtime = herdr_runtime(&config).await?;
     let sessions = Arc::new(Sessions::new(runtime, config.limits.max_sessions as usize));
-    let state = AppState {
-        config: Arc::new(config),
-        sessions,
-    };
+    let state = AppState::new(Arc::new(config), sessions);
     MtlsServer::new(listener, tls, handle, router(state))
         .serve(async move { shutdown.wait().await })
         .await;

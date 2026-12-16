@@ -15,14 +15,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::ClientIdentity;
 use crate::config::{Config, Profile};
+use crate::limits::{RateLimiter, SseLimiter};
 use crate::runtime::{AgentSpec, Key, RuntimeError, SessionId, Status};
-use crate::sessions::{NewSession, SessionView, Sessions, StopStart};
+use crate::sessions::{Full, NewSession, SessionView, Sessions, StopStart};
 use crate::workspace::{self, WorkspaceError};
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
     pub sessions: Arc<Sessions>,
+    pub rate: Arc<RateLimiter>,
+    /// SSE の同時接続数の上限（#13 で使う）。
+    pub sse: Arc<SseLimiter>,
+}
+
+impl AppState {
+    pub fn new(config: Arc<Config>, sessions: Arc<Sessions>) -> Self {
+        let l = &config.limits;
+        Self {
+            rate: Arc::new(RateLimiter::new(l.rate_per_minute, l.rate_burst)),
+            sse: Arc::new(SseLimiter::new(l.max_sse_per_client as usize)),
+            config,
+            sessions,
+        }
+    }
 }
 
 /// エラーの形式：`{"error":{"code":"...","message":"..."}}`。
@@ -82,6 +98,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sessions/{id}/keys", post(keys))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(body_limit))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit,
+        ))
         .with_state(state)
 }
 
@@ -270,6 +290,8 @@ async fn create_session(
         "this agent is not supported yet",
     ))?;
 
+    // 終わったセッションが、枠を占めたままにならないよう、先に状態を更新する
+    state.sessions.list().await.map_err(runtime_error)?;
     let id = state
         .sessions
         .reserve(NewSession {
@@ -277,13 +299,19 @@ async fn create_session(
             profile: req.profile,
             workspace: req.workspace,
             created_by: who.name.to_string(),
+            profile_max: profile.max_sessions.map(|m| m as usize),
         })
-        .map_err(|_| {
-            ApiError::new(
+        .map_err(|full| match full {
+            Full::Global => ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_sessions",
                 "the maximum number of sessions is reached",
-            )
+            ),
+            Full::Profile => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_sessions",
+                "the maximum number of sessions for this profile is reached",
+            ),
         })?;
 
     let spec = AgentSpec {
@@ -526,4 +554,35 @@ async fn stop_session(
         .map_err(runtime_error)?
         .ok_or_else(session_not_found)?;
     Ok((StatusCode::ACCEPTED, Json(view)))
+}
+
+/// 端末ごとのレート制限。認証済みの端末が分からないリクエストは、通さない（防御の二重化）。
+async fn rate_limit(
+    State(state): State<AppState>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(who) = req.extensions().get::<ClientIdentity>() else {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "unauthorized")
+            .into_response();
+    };
+    match state.rate.check(&who.name, std::time::Instant::now()) {
+        Ok(()) => next.run(req).await,
+        Err(wait) => {
+            tracing::warn!(client = %who.name, "rate limited");
+            let mut resp = ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "too many requests",
+            )
+            .into_response();
+            // 切り上げて、1 秒以上にする
+            let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+            if let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, v);
+            }
+            resp
+        }
+    }
 }

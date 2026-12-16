@@ -81,6 +81,12 @@ pub struct Limits {
     pub max_prompt_bytes: u64,
     /// セッションごとに保持するイベント数。
     pub event_buffer: u32,
+    /// 端末ごとのレート制限：1 分あたりのリクエスト数。
+    pub rate_per_minute: u32,
+    /// 端末ごとのレート制限：一度に通せるリクエスト数。
+    pub rate_burst: u32,
+    /// 端末ごとの SSE の同時接続数。
+    pub max_sse_per_client: u32,
 }
 
 impl Default for Limits {
@@ -89,6 +95,9 @@ impl Default for Limits {
             max_sessions: 8,
             max_prompt_bytes: 256 * 1024,
             event_buffer: 1000,
+            rate_per_minute: 300,
+            rate_burst: 60,
+            max_sse_per_client: 4,
         }
     }
 }
@@ -204,6 +213,9 @@ pub struct Profile {
     /// 正常終了を求めてから、pane を閉じるまで待つ秒数。
     #[serde(default = "default_stop_grace_secs")]
     pub stop_grace_secs: u32,
+    /// このプロファイルで同時に動かせるセッション数。省略すると、全体の上限だけ。
+    #[serde(default)]
+    pub max_sessions: Option<u32>,
 }
 
 fn default_bind_timeout_secs() -> u32 {
@@ -296,6 +308,27 @@ impl Config {
             &mut p,
         );
         check_range(
+            "limits.rate_per_minute",
+            u64::from(l.rate_per_minute),
+            1,
+            100_000,
+            &mut p,
+        );
+        check_range(
+            "limits.rate_burst",
+            u64::from(l.rate_burst),
+            1,
+            10_000,
+            &mut p,
+        );
+        check_range(
+            "limits.max_sse_per_client",
+            u64::from(l.max_sse_per_client),
+            1,
+            64,
+            &mut p,
+        );
+        check_range(
             "audit.retention_days",
             u64::from(self.audit.retention_days),
             1,
@@ -377,6 +410,11 @@ impl Config {
                 if root == Path::new("/") {
                     p.push(format!("{field}: the filesystem root is not allowed"));
                 }
+            }
+            if let Some(m) = prof.max_sessions
+                && !(1..=1024).contains(&m)
+            {
+                p.push(format!("{at}.max_sessions: must be between 1 and 1024"));
             }
             if !(1..=300).contains(&prof.stop_grace_secs) {
                 p.push(format!("{at}.stop_grace_secs: must be between 1 and 300"));

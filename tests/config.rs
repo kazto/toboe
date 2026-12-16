@@ -47,6 +47,45 @@ fn stop_grace_has_a_default_and_a_range() {
     }
 }
 
+#[test]
+fn rate_and_sse_limits_have_defaults_and_ranges() {
+    let c = Config::parse(MINIMAL).unwrap();
+    assert_eq!(
+        (
+            c.limits.rate_per_minute,
+            c.limits.rate_burst,
+            c.limits.max_sse_per_client
+        ),
+        (300, 60, 4)
+    );
+    for (key, bad) in [
+        ("rate_per_minute", "0"),
+        ("rate_per_minute", "100001"),
+        ("rate_burst", "0"),
+        ("rate_burst", "10001"),
+        ("max_sse_per_client", "0"),
+        ("max_sse_per_client", "65"),
+    ] {
+        assert_rejected(&format!("{MINIMAL}[limits]\n{key} = {bad}\n"), key);
+    }
+}
+
+#[test]
+fn profile_session_limit_has_a_range() {
+    let ok = format!("{MINIMAL}max_sessions = 3\n");
+    assert_eq!(
+        Config::parse(&ok).unwrap().profiles["claude"].max_sessions,
+        Some(3)
+    );
+    assert_eq!(
+        Config::parse(MINIMAL).unwrap().profiles["claude"].max_sessions,
+        None
+    );
+    for bad in ["0", "1025"] {
+        assert_rejected(&format!("{MINIMAL}max_sessions = {bad}\n"), "max_sessions");
+    }
+}
+
 fn problems(text: &str) -> Vec<String> {
     match Config::parse(text) {
         Err(ConfigError::Invalid(p)) => p,

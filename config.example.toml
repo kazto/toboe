@@ -16,6 +16,9 @@ client_ca = "/etc/toboe/ca.crt"
 max_sessions = 8
 max_prompt_bytes = 262144
 event_buffer = 1000           # セッションごとに保持するイベント数
+# rate_per_minute = 300       # 端末ごとのレート制限（1 分あたり）
+# rate_burst = 60             # 一度に通せる数
+# max_sse_per_client = 4      # 端末ごとの SSE の同時接続数
 
 # 許可する端末。1 件以上が必要（空だと誰も接続できない）。
 # spki_sha256 は、クライアント証明書の公開鍵（SPKI）の SHA-256（16 進 64 文字）。
@@ -45,6 +48,7 @@ agent = "claude"
 workspace_roots = ["/var/lib/toboe-agent/src"]
 permission_mode = "default"   # default / plan 以外は allow_unsafe = true が必要
 stop_keys = ["ctrl+c", "ctrl+c"]
+# max_sessions = 4       # このプロファイルで同時に動かせる数（省略すると全体の上限だけ）
 # stop_grace_secs = 10   # 正常終了を求めてから、pane を閉じるまで待つ秒数
 
 [profiles.codex]

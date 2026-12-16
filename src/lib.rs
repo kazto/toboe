@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod bind;
 pub mod config;
+pub mod limits;
 pub mod logging;
 pub mod reload;
 pub mod runtime;

@@ -145,7 +145,7 @@ impl Runtime for Fake {
 
 use futures::StreamExt;
 
-fn config(extra: &str) -> Config {
+fn config(extra: &str, claude_extra: &str) -> Config {
     let ws = std::env::temp_dir();
     Config::parse(&format!(
         r#"
@@ -162,13 +162,15 @@ socket = "/run/toboe-herdr/herdr.sock"
 [profiles.claude]
 agent = "claude"
 workspace_roots = ["{}"]
+{claude_extra}
 [profiles.other]
 agent = "codex"
 workspace_roots = ["{}"]
 {extra}
 "#,
         ws.display(),
-        ws.display()
+        ws.display(),
+        claude_extra = claude_extra
     ))
     .unwrap()
 }
@@ -181,10 +183,14 @@ struct App {
 }
 
 fn app(extra: &str) -> App {
+    app_with(extra, "")
+}
+
+fn app_with(extra: &str, claude_extra: &str) -> App {
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     std::fs::create_dir_all(root.join("proj")).unwrap();
-    let mut cfg = config(extra);
+    let mut cfg = config(extra, claude_extra);
     for p in cfg.profiles.values_mut() {
         p.workspace_roots = vec![root.clone()];
     }
@@ -197,11 +203,7 @@ fn app(extra: &str) -> App {
         name: "phone".into(),
         spki: toboe::config::Spki([0u8; 32]),
     };
-    let app = router(AppState {
-        config: Arc::new(cfg),
-        sessions,
-    })
-    .layer(axum::Extension(who));
+    let app = router(AppState::new(Arc::new(cfg), sessions)).layer(axum::Extension(who));
     App {
         app,
         fake,
@@ -757,4 +759,70 @@ async fn delete_while_stopping_does_not_start_a_second_procedure() {
         before + 1,
         "exactly one more procedure"
     );
+}
+
+#[tokio::test]
+async fn requests_are_rate_limited_per_client_with_retry_after() {
+    let a = app("[limits]\nrate_per_minute = 60\nrate_burst = 3\n");
+    for _ in 0..3 {
+        let (s, _) = a.send("GET", "/healthz", None).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    let req = Request::get("/v1/sessions").body(Body::empty()).unwrap();
+    let resp = a.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry: u64 = resp.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=2).contains(&retry), "{retry}");
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(code(&v), "rate_limited");
+    // 拒否されたリクエストは、何も実行しない
+    let (s, _) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert!(a.fake.specs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_request_without_an_authenticated_client_is_refused() {
+    let a = app("");
+    // 認証済みの端末を差し込む層を通さない
+    let cfg = Arc::new(config("", ""));
+    let sessions = Arc::new(Sessions::new(a.fake.clone(), 8));
+    let bare = router(AppState::new(cfg, sessions));
+    let resp = bare
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_per_profile_session_limit_is_separate_from_the_global_one() {
+    let a = app_with("", "max_sessions = 1");
+    let first = a.create().await;
+    let (s, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::TOO_MANY_REQUESTS, "too_many_sessions")
+    );
+    assert!(v["error"]["message"].as_str().unwrap().contains("profile"));
+    // 終了したら、空く
+    a.fake.remove(&first);
+    a.create().await;
 }

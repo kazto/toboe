@@ -66,6 +66,8 @@ pub struct NewSession {
     pub profile: String,
     pub workspace: String,
     pub created_by: String,
+    /// このプロファイルで、同時に動かせる数。
+    pub profile_max: Option<usize>,
 }
 
 pub struct Sessions {
@@ -89,8 +91,13 @@ pub enum StopStart {
 }
 
 /// 上限に達している。
-#[derive(Debug)]
-pub struct Full;
+#[derive(Debug, PartialEq, Eq)]
+pub enum Full {
+    /// 全体の上限（`limits.max_sessions`）。
+    Global,
+    /// プロファイルごとの上限。
+    Profile,
+}
 
 impl Sessions {
     pub fn new(runtime: Arc<dyn Runtime>, max_sessions: usize) -> Self {
@@ -110,7 +117,16 @@ impl Sessions {
         let mut map = self.inner.lock().expect("not poisoned");
         let live = map.values().filter(|r| r.local != Local::Exited).count();
         if live >= self.max_sessions {
-            return Err(Full);
+            return Err(Full::Global);
+        }
+        if let Some(max) = new.profile_max {
+            let same = map
+                .values()
+                .filter(|r| r.local != Local::Exited && r.profile == new.profile)
+                .count();
+            if same >= max {
+                return Err(Full::Profile);
+            }
         }
         let id = SessionId::generate();
         map.insert(
