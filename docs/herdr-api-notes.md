@@ -170,8 +170,7 @@ toboe は起動時に `ping` を送り、`protocol` が対応する値（初期�
 
 - マシンを再起動したときの復元（サーバの再起動での確認にとどまる）
 - 認証済みの claude での `blocked` への遷移と、`visible` の画面の内容
-- ソケットのディレクトリを `0750`、ソケットを `0660`（または `0666`）にする方式で、別ユーザーが接続できるか
-- `session-backups/` の権限
+- 別ユーザーの toboe が、`0660` にしたソケットに接続できるか（#25 で、同じユーザーで `0660` にしても使えることまでは確認した。12.7 を参照）
 - `exec` で起動する場合の、pane のシェルの種類（zsh、bash、fish）ごとの引用規則と、シェルの指定方法
 
 ## 11. 設計ドキュメントへの反映案
@@ -229,6 +228,13 @@ toboe は起動時に `ping` を送り、`protocol` が対応する値（初期�
 
 - 認証なしで claude を起動すると、初回のテーマ選択の画面になる。`agent.start` の直後は `unknown`、少し後に `idle` になる。この画面を `blocked` とは判定しない
 - 認証がないので、許可要求の画面（`blocked`）は再現できていない
+
+### 12.7 ソケットの権限と umask
+
+- ソケットを `chmod 0660` にしても、herdr は通常どおり使えた。`server.reload_config` や新しい workspace の作成では、`0600` に戻らない
+- **サーバを再起動すると `0600` に戻る**。そのため、herdr の起動のたびに `chmod`（と `chgrp`）をかける必要がある（systemd の `ExecStartPost=`）
+- **umask が効く**。`umask 077` で herdr を起動すると、`session.json`、`herdr-server.log`、`session-snapshots/` 内のファイルは `0600`、`session-snapshots/` は `0700` になった。ソケットのディレクトリ（設定ディレクトリ）の権限は umask ではなく、作成時の状態による。systemd の `UMask=0077` と、設定ディレクトリを事前に `0750` で作っておく方法で、保存ファイルの `0644` を締められる
+- 壊れた `session.json` を読み込ませると、`parse_error` で無視され、ファイルはそのまま残った。**`session-backups/` は作られなかった**。復旧用のコピーは `session-snapshots/` に書かれる（`persist.backup` のログ）。`session-backups/` が作られる条件は分からなかったため、権限は未確認のまま。`UMask=0077` で足りると考える
 
 ### 12.6 検証できなかったこと
 
