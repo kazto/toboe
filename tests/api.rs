@@ -36,6 +36,7 @@ struct Fake {
     stops: Mutex<Vec<String>>,
     /// `stop` にかかる時間（ミリ秒）。
     stop_delay_ms: Mutex<u64>,
+    screen: Mutex<String>,
 }
 
 impl Fake {
@@ -102,10 +103,16 @@ impl Runtime for Fake {
         Ok(())
     }
     async fn snapshot(&self, _: &RuntimeHandle) -> Result<Snapshot, RuntimeError> {
-        Ok(Snapshot {
-            text: "hello\nscreen".into(),
-            hash: [0xab; 32],
-        })
+        let text = {
+            let s = self.screen.lock().unwrap();
+            if s.is_empty() {
+                "hello\nscreen".to_string()
+            } else {
+                s.clone()
+            }
+        };
+        let hash = toboe::runtime::herdr::screen_hash(&text);
+        Ok(Snapshot { text, hash })
     }
     async fn stop(
         &self,
@@ -213,7 +220,8 @@ impl App {
         let store = Arc::new(toboe::store::Store::open(&self.db).unwrap());
         let sessions = Arc::new(
             Sessions::with_store(self.fake.clone(), cfg.limits.max_sessions as usize, store)
-                .unwrap(),
+                .unwrap()
+                .with_event_buffer(cfg.limits.event_buffer as usize),
         );
         let who = ClientIdentity {
             name: "phone".into(),
@@ -225,6 +233,27 @@ impl App {
 
     fn restart(self) -> App {
         self.boot()
+    }
+
+    /// `boot` に、モニタを足したもの。
+    fn restart_with_monitor(self) -> App {
+        let mut cfg = config(&self.extra.0, &self.extra.1);
+        for p in cfg.profiles.values_mut() {
+            p.workspace_roots = vec![self.root.clone()];
+        }
+        let store = Arc::new(toboe::store::Store::open(&self.db).unwrap());
+        let sessions = Arc::new(
+            Sessions::with_store(self.fake.clone(), cfg.limits.max_sessions as usize, store)
+                .unwrap()
+                .with_event_buffer(cfg.limits.event_buffer as usize),
+        );
+        sessions.spawn_monitor(Duration::from_millis(30));
+        let who = ClientIdentity {
+            name: "phone".into(),
+            spki: toboe::config::Spki([0u8; 32]),
+        };
+        let app = router(AppState::new(Arc::new(cfg), sessions)).layer(axum::Extension(who));
+        App { app, ..self }
     }
 }
 
@@ -490,7 +519,7 @@ async fn prompts_screen_and_keys() {
         .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["text"], "hello\nscreen");
-    assert_eq!(v["hash"], "ab".repeat(32));
+    assert_eq!(v["hash"].as_str().unwrap().len(), 64);
 
     let (s, _) = a
         .send(
@@ -1037,4 +1066,303 @@ async fn a_running_session_whose_pane_lost_its_agent_is_reported_lost_but_can_re
     // 検知が戻れば、元に戻る（一時的な揺れで、記録は変わらない）
     a.fake.set_agent(&id, Some("claude"), None);
     assert_eq!(status_of(&a, &id).await["status"], "idle");
+}
+
+// ---- SSE（#13） ----
+
+#[derive(Debug, PartialEq)]
+struct Ev {
+    id: Option<String>,
+    event: String,
+    data: Value,
+}
+
+struct Sse {
+    body: std::pin::Pin<
+        Box<dyn futures::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Send>,
+    >,
+    buf: String,
+}
+
+impl Sse {
+    /// 次のイベント。コメント（keep-alive）は読み飛ばす。`None`：ストリームが閉じた。
+    async fn next(&mut self) -> Option<Ev> {
+        loop {
+            if let Some(i) = self.buf.find("\n\n") {
+                let block: String = self.buf.drain(..i + 2).collect();
+                let (mut id, mut event, mut data) = (None, None, String::new());
+                for line in block.lines() {
+                    if let Some(v) = line.strip_prefix("id: ") {
+                        id = Some(v.to_string());
+                    } else if let Some(v) = line.strip_prefix("event: ") {
+                        event = Some(v.to_string());
+                    } else if let Some(v) = line.strip_prefix("data: ") {
+                        data.push_str(v);
+                    }
+                }
+                if let Some(event) = event {
+                    return Some(Ev {
+                        id,
+                        event,
+                        data: serde_json::from_str(&data).unwrap(),
+                    });
+                }
+                continue; // コメントだけのブロック
+            }
+            let chunk = tokio::time::timeout(Duration::from_secs(5), self.body.next())
+                .await
+                .expect("timed out waiting for the stream");
+            match chunk {
+                Some(Ok(b)) => self.buf.push_str(std::str::from_utf8(&b).unwrap()),
+                _ => return None,
+            }
+        }
+    }
+
+    async fn expect(&mut self) -> Ev {
+        self.next().await.expect("the stream ended early")
+    }
+
+    /// 再送と今の状態を読み切って、最後の ID を返す。
+    async fn catch_up(&mut self) -> Option<String> {
+        let mut last = None;
+        loop {
+            let e = self.expect().await;
+            if e.id.is_none() {
+                return last;
+            }
+            last = e.id;
+        }
+    }
+}
+
+impl App {
+    async fn sse(&self, id: &str, last: Option<&str>) -> Result<Sse, (StatusCode, Value)> {
+        let mut b = Request::get(format!("/v1/sessions/{id}/events"));
+        if let Some(l) = last {
+            b = b.header("last-event-id", l);
+        }
+        let resp = self
+            .app
+            .clone()
+            .oneshot(b.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        if resp.status() != StatusCode::OK {
+            let s = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            return Err((s, serde_json::from_slice(&bytes).unwrap()));
+        }
+        assert_eq!(resp.headers()["content-type"], "text/event-stream");
+        Ok(Sse {
+            body: Box::pin(resp.into_body().into_data_stream()),
+            buf: String::new(),
+        })
+    }
+
+    async fn change(&self, id: &str, st: Status) {
+        self.fake.set(id, st);
+        status_of(self, id).await; // 状態が更新され、知らせが出る
+    }
+}
+
+#[tokio::test]
+async fn a_new_stream_starts_with_the_current_status_and_follows_changes() {
+    let a = app("");
+    let id = a.create().await;
+    let mut s = a.sse(&id, None).await.unwrap();
+    let mut seen = vec![];
+    loop {
+        let e = s.expect().await;
+        let last = e.id.is_none();
+        seen.push((e.event.clone(), e.data["status"].clone()));
+        if last {
+            break;
+        }
+    }
+    assert_eq!(seen.last().unwrap(), &("status".to_string(), json!("idle")));
+    a.change(&id, Status::Working).await;
+    let e = s.expect().await;
+    assert_eq!(e.event, "status");
+    assert_eq!(e.data["status"], "working");
+    assert_eq!(e.data["session_id"], json!(id));
+    assert!(e.id.is_some(), "ids are used for resuming");
+}
+
+#[tokio::test]
+async fn resuming_replays_only_what_was_missed() {
+    let a = app("");
+    let id = a.create().await;
+    let mut s = a.sse(&id, None).await.unwrap();
+    let last_id = s.catch_up().await.unwrap();
+    drop(s);
+    a.change(&id, Status::Working).await;
+    a.change(&id, Status::Blocked).await;
+    let mut s = a.sse(&id, Some(&last_id)).await.unwrap();
+    let e1 = s.expect().await;
+    let e2 = s.expect().await;
+    assert_eq!(
+        (&e1.data["status"], &e2.data["status"]),
+        (&json!("working"), &json!("blocked"))
+    );
+    assert!(e1.id.is_some() && e2.id.is_some());
+    // 続いて、今の状態（ID なし）
+    let cur = s.expect().await;
+    assert_eq!((cur.id, &cur.data["status"]), (None, &json!("blocked")));
+}
+
+#[tokio::test]
+async fn unusable_last_event_ids_get_a_reset_first() {
+    let a = app("");
+    let id = a.create().await;
+    for (last, reason) in [
+        ("0".repeat(32) + "-5", "server_restarted"),
+        ("garbage".to_string(), "invalid_last_event_id"),
+    ] {
+        let mut s = a.sse(&id, Some(&last)).await.unwrap();
+        let e = s.expect().await;
+        assert_eq!(
+            (e.event.as_str(), &e.data["reason"], e.id),
+            ("reset", &json!(reason), None)
+        );
+        assert_eq!(s.expect().await.event, "status");
+    }
+}
+
+#[tokio::test]
+async fn an_overflowed_buffer_resets() {
+    let a = app("[limits]\nevent_buffer = 2\n");
+    let id = a.create().await;
+    let mut s = a.sse(&id, None).await.unwrap();
+    let old = s.catch_up().await.unwrap();
+    drop(s);
+    for st in [
+        Status::Working,
+        Status::Blocked,
+        Status::Idle,
+        Status::Working,
+    ] {
+        a.change(&id, st).await;
+    }
+    let mut s = a.sse(&id, Some(&old)).await.unwrap();
+    assert_eq!(s.expect().await.data["reason"], "buffer_overflow");
+}
+
+#[tokio::test]
+async fn a_client_that_falls_behind_gets_a_reset_and_is_disconnected() {
+    let a = app("[limits]\nevent_buffer = 2\n");
+    let id = a.create().await;
+    let mut s = a.sse(&id, None).await.unwrap();
+    // 読まないうちに、バッファの容量より多くのイベントが出る
+    for st in [
+        Status::Working,
+        Status::Blocked,
+        Status::Idle,
+        Status::Working,
+        Status::Blocked,
+    ] {
+        a.change(&id, st).await;
+    }
+    let mut last = None;
+    while let Some(e) = s.next().await {
+        last = Some((e.event, e.data["reason"].clone()));
+    }
+    assert_eq!(last.unwrap(), ("reset".to_string(), json!("lagged")));
+}
+
+#[tokio::test]
+async fn exit_closes_the_stream_and_frees_the_buffer() {
+    let a = app("");
+    *a.fake.graceful_works.lock().unwrap() = true;
+    let id = a.create().await;
+    let mut s = a.sse(&id, None).await.unwrap();
+    s.catch_up().await;
+    a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    let mut kinds = vec![];
+    while let Some(e) = s.next().await {
+        kinds.push((e.event, e.data["status"].clone()));
+    }
+    assert_eq!(kinds.last().unwrap().0, "exit", "{kinds:?}");
+    assert!(kinds.iter().any(|k| k.1 == json!("exited")));
+    // 終わったセッションに接続すると、今の状態だけを受け取って、閉じる
+    let mut s = a.sse(&id, None).await.unwrap();
+    let e = s.expect().await;
+    assert_eq!(
+        (e.event.as_str(), &e.data["status"]),
+        ("status", &json!("exited"))
+    );
+    assert!(s.next().await.is_none());
+}
+
+#[tokio::test]
+async fn output_is_sent_only_when_the_screen_changes_and_has_no_id() {
+    let a = app("");
+    let id = a.create().await;
+    let mut s = a.sse(&id, None).await.unwrap();
+    s.catch_up().await;
+    let first = s.expect().await;
+    assert_eq!(first.event, "output");
+    assert_eq!(first.id, None, "output has no id, so it is never replayed");
+    assert_eq!(first.data["text"], "hello\nscreen");
+    // 変わらない間は、何も送らない（取り直しの間隔を、2 回分は超えて待つ）
+    let quiet = tokio::time::timeout(Duration::from_millis(2300), s.next()).await;
+    assert!(
+        quiet.is_err(),
+        "nothing is sent while the screen is unchanged: {quiet:?}"
+    );
+    // 変わったときに送る
+    *a.fake.screen.lock().unwrap() = "changed".into();
+    let next = s.expect().await;
+    assert_eq!(
+        (next.event.as_str(), &next.data["text"]),
+        ("output", &json!("changed"))
+    );
+}
+
+#[tokio::test]
+async fn the_per_client_stream_limit_is_enforced_and_released_on_disconnect() {
+    let a = app("[limits]\nmax_sse_per_client = 1\n");
+    let id = a.create().await;
+    let s = a.sse(&id, None).await.unwrap();
+    let (st, v) = a.sse(&id, None).await.err().unwrap();
+    assert_eq!((st, code(&v)), (StatusCode::TOO_MANY_REQUESTS, "sse_limit"));
+    drop(s);
+    for _ in 0..50 {
+        if a.sse(&id, None).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the permit was never released");
+}
+
+#[tokio::test]
+async fn streams_for_unknown_sessions_are_404_and_other_methods_are_refused() {
+    let a = app("");
+    for bad in ["ses_ffffffffffffffff", "bad"] {
+        let (st, v) = a.sse(bad, None).await.err().unwrap();
+        assert_eq!((st, code(&v)), (StatusCode::NOT_FOUND, "session_not_found"));
+    }
+    let id = a.create().await;
+    let (s, _) = a
+        .send("POST", &format!("/v1/sessions/{id}/events"), Some("{}"))
+        .await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+/// 誰も問い合わせなくても、モニタが状態の変化を拾って、接続に届ける。
+#[tokio::test]
+async fn the_monitor_publishes_changes_nobody_asked_about() {
+    let a = app("");
+    let id = a.create().await;
+    let a = a.restart_with_monitor();
+    let mut s = a.sse(&id, None).await.unwrap();
+    s.catch_up().await;
+    a.fake.set(&id, Status::Blocked); // 誰も GET しない
+    loop {
+        let e = s.expect().await;
+        if e.event == "status" && e.data["status"] == "blocked" {
+            break;
+        }
+    }
 }

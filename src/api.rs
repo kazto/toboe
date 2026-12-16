@@ -96,6 +96,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sessions/{id}/prompts", post(prompt))
         .route("/v1/sessions/{id}/screen", get(screen))
         .route("/v1/sessions/{id}/keys", post(keys))
+        .route("/v1/sessions/{id}/events", get(session_events))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(axum::middleware::from_fn_with_state(
@@ -590,4 +591,121 @@ async fn rate_limit(
             resp
         }
     }
+}
+
+/// 画面（`output`）を取り直す間隔。変わっていなければ、送らない（間引き）。
+const OUTPUT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn sse_event(
+    hub: &crate::events::EventHub,
+    ev: &crate::events::Event,
+) -> axum::response::sse::Event {
+    axum::response::sse::Event::default()
+        .id(hub.event_id(ev))
+        .event(ev.kind)
+        .data(&*ev.data)
+}
+
+/// ID のないイベント。`Last-Event-ID` を進めたくないもの（`reset`、今の状態、画面）に使う。
+fn plain_event(kind: &str, data: String) -> axum::response::sse::Event {
+    axum::response::sse::Event::default().event(kind).data(data)
+}
+
+/// セッションのイベントストリーム（SSE、設計 8.5）。
+///
+/// 送る順：`reset`（再送できないときだけ）、`Last-Event-ID` より後のイベント、今の状態（`status`）、
+/// 以後のイベントと、画面の更新（`output`）。`exit` を送ったら、ストリームを閉じる。
+/// 画面は、接続ごとに取って送るだけで、保存も再送もしない（設計 5.4）。
+async fn session_events(
+    State(state): State<AppState>,
+    Extension(who): Extension<ClientIdentity>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<
+    axum::response::sse::Sse<
+        impl futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+    >,
+    ApiError,
+> {
+    use futures::StreamExt;
+    use tokio_stream::wrappers::BroadcastStream;
+    use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+
+    let id = parse_id(&id)?;
+    // 存在の確認を兼ねて、状態を最新にする（`status` が、まだ出ていないセッションのために）
+    state
+        .sessions
+        .get(&id)
+        .await
+        .map_err(runtime_error)?
+        .ok_or_else(session_not_found)?;
+    let permit = state.sse.acquire(&who.name).ok_or(ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "sse_limit",
+        "too many event streams",
+    ))?;
+    let last = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let hub = state.sessions.hub().clone();
+    let sub = hub.subscribe(&id, last.as_deref());
+    let runtime = state.sessions.runtime().clone();
+    let client = who.name.clone();
+    tracing::info!(client = %client, session = %id, resumed = last.is_some(), "event stream opened");
+
+    let stream = async_stream::stream! {
+        let _permit = permit; // 接続が続く間、枠を持つ
+        if let Some(reason) = sub.reset {
+            yield Ok(plain_event("reset", serde_json::json!({"reason": reason}).to_string()));
+        }
+        for ev in &sub.replay {
+            yield Ok(sse_event(&hub, ev));
+        }
+        if let Some((status, stop_error)) = sub.current {
+            let mut data = serde_json::json!({"session_id": id.as_str(), "status": status});
+            if stop_error {
+                data["stop_error"] = serde_json::json!("could not confirm that the session ended");
+            }
+            yield Ok(plain_event("status", data.to_string()));
+        }
+        let Some(rx) = sub.live else { return };
+        let mut live = BroadcastStream::new(rx);
+        let handle = crate::runtime::RuntimeHandle::new(id.clone());
+        let mut tick = tokio::time::interval(OUTPUT_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_hash: Option<[u8; 32]> = None;
+        loop {
+            tokio::select! {
+                item = live.next() => match item {
+                    Some(Ok(ev)) => {
+                        let done = ev.kind == "exit";
+                        yield Ok(sse_event(&hub, &ev));
+                        if done { break; }
+                    }
+                    // 送信が追いつかない：黙って止めず、取り直すよう伝えてから切る
+                    Some(Err(BroadcastStreamRecvError::Lagged(_))) => {
+                        yield Ok(plain_event("reset", serde_json::json!({"reason": "lagged"}).to_string()));
+                        break;
+                    }
+                    None => break,
+                },
+                _ = tick.tick() => {
+                    // 画面が変わったときだけ送る。取れなければ、次の機会に
+                    if let Ok(snap) = runtime.snapshot(&handle).await
+                        && last_hash != Some(snap.hash)
+                    {
+                        last_hash = Some(snap.hash);
+                        let hash: String = snap.hash.iter().map(|b| format!("{b:02x}")).collect();
+                        yield Ok(plain_event(
+                            "output",
+                            serde_json::json!({"session_id": id.as_str(), "text": snap.text, "hash": hash}).to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        tracing::info!(client = %client, session = %id, "event stream closed");
+    };
+    Ok(axum::response::sse::Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default()))
 }

@@ -92,8 +92,10 @@ pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError
     let store = Arc::new(Store::open(&config.sessions.db_path).map_err(ServerError::Store)?);
     let sessions = Arc::new(
         Sessions::with_store(runtime, config.limits.max_sessions as usize, store)
-            .map_err(ServerError::Store)?,
+            .map_err(ServerError::Store)?
+            .with_event_buffer(config.limits.event_buffer as usize),
     );
+    let _monitor = sessions.spawn_monitor(Duration::from_secs(3));
     let state = AppState::new(Arc::new(config), sessions);
     MtlsServer::new(listener, tls, handle, router(state))
         .serve(async move { shutdown.wait().await })

@@ -20,6 +20,7 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::events::EventHub;
 use crate::runtime::{
     Key, Runtime, RuntimeAgent, RuntimeError, RuntimeHandle, SessionId, Status, StopMode,
     StopOutcome,
@@ -84,6 +85,7 @@ pub struct Sessions {
     max_sessions: usize,
     inner: Mutex<HashMap<SessionId, Record>>,
     store: Option<Arc<Store>>,
+    hub: Arc<EventHub>,
 }
 
 /// `begin_stop` の結果。
@@ -118,7 +120,18 @@ impl Sessions {
             max_sessions,
             inner: Mutex::new(HashMap::new()),
             store: None,
+            hub: Arc::new(EventHub::new(1000)),
         }
+    }
+
+    /// セッションごとのイベントの保持数（`limits.event_buffer`）。登録簿を共有する前に呼ぶ。
+    pub fn with_event_buffer(mut self, cap: usize) -> Self {
+        self.hub = Arc::new(EventHub::new(cap));
+        self
+    }
+
+    pub fn hub(&self) -> &Arc<EventHub> {
+        &self.hub
     }
 
     /// 保存先つき。保存してある記録を読み込む（実行基盤との突き合わせは、最初の問い合わせで行う）。
@@ -160,6 +173,7 @@ impl Sessions {
             max_sessions,
             inner: Mutex::new(map),
             store: Some(store),
+            hub: Arc::new(EventHub::new(1000)),
         })
     }
 
@@ -224,7 +238,34 @@ impl Sessions {
             }
         }
         map.insert(id.clone(), rec);
+        self.hub
+            .announce_status(&id, Status::Starting.as_str(), false);
         Ok(id)
+    }
+
+    /// 状態の変化を、実行基盤のイベントと、一定間隔の確認で拾って、購読者に知らせる。
+    /// 状態は、問い合わせのたびに更新されるが、誰も問い合わせなくても、SSE の接続には届ける。
+    pub fn spawn_monitor(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
+        use futures::StreamExt;
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut events = this.runtime.events();
+            let mut tick = tokio::time::interval(interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    ev = events.next() => {
+                        if ev.is_none() {
+                            // 実行基盤のイベントが止まった。確認だけで続ける
+                            events = futures::stream::pending().boxed();
+                        }
+                    }
+                    _ = tick.tick() => {}
+                }
+                // 取りこぼし（`Resync`）も、ここで状態を取り直して埋める
+                let _ = this.list().await;
+            }
+        })
     }
 
     /// 起動に成功した。
@@ -262,6 +303,8 @@ impl Sessions {
                 rec.stop_in_flight = true;
                 rec.stop_failed = false;
                 self.save(id, rec);
+                self.hub
+                    .announce_status(id, Status::Stopping.as_str(), false);
                 StopStart::Started
             }
         }
@@ -308,6 +351,12 @@ impl Sessions {
                 tracing::error!(session = %id, "could not confirm that the session ended; it stays in `stopping`");
             }
             self.save(id, rec);
+            if gone {
+                self.hub.announce_status(id, Status::Exited.as_str(), false);
+            } else {
+                self.hub
+                    .announce_status(id, Status::Stopping.as_str(), true);
+            }
         }
     }
 
@@ -340,6 +389,8 @@ impl Sessions {
         if (rec.local, rec.stop_failed) != before {
             self.save(id, rec);
         }
+        self.hub
+            .announce_status(id, v.status, v.stop_error.is_some());
         v
     }
 }
