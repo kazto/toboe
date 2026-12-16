@@ -172,6 +172,8 @@ pub struct Audit {
     /// プロンプトや回答の本文を監査ログに記録する。既定は記録しない（設計 5.4）。
     pub log_payloads: bool,
     pub retention_days: u32,
+    /// 監査ログのディレクトリ。日ごとのファイルを置く。`toboe` ユーザーだけが読み書きできる。
+    pub dir: PathBuf,
 }
 
 impl Default for Audit {
@@ -179,6 +181,7 @@ impl Default for Audit {
         Self {
             log_payloads: false,
             retention_days: 365,
+            dir: PathBuf::from("/var/lib/toboe/audit"),
         }
     }
 }
@@ -340,6 +343,7 @@ impl Config {
             36_500,
             &mut p,
         );
+        check_path("audit.dir", &self.audit.dir, &mut p);
         check_path("sessions.db_path", &self.sessions.db_path, &mut p);
         check_range(
             "sessions.retention_days",

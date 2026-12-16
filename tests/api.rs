@@ -188,6 +188,8 @@ struct App {
     root: std::path::PathBuf,
     db: std::path::PathBuf,
     extra: (String, String),
+    /// 監査ログのディレクトリと、`log_payloads`。
+    audit: Option<(std::path::PathBuf, bool)>,
     _dir: Arc<tempfile::TempDir>,
 }
 
@@ -205,6 +207,7 @@ fn app_with(extra: &str, claude_extra: &str) -> App {
         db: root.join("toboe.db"),
         root,
         extra: (extra.into(), claude_extra.into()),
+        audit: None,
         _dir: dir,
     };
     a.boot()
@@ -227,7 +230,13 @@ impl App {
             name: "phone".into(),
             spki: toboe::config::Spki([0u8; 32]),
         };
-        let app = router(AppState::new(Arc::new(cfg), sessions)).layer(axum::Extension(who));
+        let mut state = AppState::new(Arc::new(cfg), sessions);
+        if let Some((dir, payloads)) = &self.audit {
+            state = state.with_audit(Arc::new(
+                toboe::audit::AuditLog::open(dir, *payloads, 30).unwrap(),
+            ));
+        }
+        let app = router(state).layer(axum::Extension(who));
         App { app, ..self }
     }
 
@@ -1611,4 +1620,84 @@ async fn the_all_sessions_stream_works_with_no_sessions_and_when_the_runtime_is_
         (st, code(&v)),
         (StatusCode::SERVICE_UNAVAILABLE, "runtime_unavailable")
     );
+}
+
+fn audit_rows(a: &App) -> Vec<Value> {
+    let dir = &a.audit.as_ref().unwrap().0;
+    let mut rows = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        for l in std::fs::read_to_string(e.path()).unwrap().lines() {
+            rows.push(serde_json::from_str(l).unwrap());
+        }
+    }
+    rows
+}
+
+#[tokio::test]
+async fn operations_are_audited_without_bodies_by_default() {
+    let mut a = app("");
+    a.audit = Some((a.root.join("audit"), false));
+    let a = a.boot();
+    let id = a.create().await;
+    let p = format!("/v1/sessions/{id}/prompts");
+    a.send("POST", &p, Some(r#"{"text":"hunter2"}"#)).await;
+    a.send(
+        "POST",
+        &format!("/v1/sessions/{id}/keys"),
+        Some(r#"{"keys":["1"]}"#),
+    )
+    .await;
+    a.send("GET", &format!("/v1/sessions/{id}/screen"), None)
+        .await;
+    a.send("GET", "/v1/sessions/ses_00000000000000000000000000/x", None)
+        .await;
+    a.send("GET", "/healthz", None).await;
+
+    let rows = audit_rows(&a);
+    let ops: Vec<_> = rows.iter().map(|r| r["op"].as_str().unwrap()).collect();
+    assert_eq!(
+        ops,
+        [
+            "session.create",
+            "session.prompt",
+            "session.keys",
+            "session.screen",
+            "other"
+        ]
+    );
+    assert!(rows.iter().all(|r| r["client"] == "phone"));
+    assert_eq!(rows[0]["status"], 201);
+    assert_eq!(rows[0]["result"], "ok");
+    assert_eq!(rows[0]["detail"]["profile"], "claude");
+    assert_eq!(rows[1]["session"], id);
+    assert_eq!(rows[1]["detail"]["bytes"], 7);
+    assert_eq!(rows[2]["detail"]["count"], 1);
+    assert_eq!(rows[4]["result"], "error");
+    // 本文は、どこにも書かない。画面の内容も
+    let raw = serde_json::to_string(&rows).unwrap();
+    assert!(!raw.contains("hunter2"));
+    assert!(rows.iter().all(|r| r.get("payload").is_none()));
+}
+
+#[tokio::test]
+async fn payloads_are_audited_only_when_enabled() {
+    let mut a = app("");
+    a.audit = Some((a.root.join("audit"), true));
+    let a = a.boot();
+    let id = a.create().await;
+    a.send(
+        "POST",
+        &format!("/v1/sessions/{id}/prompts"),
+        Some(r#"{"text":"hunter2"}"#),
+    )
+    .await;
+    a.send(
+        "POST",
+        &format!("/v1/sessions/{id}/keys"),
+        Some(r#"{"keys":["1","enter"]}"#),
+    )
+    .await;
+    let rows = audit_rows(&a);
+    assert_eq!(rows[1]["payload"]["text"], "hunter2");
+    assert_eq!(rows[2]["payload"]["keys"], json!(["1", "enter"]));
 }

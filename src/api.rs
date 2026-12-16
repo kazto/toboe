@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, MatchedPath, Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -13,6 +13,7 @@ use axum::{Extension, Json, Router};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::audit::AuditLog;
 use crate::auth::ClientIdentity;
 use crate::config::{Config, Profile};
 use crate::limits::{RateLimiter, SseLimiter};
@@ -27,6 +28,8 @@ pub struct AppState {
     pub rate: Arc<RateLimiter>,
     /// SSE の同時接続数の上限（#13 で使う）。
     pub sse: Arc<SseLimiter>,
+    /// 監査ログ（設計 5.4）。
+    pub audit: Arc<AuditLog>,
 }
 
 impl AppState {
@@ -37,9 +40,24 @@ impl AppState {
             sse: Arc::new(SseLimiter::new(l.max_sse_per_client as usize)),
             config,
             sessions,
+            audit: Arc::new(AuditLog::disabled()),
         }
     }
+
+    /// 監査ログを使う。
+    pub fn with_audit(mut self, audit: Arc<AuditLog>) -> Self {
+        self.audit = audit;
+        self
+    }
 }
+
+/// 監査ログに足す、本文を含まない補足。ハンドラがレスポンスの拡張に入れる。
+#[derive(Clone)]
+struct AuditDetail(serde_json::Value);
+
+/// 監査ログに足す本文（プロンプト、キー）。`audit.log_payloads` のときだけ書かれる。
+#[derive(Clone)]
+struct AuditPayload(serde_json::Value);
 
 /// エラーの形式：`{"error":{"code":"...","message":"..."}}`。
 /// メッセージに、内部のパスやコマンドラインを含めない（設計 8.7）。
@@ -104,6 +122,8 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             rate_limit,
         ))
+        // 一番外側。レート制限で断った操作も記録する
+        .layer(axum::middleware::from_fn_with_state(state.clone(), audit))
         .with_state(state)
 }
 
@@ -255,7 +275,7 @@ async fn create_session(
     State(state): State<AppState>,
     Extension(who): Extension<ClientIdentity>,
     ApiJson(req): ApiJson<CreateSession>,
-) -> Result<(StatusCode, Json<SessionView>), ApiError> {
+) -> Result<(StatusCode, Extension<AuditDetail>, Json<SessionView>), ApiError> {
     let profile = state
         .config
         .profiles
@@ -340,7 +360,11 @@ async fn create_session(
         .await
         .map_err(runtime_error)?
         .ok_or_else(session_not_found)?;
-    Ok((StatusCode::CREATED, Json(view)))
+    let detail = AuditDetail(serde_json::json!({
+        "profile": view.profile,
+        "workspace": view.workspace,
+    }));
+    Ok((StatusCode::CREATED, Extension(detail), Json(view)))
 }
 
 #[derive(Serialize)]
@@ -397,7 +421,15 @@ async fn prompt(
     Extension(who): Extension<ClientIdentity>,
     Path(id): Path<String>,
     ApiJson(req): ApiJson<PromptRequest>,
-) -> Result<(StatusCode, Json<Accepted>), ApiError> {
+) -> Result<
+    (
+        StatusCode,
+        Extension<AuditDetail>,
+        Extension<AuditPayload>,
+        Json<Accepted>,
+    ),
+    ApiError,
+> {
     let id = parse_id(&id)?;
     if req.text.is_empty() {
         return Err(ApiError::new(
@@ -423,7 +455,12 @@ async fn prompt(
         .map_err(runtime_error)?;
     // 本文は、記録しない（設計 5.4）。長さだけ
     tracing::info!(client = %who.name, session = %id, bytes = req.text.len(), "prompt sent");
-    Ok((StatusCode::ACCEPTED, Json(Accepted { accepted: true })))
+    Ok((
+        StatusCode::ACCEPTED,
+        Extension(AuditDetail(serde_json::json!({ "bytes": req.text.len() }))),
+        Extension(AuditPayload(serde_json::json!({ "text": req.text }))),
+        Json(Accepted { accepted: true }),
+    ))
 }
 
 #[derive(Serialize)]
@@ -471,7 +508,14 @@ async fn keys(
     Extension(who): Extension<ClientIdentity>,
     Path(id): Path<String>,
     ApiJson(req): ApiJson<KeysRequest>,
-) -> Result<Json<Accepted>, ApiError> {
+) -> Result<
+    (
+        Extension<AuditDetail>,
+        Extension<AuditPayload>,
+        Json<Accepted>,
+    ),
+    ApiError,
+> {
     let id = parse_id(&id)?;
     if req.keys.is_empty() || req.keys.len() > MAX_KEYS {
         return Err(ApiError::new(
@@ -499,7 +543,11 @@ async fn keys(
         .map_err(runtime_error)?;
     // どのキーかは、記録しない（回答の内容になりうる）。個数だけ
     tracing::info!(client = %who.name, session = %id, count = keys.len(), "keys sent");
-    Ok(Json(Accepted { accepted: true }))
+    Ok((
+        Extension(AuditDetail(serde_json::json!({ "count": keys.len() }))),
+        Extension(AuditPayload(serde_json::json!({ "keys": req.keys }))),
+        Json(Accepted { accepted: true }),
+    ))
 }
 
 /// pane を閉じてから、なくなったことを確認するまで待つ時間。
@@ -743,4 +791,59 @@ async fn all_events(
     let sub = hub.subscribe_all(last.as_deref());
     tracing::info!(client = %who.name, resumed = last.is_some(), "all-sessions event stream opened");
     Ok(event_stream(hub, sub, permit, None, false))
+}
+
+/// 操作の名前。ルートの形（`MatchedPath`）と、メソッドから決める。
+fn operation(method: &axum::http::Method, route: Option<&str>) -> Option<&'static str> {
+    use axum::http::Method;
+    Some(match (method, route?) {
+        (&Method::GET, "/healthz") => return None,
+        (&Method::GET, "/v1/profiles") => "profile.list",
+        (&Method::GET, "/v1/sessions") => "session.list",
+        (&Method::POST, "/v1/sessions") => "session.create",
+        (&Method::GET, "/v1/sessions/{id}") => "session.get",
+        (&Method::DELETE, "/v1/sessions/{id}") => "session.stop",
+        (&Method::POST, "/v1/sessions/{id}/prompts") => "session.prompt",
+        (&Method::GET, "/v1/sessions/{id}/screen") => "session.screen",
+        (&Method::POST, "/v1/sessions/{id}/keys") => "session.keys",
+        _ => "other",
+    })
+}
+
+/// 監査ログ（設計 5.4）。「時刻、端末名、操作、対象セッション、結果」を、操作のたびに記録する。
+/// 本文は、ハンドラが拡張で渡したものだけを、`audit.log_payloads` のときに書く。
+async fn audit(
+    State(state): State<AppState>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let who = req
+        .extensions()
+        .get::<ClientIdentity>()
+        .map(|w| w.name.clone());
+    let method = req.method().clone();
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_owned());
+    // 対象のセッション。形が正しいものだけ（クライアントの入力を、そのまま書かない）
+    let session = req
+        .uri()
+        .path()
+        .strip_prefix("/v1/sessions/")
+        .and_then(|rest| rest.split('/').next())
+        .and_then(SessionId::parse);
+    let resp = next.run(req).await;
+    let (Some(who), Some(op)) = (who, operation(&method, route.as_deref().or(Some("-")))) else {
+        return resp;
+    };
+    state.audit.record(
+        &who,
+        op,
+        session.as_ref().map(SessionId::as_str),
+        resp.status().as_u16(),
+        resp.extensions().get::<AuditDetail>().map(|d| &d.0),
+        resp.extensions().get::<AuditPayload>().map(|d| &d.0),
+    );
+    resp
 }
