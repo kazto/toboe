@@ -1,0 +1,495 @@
+# toboe 設計ドキュメント
+
+- ステータス: ドラフト
+- 最終更新: 2026-12-16
+
+## 1. 概要
+
+toboe は、リモートマシン上で動く AI コーディングエージェント（Claude Code、Codex など）を HTTP 経由で操作するためのゲートウェイです。
+
+名前は「遠吠え（tōboe）」と楽器の「oboe」にかけています。離れた場所から声で群れを動かす牧羊犬のように、遠くのエージェントたちへ合図を送ることを表しています。
+
+前身の [agent-gateway](https://github.com/kazto/agent-gateway) を置き換えるものとして、セキュリティと設計を一から見直します。
+
+## 2. 要件
+
+### 2.1 機能要件
+
+| # | 要件 | 優先度 |
+|---|------|--------|
+| F1 | HTTP プロトコルで通信する | 必須 |
+| F2 | エージェントを起動できる | 必須 |
+| F3 | エージェントに指示（プロンプト）を送れる | 必須 |
+| F4 | エージェントからの問い合わせ（許可要求・質問）を受け取り、回答できる | 必須 |
+| F5 | エージェントを終了できる | 必須 |
+| F6 | セッションを保持できる（クライアントや gateway が切断・再起動しても作業が続く） | 推奨 |
+
+### 2.2 非機能要件
+
+| # | 要件 |
+|---|------|
+| N1 | 許可した端末以外からは通信できない（他人に通信を許さない） |
+| N2 | 認証を突破されても、被害をサンドボックスの内側に閉じ込める（下記参照） |
+| N3 | 秘密情報（認証情報、入力内容、画面の内容）がログや URL に残らない |
+| N4 | 誰が・いつ・何をしたかを後から追え、その記録をエージェントが改ざんできない |
+| N5 | gateway 自体は薄く保ち、状態の大部分を実行基盤に任せる |
+
+N2 について：toboe の目的はコマンドを実行できるエージェントを遠隔操作することなので、認証を突破されれば、エージェント経由でコマンドを実行されることは避けられません（プロンプトでの指示、許可要求への承認、Claude Code の `!` によるシェル実行、生のキー入力など）。toboe が保証するのは次の 2 点です。
+
+1. 起動できるのはサーバ側で定義したプロファイルだけで、起動するプログラム・引数・環境変数・権限モードをクライアントが変えられない
+2. エージェントはサンドボックスの中で動き、toboe・herdr・監査ログ・許可されたワークスペース以外のファイルには触れられない
+
+## 3. 背景：agent-gateway の問題点
+
+agent-gateway のコードを読んで見つかった問題です。toboe ではこれらをすべて解消します。
+
+### 3.1 セキュリティ
+
+1. 既定で `0.0.0.0:3000` の平文 HTTP で待ち受けるため、トークンがネットワーク上で盗聴されうる
+2. 自動生成したトークンを `tracing::info!` でログに出力しており、journal を読めるユーザーに漏れる
+3. `?token=` による認証を受け付けるため、トークンがプロキシやアクセスログに残りうる
+4. `POST /agents` で `command`・`args`・`env`・`cwd` を自由に指定できる。設定ファイルのプロファイルを素通りでき、`env` で `LD_PRELOAD` なども渡せるため、トークンの保持がそのまま任意コード実行になる
+5. 単一の共有トークンしかなく、端末ごとの失効ができない
+6. stdin の全履歴を保持し、WebSocket 接続時に再送するため、入力した秘密情報が残る
+
+### 3.2 設計
+
+1. 状態がすべてプロセス内メモリにあり、gateway の停止でエージェントも全滅する
+2. 終了したセッションがマップから削除されず（`remove` が未使用）、1 セッションあたり最大 2 MiB のバッファが溜まり続ける
+3. WebSocket の送信ループが `while let Ok(..) = rx.recv()` のため、`broadcast` が `Lagged` を返すと黙って配信が止まる
+4. `stop` が kill の失敗を無視して `Exited` と記録する
+5. 問い合わせの検出を PTY 画面のスクレイピングに頼っており、TUI の表示変更で壊れる
+
+### 3.3 toboe での対応
+
+| 問題 | 対応 | 参照 |
+|------|------|------|
+| 3.1-1 平文・全開放 | tailnet のアドレスにだけ bind し、HTTPS + mTLS を必須にする | 5.1, 5.2 |
+| 3.1-2 トークンのログ出力 | トークンを持たない。秘密鍵・画面内容をログに出さない | 5.2, 5.4 |
+| 3.1-3 クエリ文字列での認証 | 認証は mTLS のみ | 5.2 |
+| 3.1-4 任意コマンドの指定 | プロファイルのみ起動可。env・引数・権限モードはサーバ側で固定 | 5.3 |
+| 3.1-5 端末ごとに失効できない | 端末ごとの証明書と SPKI 許可リスト | 5.2 |
+| 3.1-6 入力履歴の保持と再送 | 入力は保持しない。再送するのはイベント（画面）だけで、メモリ上に限る | 8.5 |
+| 3.2-1 gateway 停止でエージェントが全滅 | プロセスは herdr が持つ | 4, 6.3 |
+| 3.2-2 終了セッションのバッファ肥大 | 終了後のバッファ解放と保持期間を定める | 6.6 |
+| 3.2-3 `Lagged` で配信が止まる | 遅れたクライアントには `reset` を送って切断し、再接続させる | 8.5 |
+| 3.2-4 kill 失敗を無視 | 停止手順を段階化し、終了を確認してから `exited` にする | 6.5 |
+| 3.2-5 画面スクレイピング | 状態は herdr の報告を使う。問い合わせの中身は画面を人が読む（将来 ACP） | 6.4, 7 |
+
+## 4. アーキテクチャ
+
+```
+ ┌──────────┐   HTTPS + mTLS    ┌──────────────┐   Unix socket   ┌─────────┐    ┌──────────────┐
+ │ client   │ ───────────────▶ │ toboe        │ ─────────────▶ │ herdr   │──▶ │ agents       │
+ │ (CLI/UI) │   (tailnet only)  │ (gateway)    │   (NDJSON)      │ server  │    │ (sandboxed)  │
+ └──────────┘                   └──────────────┘                 └─────────┘    └──────────────┘
+   user: -                        user: toboe                      user: toboe-agent
+                                   │  認証・認可
+                                   │  監査ログ
+                                   │  イベント中継
+                                   └─ SQLite（メタデータ）
+```
+
+- **toboe（gateway）**: 認証・認可・監査・イベント中継だけを担う。エージェントのプロセスは持たない
+- **herdr（実行基盤）**: エージェントのプロセス、端末、セッションの永続化を担う
+- **SQLite**: toboe のセッション ID と herdr 側の識別子の対応、作成者、監査ログを保存する
+
+gateway がプロセスを持たないので、toboe を再起動・更新してもエージェントは動き続けます。
+
+### 4.1 実行基盤の抽象化
+
+将来 ACP（Agent Client Protocol）など別の実行基盤を追加できるよう、実行基盤とのやり取りを trait で抽象化します。
+
+```rust
+#[async_trait]
+trait Runtime {
+    async fn start(&self, spec: &AgentSpec) -> Result<RuntimeHandle>;
+    async fn list(&self) -> Result<Vec<RuntimeAgent>>;          // 起動時の突き合わせ用
+    async fn prompt(&self, h: &RuntimeHandle, text: &str) -> Result<()>;
+    async fn answer(&self, h: &RuntimeHandle, inquiry: &Inquiry, answer: &Answer) -> Result<()>;
+    async fn send_keys(&self, h: &RuntimeHandle, keys: &[Key]) -> Result<()>;
+    async fn snapshot(&self, h: &RuntimeHandle) -> Result<Snapshot>;
+    async fn stop(&self, h: &RuntimeHandle, mode: StopMode) -> Result<StopOutcome>;
+    fn events(&self) -> BoxStream<'static, RuntimeEvent>;
+}
+```
+
+- `RuntimeEvent` が運ぶ状態は toboe 独自の状態（6.2）に変換済みとし、herdr 固有の値を API に漏らさない
+- `Answer` は `Keys(Vec<Key>)` と `OptionId(String)`（ACP 用）の enum とする
+
+初期実装は `HerdrRuntime` のみとします。
+
+## 5. セキュリティ設計
+
+### 5.1 ネットワーク層
+
+- Tailscale または WireGuard のインターフェースのアドレスにだけ bind する
+- `0.0.0.0` / `::` への bind は設定で明示しない限り拒否する
+- インターネットに直接公開しない
+- 起動時に tailnet のアドレスがまだない場合に備え、systemd で `After=tailscaled.service` を指定し、bind に失敗したら一定時間リトライする
+
+### 5.2 認証（mTLS）
+
+- 自前の CA で、端末ごとにクライアント証明書を発行する
+- rustls の `WebPkiClientVerifier` で、CA に連なるクライアント証明書を必須にする
+- 加えて、証明書の **SPKI（公開鍵）の SHA-256** を許可リストで照合する。証明書全体ではなく公開鍵で照合するので、同じ鍵で証明書を更新しても許可リストを変えなくてよい
+- 照合は `WebPkiClientVerifier` を包む独自の `ClientCertVerifier` でハンドシェイク中に行い、許可リストにない端末は TLS の段階で拒否する。照合済みの端末名は、tokio-rustls の自前 acceptor から axum のリクエスト拡張に渡す
+- **端末名は許可リスト（設定ファイルの `[[clients]] name`）から引く**。証明書の CN は使わない（CA の鍵が漏れた場合に CN を偽れるため）
+- 端末をなくしたら、許可リストから外して SIGHUP を送る。toboe は再起動せずに許可リストを読み直す。すでに確立している接続（SSE を含む）も、読み直した時点で切断する
+- トークン認証は持たない。URL のクエリ文字列による認証も持たない
+
+証明書の発行・失効を楽にするため、`toboe cert issue <端末名>` / `toboe cert revoke <端末名>` のようなサブコマンドを用意する（要検討）。
+
+スマートフォンのブラウザでクライアント証明書を扱うのは手間がかかる（iOS では構成プロファイルでのインストールが必要など）。M1 の段階で実機で検証する。運用に耐えない場合は、Tailscale の LocalAPI（`whois`）で接続元のノードを識別する方式を代替または併用として検討する。
+
+### 5.3 認可・入力の制限
+
+- 起動できるのは、サーバ側の設定で定義したプロファイルだけ。クライアントは任意のコマンドや引数を指定できない
+- プロファイルでは、エージェントの権限モードも固定する。`--dangerously-skip-permissions` など許可要求を省略するオプションは、設定で明示しない限り使えないようにする
+- 作業ディレクトリは、プロファイルごとに許可したルートの配下に限る。パスは canonicalize してから判定し、シンボリックリンクによる脱出も防ぐ。判定してから起動するまでにパスを差し替えられる問題（TOCTOU）は、サンドボックス側でワークスペースを bind mount して閉じ込めることで防ぐ
+- 環境変数はクライアントから受け取らない。必要なものはプロファイルに書く
+- 将来、端末ごとに使える操作とプロファイルを制限できるようにする（例：スマートフォンからは読み取りと回答のみ）。生のキー入力（`/keys`）は最も強い操作なので、独立した権限として扱えるようにしておく
+
+### 5.4 監査ログ
+
+- 操作ごとに「時刻、端末名、操作、対象セッション、結果」を記録する
+- プロンプトや回答の本文は既定では記録しない（設定で有効化できる）
+- 画面のスナップショットや `output` イベントには、端末に表示された秘密情報が含まれうる。これらはメモリ上のリングバッファにだけ置き、ディスクやログには書かない
+- 証明書の秘密鍵や、エージェントが扱う認証情報はログに出さない
+- 監査ログは toboe のユーザーだけが書き込めるファイルに置き、エージェントからは読み書きできないようにする（5.5）
+
+### 5.5 プロセス・ファイルの権限
+
+ユーザーを 2 つに分ける。
+
+| ユーザー | 動かすもの | 持つもの |
+|----------|------------|----------|
+| `toboe` | toboe | 設定、サーバ鍵、SQLite、監査ログ |
+| `toboe-agent` | herdr サーバ、エージェント | ワークスペース、エージェントの認証情報 |
+
+- toboe の設定・鍵・SQLite は `toboe` だけが読み書きできるようにする（`0700` / `0600`）
+- herdr のソケットには認証の仕組みがない。ソケットのあるディレクトリは `toboe-agent:toboe` の `0750`、ソケットは `0660` にし、`toboe` グループ以外から接続できないようにする
+- **エージェントは herdr と同じユーザーで動くため、そのままではソケットに接続できてしまう**。エージェントがソケットから pane を作れば、プロファイルの制限を回避して任意のコマンドを起動できる。そのため、エージェントは必ずサンドボックスの中で起動し、ソケットのディレクトリ・toboe のファイル・ワークスペース外のホームを見えなくする。方法は bubblewrap、または systemd の `ProtectHome=` / `InaccessiblePaths=` などを想定する（11章）
+- サンドボックスが用意できるまで、この経路は残る。そのことを README などに明記する
+- 外部への窓口は toboe だけにする
+- herdr の pane は、エージェントのプロセスが終了したあとにシェルへ戻らない設定で起動する。戻ってしまうと、`/keys` や問い合わせへの回答がシェルへの入力になるため。toboe 側でも、`exited` のセッションには入力を送らない（6.2）
+
+### 5.6 リソースの制限
+
+tailnet の中であっても、端末が乗っ取られた場合に備えて次の上限を設ける。
+
+- リクエストボディの上限（例：プロンプトは 256 KiB まで）
+- 端末ごとのレート制限
+- 同時に動かせるセッション数の上限（全体とプロファイルごと）
+- 端末ごとの SSE 同時接続数の上限
+
+## 6. 実行基盤：herdr
+
+[herdr](https://herdr.dev/) は、コーディングエージェント向けのターミナルマルチプレクサです。ローカルの Unix ソケット上で、1 行 1 リクエストの JSON（NDJSON）を受け付けます。
+
+起動時に herdr の API バージョンを確認し、対応していないバージョンなら起動を拒否する。
+
+### 6.1 toboe の操作と herdr のメソッドの対応
+
+| toboe の操作 | herdr のメソッド（予定） |
+|--------------|---------------------------|
+| 起動 | `agent.start` |
+| 指示 | `agent.prompt` |
+| 状態の取得 | `agent.get` / `agent.list` |
+| 画面の取得 | `agent.read` / `pane.read` |
+| 問い合わせへの回答 | `pane.send_keys` / `pane.send_text` |
+| 状態変化の購読 | `events.subscribe`（`pane.agent_status_changed`） |
+| 終了 | `pane.close` |
+
+各メソッドのパラメータは実装時に herdr の socket API ドキュメントで確認する。
+
+### 6.2 セッションの状態
+
+toboe は herdr の状態をそのまま返さず、独自の状態に変換して返す。こうすることで、API が herdr に縛られず、別の実行基盤を足しても API が変わらない。
+
+| toboe の `status` | 意味 | herdr の状態 |
+|-------------------|------|--------------|
+| `starting` | 起動要求を送り、herdr の応答を待っている | （応答前） |
+| `working` | 作業中 | `working` |
+| `idle` | 指示を待っている | `idle`、`done` |
+| `blocked` | 問い合わせへの回答を待っている | `blocked` |
+| `unknown` | 状態が分からない | `unknown` |
+| `stopping` | 終了処理中 | （toboe が停止を開始） |
+| `exited` | プロセスも pane もない | pane がなくなった |
+| `lost` | SQLite にはあるが herdr に見つからない | `agent.list` にない |
+
+`stopping` / `exited` / `lost` のセッションには、指示・回答・キー入力を受け付けない（`409 session_not_running`）。
+
+### 6.3 セッションの永続化
+
+- クライアントが切断しても、エージェントは herdr のバックグラウンドサーバ上で動き続ける
+- toboe を再起動しても、herdr 側のエージェントは影響を受けない。toboe は起動時に SQLite と `agent.list` を突き合わせて状態を復元する。herdr に見つからないセッションは `lost` にする
+- 起動時、herdr の pane の名前（またはラベルなどのメタデータ）に toboe のセッション ID を書き込んでおく
+- マシンを再起動した場合、herdr はレイアウトと対応エージェントの会話を復元するが、元のプロセスは戻らない。toboe は、復元された pane の名前に書かれたセッション ID を手がかりに、既存のセッションへ結び付け直す。herdr が名前やメタデータを復元しない場合の方法は要検討
+
+### 6.4 問い合わせの扱い
+
+herdr の `blocked` 状態で「エージェントが返答を待っている」ことは分かるが、何を聞かれているかは画面から読む必要がある。
+
+初期実装では次のように扱う。
+
+1. `blocked` になったら、問い合わせ（inquiry）を 1 件作り、`open` にする
+2. そのときの画面スナップショットと、そのハッシュを問い合わせに添付する
+3. クライアントは画面を見て回答を決め、`POST /inquiries/{iid}` でキー入力を送る
+
+問い合わせの状態：
+
+| 状態 | 意味 |
+|------|------|
+| `open` | 回答を待っている |
+| `answered` | 回答を送った |
+| `stale` | 回答する前に状況が変わった |
+
+- 回答は、問い合わせが `open` の場合にだけ送る。セッションごとのロックの中で状態を確認してから `answered` に変え、キーを送る（compare-and-set）。2 台の端末から同時に回答しても、送られるのは 1 つだけで、もう一方は `409 inquiry_not_open` を受け取る
+- キーを送る直前に画面を取り直し、ハッシュが添付時と違えば送らずに `stale` にする（`409 inquiry_stale`）。古い画面への回答が、別の質問への回答やプロンプトの入力にならないようにするため
+- `blocked` から抜けたら、`open` の問い合わせはすべて `stale` にする
+- `blocked` のまま画面が変わった（次の許可要求に移った）場合、状態変化のイベントは来ない。そのため、`blocked` の間は画面を定期的に取得し、ハッシュが変わったら今の問い合わせを `stale` にして新しい問い合わせを作る
+
+問い合わせの中身を構造化して扱いたくなったら、ACP バックエンドを追加する（7 章）。
+
+### 6.5 停止の手順
+
+`DELETE /v1/sessions/{id}` は次の順で停止し、各段階で終了を確認する。
+
+1. `stopping` にする
+2. エージェントに正常終了を求める（終了コマンドの入力や Ctrl-C など。プロファイルで指定する）
+3. 一定時間内に終わらなければ `pane.close` で閉じる
+4. pane がなくなったことを `agent.list` などで確認できたら `exited` にする
+5. 確認できなければ `stopping` のまま残し、エラーを監査ログに記録してクライアントにも返す。`exited` とは記録しない
+
+停止には時間がかかりうるので、`DELETE` は `202 Accepted` を返し、完了は `exit` イベントで通知する。
+
+### 6.6 保持期間
+
+- `exited` になったセッションは、イベントのリングバッファと問い合わせをすぐに解放する
+- SQLite のセッションレコードは一定期間（設定、既定 30 日）残してから削除する。監査ログは別の保持期間とする
+
+## 7. 将来の実行基盤：ACP
+
+ACP（Agent Client Protocol）は、エディタとコーディングエージェントの間をつなぐ、stdio 上の JSON-RPC プロトコルです。
+
+- 指示は `session/prompt`、進捗は `session/update` で届く
+- 許可要求は `session/request_permission` として選択肢付きで届くため、画面を読まずに問い合わせを扱える
+- 会話の再開は、エージェントが対応していれば `session/load` で行える
+
+注意点：
+
+- アダプタによって実装に差がある。たとえば Copilot CLI の `--acp` モードは、許可要求を送らずにツール実行を自動承認するという報告がある（出典を確認して追記する）
+- エージェントのプロセスが toboe（または別のホストプロセス）の子になるため、herdr ほど簡単にはプロセスを生かし続けられない
+
+## 8. API
+
+ベースパスは `/v1`。リクエスト・レスポンスは JSON。HTTP/1.1 と HTTP/2（ALPN の `h2`）の両方に対応する。
+
+### 8.1 エンドポイント一覧
+
+| メソッド | パス | 説明 |
+|----------|------|------|
+| `GET` | `/v1/profiles` | 使えるプロファイルの一覧 |
+| `POST` | `/v1/sessions` | エージェントを起動する |
+| `GET` | `/v1/sessions` | セッションの一覧 |
+| `GET` | `/v1/sessions/{id}` | セッションの状態 |
+| `POST` | `/v1/sessions/{id}/prompts` | 指示を送る |
+| `GET` | `/v1/sessions/{id}/screen` | 現在の画面のスナップショット |
+| `GET` | `/v1/sessions/{id}/events` | セッションのイベントストリーム（SSE） |
+| `GET` | `/v1/events` | 全セッションを横断するイベントストリーム（SSE） |
+| `GET` | `/v1/sessions/{id}/inquiries` | 未回答の問い合わせの一覧 |
+| `POST` | `/v1/sessions/{id}/inquiries/{iid}` | 問い合わせに回答する |
+| `POST` | `/v1/sessions/{id}/keys` | 生のキー入力を送る（緊急用） |
+| `DELETE` | `/v1/sessions/{id}` | エージェントを終了する |
+| `GET` | `/healthz` | ヘルスチェック（mTLS は必須のまま） |
+
+### 8.2 起動
+
+```http
+POST /v1/sessions
+Content-Type: application/json
+Idempotency-Key: 6f1c2e0a-...
+
+{
+  "profile": "claude",
+  "workspace": "toboe",
+  "name": "refactor-auth"
+}
+```
+
+- `profile`: サーバ側で定義したプロファイル名
+- `workspace`: プロファイルで許可したルート配下の相対パス
+- `name`: 表示用の名前（省略可）
+
+```http
+HTTP/1.1 201 Created
+
+{
+  "id": "ses_01JF...",
+  "name": "refactor-auth",
+  "profile": "claude",
+  "workspace": "toboe",
+  "status": "starting",
+  "created_at": "2026-12-15T14:00:00Z",
+  "created_by": "kazto-phone"
+}
+```
+
+### 8.3 冪等性
+
+モバイル回線などで再送したときに、エージェントが二重に起動したり、同じ指示が二度送られたりしないよう、`POST /v1/sessions` と `POST /v1/sessions/{id}/prompts` は `Idempotency-Key` ヘッダを受け付ける。
+
+- 同じ端末から同じキーで届いたリクエストには、最初の結果を返す
+- キーは端末ごとに一定時間（例：24 時間）保持する
+- 同じキーで中身の違うリクエストが来たら `422 idempotency_key_reused` を返す
+
+### 8.4 指示
+
+```http
+POST /v1/sessions/{id}/prompts
+Content-Type: application/json
+Idempotency-Key: 0b9d...
+
+{ "text": "認証まわりのテストを追加して" }
+```
+
+### 8.5 イベントストリーム（SSE）
+
+ストリーミングには WebSocket ではなく Server-Sent Events を使う。
+
+- 素の HTTP で完結し、F1 の要件に素直に合う
+- `Last-Event-ID` ヘッダで、再接続時に取りこぼしたイベントを受け取れる
+- 送信方向（指示・回答）は通常の POST で足りる
+
+HTTP/1.1 では、ブラウザが同じオリジンに張れる接続は 6 本程度に限られる。複数のセッションを見るクライアントは、`/v1/events`（横断ストリーム）を使うか、HTTP/2 で接続する。
+
+イベントの種類：
+
+| `event` | 内容 |
+|---------|------|
+| `status` | 状態の変化（6.2 の `status`） |
+| `inquiry` | 問い合わせの発生（ID と画面スナップショット） |
+| `inquiry_closed` | 問い合わせが `answered` / `stale` になった |
+| `output` | 画面の更新（間引いて送る） |
+| `exit` | エージェントの終了 |
+| `reset` | 取りこぼしがあったので、状態を取り直してほしい |
+
+`/v1/events` は `output` を送らず、`status` / `inquiry` / `inquiry_closed` / `exit` / `reset` だけを送る。各イベントの `data` に `session_id` を含める。
+
+```
+id: 01JF8Q...-42
+event: inquiry
+data: {"session_id":"ses_01JF...","inquiry_id":"inq_01JF...","screen":"Allow edit to src/auth.rs?\n 1. Yes\n 2. No"}
+```
+
+- イベント ID は `<起動ID>-<連番>` の形式にする。起動 ID は toboe を起動するたびに新しく作る
+- イベントはセッションごとのリングバッファ（メモリ上）に保持し、`Last-Event-ID` 以降を再送する
+- 次の場合は `reset` を送る
+  - `Last-Event-ID` の起動 ID が今のものと違う（toboe が再起動した）
+  - 指定された ID がすでにバッファから溢れている
+- 送信が追いつかないクライアント（内部のチャネルが `Lagged` を返した場合）には、`reset` を送ってから接続を切る。黙って配信を止めることはしない
+
+### 8.6 問い合わせへの回答
+
+```http
+POST /v1/sessions/{id}/inquiries/{iid}
+Content-Type: application/json
+
+{ "keys": ["1"] }
+```
+
+```http
+{ "keys": ["y", "Enter"] }
+```
+
+- `keys` はキーの配列。1 文字はそのまま、特殊キーは名前で書く（`Enter`、`Escape`、`Tab`、`Up`、`Down`、`Left`、`Right`、`Backspace`、`Ctrl-C` など）。キー名の一覧は herdr の `send_keys` の仕様に合わせて確定する
+- 問い合わせが `open` でなければ `409 inquiry_not_open`、画面が変わっていれば `409 inquiry_stale` を返す（6.4）
+- `POST /v1/sessions/{id}/keys` も同じ `keys` の形式を使う
+
+ACP バックエンドを追加した場合は、`{ "option_id": "allow_once" }` のように選択肢 ID で回答できるようにする。
+
+### 8.7 エラー
+
+```json
+{ "error": { "code": "session_not_found", "message": "session not found" } }
+```
+
+エラーメッセージに内部のパスやコマンドラインを含めない。
+
+## 9. 設定ファイル
+
+```toml
+[server]
+listen = "100.64.0.10:8443"   # tailnet のアドレス
+tls_cert = "/etc/toboe/server.crt"
+tls_key = "/etc/toboe/server.key"
+client_ca = "/etc/toboe/ca.crt"
+
+[limits]
+max_sessions = 8
+max_prompt_bytes = 262144
+event_buffer = 1000           # セッションごとに保持するイベント数
+
+[[clients]]
+name = "kazto-laptop"
+spki_sha256 = "..."
+
+[[clients]]
+name = "kazto-phone"
+spki_sha256 = "..."
+
+[runtime.herdr]
+socket = "/var/lib/toboe-agent/.config/herdr/herdr.sock"
+
+[audit]
+log_payloads = false
+retention_days = 365
+
+[sessions]
+retention_days = 30
+
+[profiles.claude]
+agent = "claude"
+workspace_roots = ["/var/lib/toboe-agent/src"]
+permission_mode = "default"   # 許可要求を省略するモードは allow_unsafe = true のときだけ
+stop_keys = ["Ctrl-C", "Ctrl-C"]
+
+[profiles.codex]
+agent = "codex"
+workspace_roots = ["/var/lib/toboe-agent/src"]
+```
+
+パスはすべて絶対パスで書く。`~` はどのユーザーのホームか紛らわしいため使わない。
+
+## 10. 技術スタック（案）
+
+- 言語: Rust
+- HTTP: axum（HTTP/1.1 と HTTP/2）
+- TLS: rustls、tokio-rustls（`WebPkiClientVerifier` を包む独自の verifier）
+- 永続化: SQLite（sqlx または rusqlite）
+- 実行基盤: herdr（Unix ソケット、NDJSON）
+- サンドボックス: bubblewrap または systemd のサンドボックス機能
+
+## 11. 未決事項
+
+- [ ] herdr の socket API の各メソッドのパラメータとレスポンスの確認
+- [ ] herdr の pane が、エージェントの終了後にシェルへ戻らないようにできるか
+- [ ] herdr の pane に名前やメタデータを付けられるか。マシン再起動後に復元されるか（6.3）
+- [ ] herdr がスクロールバックや会話をディスクに保存するか。保存する場合の場所と権限（N3）
+- [ ] herdr の成熟度、ライセンス、バージョンを固定する方針
+- [ ] エージェントのサンドボックス化の方法（bubblewrap か systemd か。herdr の子プロセスにどう適用するか）
+- [ ] スマートフォンでクライアント証明書を運用できるか。難しい場合に Tailscale の `whois` を使うか
+- [ ] 証明書の発行・失効をどこまで toboe のサブコマンドで面倒を見るか
+- [ ] クライアント（CLI、スマートフォン向け UI）の形。`blocked` になったときのプッシュ通知の要否
+- [ ] 端末ごとの権限（読み取り専用、`/keys` の可否など）の粒度
+- [ ] ライセンス
+
+## 12. マイルストーン（案）
+
+1. **M1**: mTLS（SPKI 許可リスト）つきの HTTP サーバ、ユーザーの分離、プロファイル定義、herdr 経由の起動・指示・終了、スマートフォンでの証明書の検証
+2. **M2**: エージェントのサンドボックス化（herdr ソケットと toboe のファイルを隠す）
+3. **M3**: SSE によるイベント配信（セッション別と横断）、問い合わせの検出と回答（状態管理つき）
+4. **M4**: SQLite による状態の復元、監査ログ、冪等性
+5. **M5**: 証明書管理のサブコマンド、クライアント CLI
+6. **M6**: ACP バックエンド（必要になったら）
