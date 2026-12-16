@@ -305,7 +305,7 @@ mod tests {
 
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&dir, &link).unwrap();
-        assert!(AuditLog::open(&link, false, 30).is_ok() == false);
+        assert!(AuditLog::open(&link, false, 30).is_err());
         let dir2 = tmp.path().join("audit2");
         fs::create_dir(&dir2).unwrap();
         std::os::unix::fs::symlink("/dev/null", AuditLog::path_for(&dir2, today)).unwrap();
