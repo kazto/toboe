@@ -39,7 +39,12 @@ struct Log {
 struct Inner {
     next: u64,
     logs: HashMap<SessionId, Log>,
+    /// 全セッションを横断するバッファ（`/v1/events`）。終了したセッションの `exit` も残る。
+    all: Log,
 }
+
+/// 横断のバッファは、セッションごとの何倍の件数を持つか。
+const ALL_FACTOR: usize = 4;
 
 pub struct EventHub {
     boot: String,
@@ -53,7 +58,8 @@ pub struct Subscription {
     pub reset: Option<&'static str>,
     pub replay: Vec<Event>,
     /// 今の状態（`replay` の後に、ID なしで送る。クライアントが最新の状態を得られるように）。
-    pub current: Option<Last>,
+    /// 横断のストリームでは、終了していない全セッション分。
+    pub current: Vec<(SessionId, Last)>,
     /// `None`：セッションはすでに終了している。
     pub live: Option<broadcast::Receiver<Event>>,
 }
@@ -66,6 +72,12 @@ impl EventHub {
             inner: Mutex::new(Inner {
                 next: 1,
                 logs: HashMap::new(),
+                all: Log {
+                    ring: VecDeque::new(),
+                    dropped_to: 0,
+                    tx: Some(broadcast::channel(cap.max(1) * ALL_FACTOR).0),
+                    last: None,
+                },
             }),
         }
     }
@@ -103,6 +115,17 @@ impl EventHub {
         }
         if let Some(tx) = &log.tx {
             // 受け取る側がいなくても、エラーではない
+            let _ = tx.send(ev.clone());
+        }
+        // 横断のバッファにも入れる
+        let all = &mut inner.all;
+        all.ring.push_back(ev.clone());
+        while all.ring.len() > self.cap * ALL_FACTOR {
+            if let Some(old) = all.ring.pop_front() {
+                all.dropped_to = old.seq;
+            }
+        }
+        if let Some(tx) = &all.tx {
             let _ = tx.send(ev);
         }
     }
@@ -144,6 +167,24 @@ impl EventHub {
         }
     }
 
+    /// `Last-Event-ID` を読んで、送り直せないときの理由と、どの連番より後を送るかを決める。
+    fn resume_point(&self, log: &Log, last_event_id: Option<&str>) -> (Option<&'static str>, u64) {
+        let Some(raw) = last_event_id else {
+            return (None, 0);
+        };
+        match raw.rsplit_once('-') {
+            Some((boot, seq)) if boot == self.boot => match seq.parse::<u64>() {
+                // 追い出したあとのイベントを含めて、続きを受け取れない
+                Ok(seq) if seq < log.dropped_to => (Some("buffer_overflow"), 0),
+                Ok(seq) => (None, seq),
+                Err(_) => (Some("invalid_last_event_id"), 0),
+            },
+            // toboe が再起動した
+            Some((boot, _)) if boot.len() == self.boot.len() => (Some("server_restarted"), 0),
+            _ => (Some("invalid_last_event_id"), 0),
+        }
+    }
+
     /// 購読する。`Last-Event-ID` があれば、それより後のイベントを `replay` に入れる。
     /// 再送と、以後のイベントの間に、抜けも重複もない（同じ鍵の中で行う）。
     pub fn subscribe(&self, id: &SessionId, last_event_id: Option<&str>) -> Subscription {
@@ -152,23 +193,7 @@ impl EventHub {
             .logs
             .entry(id.clone())
             .or_insert_with(|| self.new_log());
-        let mut reset = None;
-        let mut after = 0;
-        if let Some(raw) = last_event_id {
-            match raw.rsplit_once('-') {
-                Some((boot, seq)) if boot == self.boot => match seq.parse::<u64>() {
-                    // 追い出したあとのイベントを含めて、続きを受け取れない
-                    Ok(seq) if seq < log.dropped_to => reset = Some("buffer_overflow"),
-                    Ok(seq) => after = seq,
-                    Err(_) => reset = Some("invalid_last_event_id"),
-                },
-                // toboe が再起動した
-                Some((boot, _)) if boot.len() == self.boot.len() => {
-                    reset = Some("server_restarted")
-                }
-                _ => reset = Some("invalid_last_event_id"),
-            }
-        }
+        let (reset, after) = self.resume_point(log, last_event_id);
         let replay = if reset.is_some() {
             Vec::new()
         } else {
@@ -177,8 +202,38 @@ impl EventHub {
         Subscription {
             reset,
             replay,
-            current: log.last,
+            current: log.last.map(|l| (id.clone(), l)).into_iter().collect(),
             live: log.tx.as_ref().map(|tx| tx.subscribe()),
+        }
+    }
+
+    /// 全セッションを横断して購読する（`/v1/events`）。
+    pub fn subscribe_all(&self, last_event_id: Option<&str>) -> Subscription {
+        let inner = self.inner.lock().expect("not poisoned");
+        let (reset, after) = self.resume_point(&inner.all, last_event_id);
+        let replay = if reset.is_some() {
+            Vec::new()
+        } else {
+            inner
+                .all
+                .ring
+                .iter()
+                .filter(|e| e.seq > after)
+                .cloned()
+                .collect()
+        };
+        let mut current: Vec<(SessionId, Last)> = inner
+            .logs
+            .iter()
+            .filter(|(_, l)| l.tx.is_some())
+            .filter_map(|(id, l)| l.last.map(|last| (id.clone(), last)))
+            .collect();
+        current.sort_by(|a, b| a.0.cmp(&b.0));
+        Subscription {
+            reset,
+            replay,
+            current,
+            live: inner.all.tx.as_ref().map(|tx| tx.subscribe()),
         }
     }
 
@@ -239,7 +294,7 @@ mod tests {
         let all = hub.subscribe(&id(), None);
         assert!(all.reset.is_none());
         assert_eq!(all.replay.len(), 3);
-        assert_eq!(all.current, Some(("blocked", false)));
+        assert_eq!(all.current, vec![(id(), ("blocked", false))]);
         let first = hub.event_id(&all.replay[0]);
         assert!(first.ends_with(&format!("-{}", all.replay[0].seq)));
         let later = hub.subscribe(&id(), Some(&first));
@@ -287,5 +342,36 @@ mod tests {
         let b = hub.subscribe(&other, None).replay;
         assert_eq!((a.len(), b.len()), (2, 1));
         assert!(a[0].seq < b[0].seq && b[0].seq < a[1].seq);
+    }
+
+    #[test]
+    fn the_all_stream_keeps_exit_events_but_lists_only_live_sessions() {
+        let hub = EventHub::new(10);
+        let other = SessionId::parse("ses_fedcba9876543210").unwrap();
+        hub.announce_status(&id(), "idle", false);
+        hub.announce_status(&other, "idle", false);
+        hub.announce_status(&other, "exited", false);
+        let sub = hub.subscribe_all(None);
+        assert!(sub.reset.is_none());
+        assert_eq!(sub.current, vec![(id(), ("idle", false))]);
+        let kinds: Vec<_> = sub.replay.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, ["status", "status", "status", "exit"]);
+        assert!(sub.live.is_some(), "the all-sessions stream never closes");
+    }
+
+    #[test]
+    fn the_all_buffer_is_larger_than_a_session_buffer_and_overflows_separately() {
+        let hub = EventHub::new(2);
+        for i in 0..8 {
+            hub.announce_status(&id(), Box::leak(format!("s{i}").into_boxed_str()), false);
+        }
+        assert_eq!(hub.buffered(&id()), 2);
+        let all = hub.subscribe_all(None);
+        assert_eq!(all.replay.len(), 8, "cap x 4");
+        let old = format!("{}-1", hub.boot);
+        hub.announce_status(&id(), "s9", false); // 9 件目：1 番は追い出されたが、続きの 2 番はある
+        assert_eq!(hub.subscribe_all(Some(&old)).reset, None);
+        hub.announce_status(&id(), "s10", false); // 2 番も追い出された：1 番の続きは、もう送れない
+        assert_eq!(hub.subscribe_all(Some(&old)).reset, Some("buffer_overflow"));
     }
 }

@@ -97,6 +97,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sessions/{id}/screen", get(screen))
         .route("/v1/sessions/{id}/keys", post(keys))
         .route("/v1/sessions/{id}/events", get(session_events))
+        .route("/v1/events", get(all_events))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(axum::middleware::from_fn_with_state(
@@ -611,67 +612,39 @@ fn plain_event(kind: &str, data: String) -> axum::response::sse::Event {
     axum::response::sse::Event::default().event(kind).data(data)
 }
 
-/// セッションのイベントストリーム（SSE、設計 8.5）。
+/// 購読の結果から、SSE のストリームを作る。
 ///
-/// 送る順：`reset`（再送できないときだけ）、`Last-Event-ID` より後のイベント、今の状態（`status`）、
-/// 以後のイベントと、画面の更新（`output`）。`exit` を送ったら、ストリームを閉じる。
-/// 画面は、接続ごとに取って送るだけで、保存も再送もしない（設計 5.4）。
-async fn session_events(
-    State(state): State<AppState>,
-    Extension(who): Extension<ClientIdentity>,
-    Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
-) -> Result<
-    axum::response::sse::Sse<
-        impl futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
-    >,
-    ApiError,
-> {
+/// 送る順：`reset`（再送できないときだけ）、`Last-Event-ID` より後のイベント、今の状態（`status`、ID なし）、
+/// 以後のイベント。`output_of` があれば、画面の更新（`output`）も送る。`close_on_exit` なら、`exit` を
+/// 送ったあとで閉じる。画面は、接続ごとに取って送るだけで、保存も再送もしない（設計 5.4）。
+fn event_stream(
+    hub: Arc<crate::events::EventHub>,
+    sub: crate::events::Subscription,
+    permit: crate::limits::SsePermit,
+    output_of: Option<(Arc<dyn crate::runtime::Runtime>, SessionId)>,
+    close_on_exit: bool,
+) -> Response {
     use futures::StreamExt;
     use tokio_stream::wrappers::BroadcastStream;
     use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
-    let id = parse_id(&id)?;
-    // 存在の確認を兼ねて、状態を最新にする（`status` が、まだ出ていないセッションのために）
-    state
-        .sessions
-        .get(&id)
-        .await
-        .map_err(runtime_error)?
-        .ok_or_else(session_not_found)?;
-    let permit = state.sse.acquire(&who.name).ok_or(ApiError::new(
-        StatusCode::TOO_MANY_REQUESTS,
-        "sse_limit",
-        "too many event streams",
-    ))?;
-    let last = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let hub = state.sessions.hub().clone();
-    let sub = hub.subscribe(&id, last.as_deref());
-    let runtime = state.sessions.runtime().clone();
-    let client = who.name.clone();
-    tracing::info!(client = %client, session = %id, resumed = last.is_some(), "event stream opened");
-
     let stream = async_stream::stream! {
         let _permit = permit; // 接続が続く間、枠を持つ
         if let Some(reason) = sub.reset {
-            yield Ok(plain_event("reset", serde_json::json!({"reason": reason}).to_string()));
+            yield Ok::<_, std::convert::Infallible>(plain_event("reset", serde_json::json!({"reason": reason}).to_string()));
         }
         for ev in &sub.replay {
             yield Ok(sse_event(&hub, ev));
         }
-        if let Some((status, stop_error)) = sub.current {
+        for (id, (status, stop_error)) in &sub.current {
             let mut data = serde_json::json!({"session_id": id.as_str(), "status": status});
-            if stop_error {
+            if *stop_error {
                 data["stop_error"] = serde_json::json!("could not confirm that the session ended");
             }
             yield Ok(plain_event("status", data.to_string()));
         }
         let Some(rx) = sub.live else { return };
         let mut live = BroadcastStream::new(rx);
-        let handle = crate::runtime::RuntimeHandle::new(id.clone());
         let mut tick = tokio::time::interval(OUTPUT_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_hash: Option<[u8; 32]> = None;
@@ -679,7 +652,7 @@ async fn session_events(
             tokio::select! {
                 item = live.next() => match item {
                     Some(Ok(ev)) => {
-                        let done = ev.kind == "exit";
+                        let done = close_on_exit && ev.kind == "exit";
                         yield Ok(sse_event(&hub, &ev));
                         if done { break; }
                     }
@@ -690,7 +663,9 @@ async fn session_events(
                     }
                     None => break,
                 },
-                _ = tick.tick() => {
+                _ = tick.tick(), if output_of.is_some() => {
+                    let Some((runtime, id)) = &output_of else { continue };
+                    let handle = crate::runtime::RuntimeHandle::new(id.clone());
                     // 画面が変わったときだけ送る。取れなければ、次の機会に
                     if let Ok(snap) = runtime.snapshot(&handle).await
                         && last_hash != Some(snap.hash)
@@ -705,7 +680,67 @@ async fn session_events(
                 }
             }
         }
-        tracing::info!(client = %client, session = %id, "event stream closed");
     };
-    Ok(axum::response::sse::Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default()))
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
+}
+
+fn last_event_id(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+fn sse_permit(
+    state: &AppState,
+    who: &ClientIdentity,
+) -> Result<crate::limits::SsePermit, ApiError> {
+    state.sse.acquire(&who.name).ok_or(ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "sse_limit",
+        "too many event streams",
+    ))
+}
+
+/// セッションのイベントストリーム（SSE、設計 8.5）。`output` を含む。
+async fn session_events(
+    State(state): State<AppState>,
+    Extension(who): Extension<ClientIdentity>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id)?;
+    // 存在の確認を兼ねて、状態を最新にする（`status` が、まだ出ていないセッションのために）
+    state
+        .sessions
+        .get(&id)
+        .await
+        .map_err(runtime_error)?
+        .ok_or_else(session_not_found)?;
+    let permit = sse_permit(&state, &who)?;
+    let last = last_event_id(&headers);
+    let hub = state.sessions.hub().clone();
+    let sub = hub.subscribe(&id, last.as_deref());
+    tracing::info!(client = %who.name, session = %id, resumed = last.is_some(), "event stream opened");
+    let runtime = state.sessions.runtime().clone();
+    Ok(event_stream(hub, sub, permit, Some((runtime, id)), true))
+}
+
+/// 全セッションを横断するイベントストリーム。`output` は送らない（設計 8.5）。
+/// クライアントは、1 本の接続（HTTP/2 でなくても）で、すべてのセッションを見られる。
+async fn all_events(
+    State(state): State<AppState>,
+    Extension(who): Extension<ClientIdentity>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    // 状態を最新にしてから、購読する（まだ知らせていない変化を、先に出す）
+    state.sessions.list().await.map_err(runtime_error)?;
+    let permit = sse_permit(&state, &who)?;
+    let last = last_event_id(&headers);
+    let hub = state.sessions.hub().clone();
+    let sub = hub.subscribe_all(last.as_deref());
+    tracing::info!(client = %who.name, resumed = last.is_some(), "all-sessions event stream opened");
+    Ok(event_stream(hub, sub, permit, None, false))
 }

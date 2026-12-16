@@ -1138,7 +1138,16 @@ impl Sse {
 
 impl App {
     async fn sse(&self, id: &str, last: Option<&str>) -> Result<Sse, (StatusCode, Value)> {
-        let mut b = Request::get(format!("/v1/sessions/{id}/events"));
+        self.sse_at(&format!("/v1/sessions/{id}/events"), last)
+            .await
+    }
+
+    async fn sse_all(&self, last: Option<&str>) -> Result<Sse, (StatusCode, Value)> {
+        self.sse_at("/v1/events", last).await
+    }
+
+    async fn sse_at(&self, path: &str, last: Option<&str>) -> Result<Sse, (StatusCode, Value)> {
+        let mut b = Request::get(path.to_string());
         if let Some(l) = last {
             b = b.header("last-event-id", l);
         }
@@ -1365,4 +1374,241 @@ async fn the_monitor_publishes_changes_nobody_asked_about() {
             break;
         }
     }
+}
+
+// ---- 横断のストリーム（#14） ----
+
+impl Sse {
+    /// `pred` に合うイベントまで読み進める。
+    async fn until(&mut self, what: &str, pred: impl Fn(&Ev) -> bool) -> Ev {
+        for _ in 0..50 {
+            let e = self.expect().await;
+            if pred(&e) {
+                return e;
+            }
+        }
+        panic!("never saw {what}");
+    }
+}
+
+fn is_status(e: &Ev, id: &str, status: &str) -> bool {
+    e.event == "status" && e.data["session_id"] == id && e.data["status"] == status
+}
+
+#[tokio::test]
+async fn the_all_sessions_stream_carries_every_session_with_its_id_and_never_output() {
+    let a = app("");
+    let one = a.create().await;
+    let two = a.create().await;
+    let mut s = a.sse_all(None).await.unwrap();
+    // 今の状態が、終了していない全セッション分、ID なしで来る
+    let mut now = std::collections::BTreeMap::new();
+    loop {
+        let e = s.expect().await;
+        if e.id.is_none() {
+            now.insert(
+                e.data["session_id"].as_str().unwrap().to_string(),
+                e.data["status"].clone(),
+            );
+            if now.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(now[&one], "idle");
+    assert_eq!(now[&two], "idle");
+    a.change(&one, Status::Working).await;
+    a.change(&two, Status::Blocked).await;
+    let e1 = s
+        .until("one working", |e| is_status(e, &one, "working"))
+        .await;
+    let e2 = s
+        .until("two blocked", |e| is_status(e, &two, "blocked"))
+        .await;
+    assert!(e1.id.is_some() && e2.id.is_some());
+    // `output` は送らない（接続ごとに画面を取る処理が、動かない）
+    let quiet = tokio::time::timeout(Duration::from_millis(2300), async {
+        loop {
+            let e = s.next().await?;
+            if e.event == "output" {
+                return Some(e);
+            }
+        }
+    })
+    .await;
+    assert!(
+        quiet.is_err(),
+        "no output on the all-sessions stream: {quiet:?}"
+    );
+}
+
+#[tokio::test]
+async fn resuming_the_all_sessions_stream_replays_the_events_of_every_session_in_order() {
+    let a = app("");
+    let one = a.create().await;
+    let two = a.create().await;
+    let mut s = a.sse_all(None).await.unwrap();
+    let mut last_id = None;
+    let mut now = 0;
+    while now < 2 {
+        let e = s.expect().await;
+        if e.id.is_none() {
+            now += 1;
+        } else {
+            last_id = e.id;
+        }
+    }
+    let last_id = last_id.unwrap();
+    drop(s);
+    a.change(&one, Status::Working).await;
+    a.change(&two, Status::Blocked).await;
+    a.change(&one, Status::Idle).await;
+    let mut s = a.sse_all(Some(&last_id)).await.unwrap();
+    let got: Vec<Ev> = vec![s.expect().await, s.expect().await, s.expect().await];
+    let seen: Vec<(String, Value)> = got
+        .iter()
+        .map(|e| {
+            (
+                e.data["session_id"].as_str().unwrap().to_string(),
+                e.data["status"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (one.clone(), json!("working")),
+            (two.clone(), json!("blocked")),
+            (one.clone(), json!("idle"))
+        ]
+    );
+    let seqs: Vec<u64> = got
+        .iter()
+        .map(|e| {
+            e.id.as_ref()
+                .unwrap()
+                .rsplit_once('-')
+                .unwrap()
+                .1
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+}
+
+/// 1 つのセッションが終わっても、横断のストリームは閉じない。終わったセッションの `exit` も、再接続で受け取れる。
+#[tokio::test]
+async fn an_exit_does_not_close_the_all_sessions_stream() {
+    let a = app("");
+    *a.fake.graceful_works.lock().unwrap() = true;
+    let one = a.create().await;
+    let two = a.create().await;
+    let mut s = a.sse_all(None).await.unwrap();
+    let mut seen = 0;
+    let mut last = None;
+    while seen < 2 {
+        let e = s.expect().await;
+        if e.id.is_none() {
+            seen += 1
+        } else {
+            last = e.id
+        }
+    }
+    a.send("DELETE", &format!("/v1/sessions/{one}"), None).await;
+    let exit = s.until("exit", |e| e.event == "exit").await;
+    assert_eq!(exit.data["session_id"], json!(one));
+    // 開いたまま、他のセッションの変化が届く
+    a.change(&two, Status::Working).await;
+    s.until("two working", |e| is_status(e, &two, "working"))
+        .await;
+    // あとから再接続しても、終わったセッションの `exit` を受け取れる
+    let mut s2 = a.sse_all(last.as_deref()).await.unwrap();
+    let e = s2.until("exit again", |e| e.event == "exit").await;
+    assert_eq!(e.data["session_id"], json!(one));
+    // 今の状態には、終わったセッションを含めない
+    let mut s3 = a.sse_all(None).await.unwrap();
+    let mut ids = vec![];
+    loop {
+        let e = s3.expect().await;
+        if e.id.is_none() {
+            ids.push(e.data["session_id"].clone());
+            if ids.len() >= 1 {
+                break;
+            }
+        }
+    }
+    assert_eq!(ids, [json!(two)], "only sessions that are still alive");
+}
+
+#[tokio::test]
+async fn the_all_sessions_stream_resets_like_the_session_stream() {
+    let a = app("[limits]\nevent_buffer = 1\n"); // 横断のバッファは、その 4 倍
+    let one = a.create().await;
+    for (last, reason) in [
+        ("0".repeat(32) + "-5", "server_restarted"),
+        ("garbage".to_string(), "invalid_last_event_id"),
+    ] {
+        let mut s = a.sse_all(Some(&last)).await.unwrap();
+        let e = s.expect().await;
+        assert_eq!(
+            (e.event.as_str(), &e.data["reason"], e.id),
+            ("reset", &json!(reason), None)
+        );
+    }
+    // 最初の ID を得る（再送されたイベントから）
+    let mut first = None;
+    let mut s0 = a.sse_all(None).await.unwrap();
+    loop {
+        let e = s0.expect().await;
+        if let Some(i) = e.id {
+            first.get_or_insert(i);
+        } else {
+            break;
+        }
+    }
+    let first = first.unwrap();
+    drop(s0);
+    for st in [
+        Status::Working,
+        Status::Blocked,
+        Status::Idle,
+        Status::Working,
+        Status::Blocked,
+        Status::Idle,
+    ] {
+        a.change(&one, st).await;
+    }
+    let mut s = a.sse_all(Some(&first)).await.unwrap();
+    assert_eq!(s.expect().await.data["reason"], "buffer_overflow");
+}
+
+#[tokio::test]
+async fn the_all_sessions_stream_shares_the_per_client_limit() {
+    let a = app("[limits]\nmax_sse_per_client = 1\n");
+    let id = a.create().await;
+    let s = a.sse_all(None).await.unwrap();
+    let (st, v) = a.sse(&id, None).await.err().unwrap();
+    assert_eq!((st, code(&v)), (StatusCode::TOO_MANY_REQUESTS, "sse_limit"));
+    let (st, v) = a.sse_all(None).await.err().unwrap();
+    assert_eq!((st, code(&v)), (StatusCode::TOO_MANY_REQUESTS, "sse_limit"));
+    drop(s);
+}
+
+#[tokio::test]
+async fn the_all_sessions_stream_works_with_no_sessions_and_when_the_runtime_is_down() {
+    let a = app("");
+    let mut s = a.sse_all(None).await.unwrap();
+    // 何もない間は、イベントが来ない（keep-alive だけ）
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), s.next())
+            .await
+            .is_err()
+    );
+    *a.fake.down.lock().unwrap() = true;
+    let (st, v) = a.sse_all(None).await.err().unwrap();
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, "runtime_unavailable")
+    );
 }
