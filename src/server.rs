@@ -4,10 +4,11 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::Router;
-use axum::routing::get;
+use std::sync::Arc;
+
 use tokio::signal::unix::{SignalKind, signal};
 
+use crate::api::{AppState, router};
 use crate::auth::{AllowList, SharedAllowList};
 use crate::bind::bind_with_retry;
 use crate::config::Config;
@@ -27,15 +28,6 @@ pub enum ServerError {
     },
     #[error("cannot install a signal handler: {0}")]
     Signal(#[from] std::io::Error),
-}
-
-/// HTTP のルート。ここに来るのは、mTLS で認証された端末だけ。
-pub fn router() -> Router {
-    Router::new().route("/healthz", get(healthz))
-}
-
-async fn healthz() -> &'static str {
-    "ok"
 }
 
 /// SIGTERM か SIGINT を待つ。
@@ -88,7 +80,10 @@ pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError
     };
     tracing::info!(%addr, clients = config.clients.len(), "listening (mTLS required)");
 
-    MtlsServer::new(listener, tls, handle, router())
+    let state = AppState {
+        config: Arc::new(config),
+    };
+    MtlsServer::new(listener, tls, handle, router(state))
         .serve(async move { shutdown.wait().await })
         .await;
     tracing::info!("stopped");

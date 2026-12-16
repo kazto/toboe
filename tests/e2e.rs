@@ -437,3 +437,43 @@ async fn refuses_to_start_with_an_unsafe_or_broken_config() {
     assert_eq!(d.wait_exit().await.code(), Some(1));
     assert!(d.log().contains("server.key"), "log:\n{}", d.log());
 }
+
+#[tokio::test]
+async fn lists_profiles_without_internal_paths_and_uses_the_error_format() {
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let port = free_port();
+    let d = spawn(
+        &pki,
+        port,
+        &config_text(
+            pki.dir.path(),
+            port,
+            "127.0.0.1",
+            &[("laptop", &laptop.cert)],
+            "",
+        ),
+    );
+    d.wait_listening().await;
+    let who = Some((&laptop.cert, &laptop.key));
+
+    let mut s = connect(&pki, port, who).await.unwrap();
+    let (status, body) = get(&mut s, "/v1/profiles").await.unwrap();
+    assert_eq!(status, 200, "log:\n{}", d.log());
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"profiles": [
+            {"name": "claude", "agent": "claude", "permission_mode": "default"}
+        ]})
+    );
+    // サーバ内部のパス（ワークスペースのルート）は返さない
+    assert!(!body.contains("/srv/src"), "{body}");
+
+    // 存在しないパスは、決まった形式のエラー
+    let (status, body) = get(&mut s, "/v1/nope").await.unwrap();
+    assert_eq!(status, 404);
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["error"]["code"], "not_found");
+    assert!(json["error"]["message"].is_string());
+}
