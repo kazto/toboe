@@ -201,6 +201,9 @@ pub struct Profile {
     /// 正常終了を求めるときに送るキー。
     #[serde(default = "default_stop_keys")]
     pub stop_keys: Vec<String>,
+    /// 正常終了を求めてから、pane を閉じるまで待つ秒数。
+    #[serde(default = "default_stop_grace_secs")]
+    pub stop_grace_secs: u32,
 }
 
 fn default_bind_timeout_secs() -> u32 {
@@ -209,6 +212,10 @@ fn default_bind_timeout_secs() -> u32 {
 
 fn default_permission_mode() -> String {
     "default".into()
+}
+
+fn default_stop_grace_secs() -> u32 {
+    10
 }
 
 fn default_stop_keys() -> Vec<String> {
@@ -370,6 +377,9 @@ impl Config {
                 if root == Path::new("/") {
                     p.push(format!("{field}: the filesystem root is not allowed"));
                 }
+            }
+            if !(1..=300).contains(&prof.stop_grace_secs) {
+                p.push(format!("{at}.stop_grace_secs: must be between 1 and 300"));
             }
             if prof.stop_keys.is_empty() {
                 p.push(format!("{at}.stop_keys: must not be empty"));

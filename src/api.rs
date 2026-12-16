@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::ClientIdentity;
 use crate::config::{Config, Profile};
 use crate::runtime::{AgentSpec, Key, RuntimeError, SessionId, Status};
-use crate::sessions::{NewSession, SessionView, Sessions};
+use crate::sessions::{NewSession, SessionView, Sessions, StopStart};
 use crate::workspace::{self, WorkspaceError};
 
 #[derive(Clone)]
@@ -76,7 +76,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/v1/profiles", get(profiles))
         .route("/v1/sessions", get(list_sessions).post(create_session))
-        .route("/v1/sessions/{id}", get(get_session))
+        .route("/v1/sessions/{id}", get(get_session).delete(stop_session))
         .route("/v1/sessions/{id}/prompts", post(prompt))
         .route("/v1/sessions/{id}/screen", get(screen))
         .route("/v1/sessions/{id}/keys", post(keys))
@@ -465,4 +465,65 @@ async fn keys(
     // どのキーかは、記録しない（回答の内容になりうる）。個数だけ
     tracing::info!(client = %who.name, session = %id, count = keys.len(), "keys sent");
     Ok(Json(Accepted { accepted: true }))
+}
+
+/// pane を閉じてから、なくなったことを確認するまで待つ時間。
+const STOP_CONFIRM: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 停止する（設計 6.5）。手順は時間がかかりうるので、`202` を返し、裏で進める。
+/// 完了は、状態が `exited` になることで分かる（イベントでの通知は #13）。
+async fn stop_session(
+    State(state): State<AppState>,
+    Extension(who): Extension<ClientIdentity>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<SessionView>), ApiError> {
+    let id = parse_id(&id)?;
+    let view = state
+        .sessions
+        .get(&id)
+        .await
+        .map_err(runtime_error)?
+        .ok_or_else(session_not_found)?;
+    let profile = state
+        .config
+        .profiles
+        .get(&view.profile)
+        .ok_or(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "internal error",
+        ))?;
+    match state.sessions.begin_stop(&id) {
+        StopStart::NotFound => return Err(session_not_found()),
+        // すでに終わっている。何もせず、今の状態を返す
+        StopStart::Exited => return Ok((StatusCode::OK, Json(view))),
+        StopStart::Starting => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "session_starting",
+                "the session is still starting",
+            ));
+        }
+        StopStart::InFlight => {}
+        StopStart::Started => {
+            tracing::info!(client = %who.name, session = %id, "stopping a session");
+            // 設定の検証を通っているので、キーは必ず作れる
+            let keys: Vec<Key> = profile
+                .stop_keys
+                .iter()
+                .filter_map(|k| Key::parse(k))
+                .collect();
+            let grace = std::time::Duration::from_secs(u64::from(profile.stop_grace_secs));
+            let sessions = state.sessions.clone();
+            let id = id.clone();
+            tokio::spawn(async move { sessions.run_stop(&id, keys, grace, STOP_CONFIRM).await });
+        }
+    }
+    let view = state
+        .sessions
+        .get(&id)
+        .await
+        .map_err(runtime_error)?
+        .ok_or_else(session_not_found)?;
+    Ok((StatusCode::ACCEPTED, Json(view)))
 }

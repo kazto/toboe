@@ -28,6 +28,25 @@ fn with(from: &str, to: &str) -> String {
     MINIMAL.replacen(from, to, 1)
 }
 
+#[test]
+fn stop_grace_has_a_default_and_a_range() {
+    let ok = format!("{MINIMAL}stop_grace_secs = 30\n");
+    assert_eq!(
+        Config::parse(&ok).unwrap().profiles["claude"].stop_grace_secs,
+        30
+    );
+    assert_eq!(
+        Config::parse(MINIMAL).unwrap().profiles["claude"].stop_grace_secs,
+        10
+    );
+    for bad in ["0", "301"] {
+        assert_rejected(
+            &format!("{MINIMAL}stop_grace_secs = {bad}\n"),
+            "stop_grace_secs",
+        );
+    }
+}
+
 fn problems(text: &str) -> Vec<String> {
     match Config::parse(text) {
         Err(ConfigError::Invalid(p)) => p,

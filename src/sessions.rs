@@ -10,18 +10,24 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Serialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::runtime::{Runtime, RuntimeAgent, RuntimeError, SessionId, Status};
+use crate::runtime::{
+    Key, Runtime, RuntimeAgent, RuntimeError, RuntimeHandle, SessionId, Status, StopMode,
+    StopOutcome,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Local {
     /// 起動の要求中。
     Starting,
     Active,
+    /// 停止中。`exited` と確認できるまで、この状態のまま。
+    Stopping,
     Exited,
 }
 
@@ -33,6 +39,10 @@ struct Record {
     created_at: OffsetDateTime,
     created_by: String,
     local: Local,
+    /// 停止の手順が動いている。
+    stop_in_flight: bool,
+    /// 停止の手順が、終了を確認できずに終わった。
+    stop_failed: bool,
 }
 
 /// API で返すセッション。
@@ -46,6 +56,9 @@ pub struct SessionView {
     pub status: &'static str,
     pub created_at: String,
     pub created_by: String,
+    /// 停止したのに、終了を確認できなかった。もう一度 `DELETE` できる。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_error: Option<&'static str>,
 }
 
 pub struct NewSession {
@@ -59,6 +72,20 @@ pub struct Sessions {
     runtime: Arc<dyn Runtime>,
     max_sessions: usize,
     inner: Mutex<HashMap<SessionId, Record>>,
+}
+
+/// `begin_stop` の結果。
+#[derive(Debug, PartialEq, Eq)]
+pub enum StopStart {
+    NotFound,
+    /// すでに終了している。
+    Exited,
+    /// 起動の途中。
+    Starting,
+    /// 手順を始めた。呼び出し側が `run_stop` を動かす。
+    Started,
+    /// 手順がすでに動いている。
+    InFlight,
 }
 
 /// 上限に達している。
@@ -95,6 +122,8 @@ impl Sessions {
                 created_at: OffsetDateTime::now_utc(),
                 created_by: new.created_by,
                 local: Local::Starting,
+                stop_in_flight: false,
+                stop_failed: false,
             },
         );
         Ok(id)
@@ -110,6 +139,69 @@ impl Sessions {
     /// 起動に失敗した。枠を返す。
     pub fn release(&self, id: &SessionId) {
         self.inner.lock().expect("not poisoned").remove(id);
+    }
+
+    /// 停止を始める。`stopping` にして、手順が動いていることを記録する（設計 6.5 の 1）。
+    pub fn begin_stop(&self, id: &SessionId) -> StopStart {
+        let mut map = self.inner.lock().expect("not poisoned");
+        let Some(rec) = map.get_mut(id) else {
+            return StopStart::NotFound;
+        };
+        match rec.local {
+            Local::Exited => StopStart::Exited,
+            // 手順が動いているなら、もう一つは始めない（`DELETE` を繰り返しても、同じ結果になる）
+            Local::Stopping if rec.stop_in_flight => StopStart::InFlight,
+            Local::Starting => StopStart::Starting,
+            Local::Active | Local::Stopping => {
+                rec.local = Local::Stopping;
+                rec.stop_in_flight = true;
+                rec.stop_failed = false;
+                StopStart::Started
+            }
+        }
+    }
+
+    /// 停止の手順（設計 6.5 の 2〜5）。`begin_stop` が `Started` を返したときだけ呼ぶ。
+    ///
+    /// 1. 正常終了を求めるキーを送り、`grace` の間、pane がなくなるのを待つ
+    /// 2. なくならなければ、pane を閉じて、`confirm` の間待つ
+    /// 3. なくなったと**確認できたら**`exited` にする。確認できなければ、`stopping` のまま残す
+    pub async fn run_stop(
+        &self,
+        id: &SessionId,
+        keys: Vec<Key>,
+        grace: Duration,
+        confirm: Duration,
+    ) {
+        let handle = RuntimeHandle::new(id.clone());
+        let graceful = self
+            .runtime
+            .stop(&handle, &StopMode::Graceful { keys }, grace)
+            .await;
+        let gone = match graceful {
+            Ok(StopOutcome::Gone) => true,
+            other => {
+                if let Err(e) = other {
+                    tracing::warn!(session = %id, error = %e, "graceful stop failed; closing the pane");
+                }
+                matches!(
+                    self.runtime.stop(&handle, &StopMode::Force, confirm).await,
+                    Ok(StopOutcome::Gone)
+                )
+            }
+        };
+        let mut map = self.inner.lock().expect("not poisoned");
+        if let Some(rec) = map.get_mut(id) {
+            rec.stop_in_flight = false;
+            if gone {
+                rec.local = Local::Exited;
+                tracing::info!(session = %id, "session stopped");
+            } else {
+                // `exited` とは記録しない
+                rec.stop_failed = true;
+                tracing::error!(session = %id, "could not confirm that the session ended; it stays in `stopping`");
+            }
+        }
     }
 
     /// 一覧。新しい順。
@@ -139,6 +231,16 @@ fn view(id: &SessionId, rec: &mut Record, agents: &[RuntimeAgent]) -> SessionVie
     let found = agents.iter().find(|a| &a.session_id == id);
     let status = match (rec.local, found) {
         (Local::Exited, _) => Status::Exited,
+        // 停止の手順が動いている間は、手順が決める。終わっても確認できなかったあとで、pane が
+        // なくなっていたら、そこで初めて終了と分かる
+        (Local::Stopping, found) => {
+            if !rec.stop_in_flight && found.is_none() {
+                rec.local = Local::Exited;
+                Status::Exited
+            } else {
+                Status::Stopping
+            }
+        }
         (Local::Starting, found) => found.map_or(Status::Starting, |a| a.status),
         (Local::Active, Some(a)) => a.status,
         (Local::Active, None) => {
@@ -158,5 +260,7 @@ fn view(id: &SessionId, rec: &mut Record, agents: &[RuntimeAgent]) -> SessionVie
             .format(&Rfc3339)
             .expect("a timestamp formats as rfc3339"),
         created_by: rec.created_by.clone(),
+        stop_error: (rec.local == Local::Stopping && rec.stop_failed)
+            .then_some("could not confirm that the session ended"),
     }
 }

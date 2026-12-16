@@ -469,6 +469,7 @@ agent = "claude"
 workspace_roots = ["/var/lib/toboe-agent/src"]
 permission_mode = "default"   # 許可要求を省略するモードは allow_unsafe = true のときだけ
 stop_keys = ["ctrl+c", "ctrl+c"]
+stop_grace_secs = 10            # 正常終了を求めてから pane を閉じるまで（既定 10、1〜300）
 
 [profiles.codex]
 agent = "codex"

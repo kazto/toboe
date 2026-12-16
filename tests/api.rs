@@ -31,6 +31,11 @@ struct Fake {
     fail_start: Mutex<bool>,
     down: Mutex<bool>,
     blocked: Mutex<bool>,
+    graceful_works: Mutex<bool>,
+    force_works: Mutex<bool>,
+    stops: Mutex<Vec<String>>,
+    /// `stop` にかかる時間（ミリ秒）。
+    stop_delay_ms: Mutex<u64>,
 }
 
 impl Fake {
@@ -104,11 +109,34 @@ impl Runtime for Fake {
     }
     async fn stop(
         &self,
-        _: &RuntimeHandle,
-        _: &StopMode,
+        h: &RuntimeHandle,
+        mode: &StopMode,
         _: Duration,
     ) -> Result<StopOutcome, RuntimeError> {
-        unreachable!()
+        let (label, works) = match mode {
+            StopMode::Graceful { keys } => (
+                format!(
+                    "graceful:{}",
+                    keys.iter()
+                        .map(|k| k.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                *self.graceful_works.lock().unwrap(),
+            ),
+            StopMode::Force => ("force".to_string(), *self.force_works.lock().unwrap()),
+        };
+        self.stops.lock().unwrap().push(label);
+        let delay = *self.stop_delay_ms.lock().unwrap();
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        if works {
+            self.remove(h.session_id.as_str());
+            Ok(StopOutcome::Gone)
+        } else {
+            Ok(StopOutcome::StillPresent)
+        }
     }
     fn events(&self) -> BoxStream<'static, RuntimeEvent> {
         stream::empty().boxed()
@@ -573,4 +601,160 @@ async fn unknown_routes_and_methods_use_the_error_format() {
     assert_eq!((s, code(&v)), (StatusCode::NOT_FOUND, "not_found"));
     let (s, _) = a.send("DELETE", "/v1/sessions", None).await;
     assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+async fn status_of(a: &App, id: &str) -> Value {
+    a.send("GET", &format!("/v1/sessions/{id}"), None).await.1
+}
+
+async fn wait_status(a: &App, id: &str, want: &str) {
+    for _ in 0..100 {
+        if status_of(a, id).await["status"] == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("never reached {want}: {}", status_of(a, id).await);
+}
+
+/// 停止の手順が、確認できずに終わるのを待つ（`stop_error` が付く）。
+async fn wait_unconfirmed(a: &App, id: &str) -> Value {
+    for _ in 0..100 {
+        let v = status_of(a, id).await;
+        if v.get("stop_error").is_some() {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the stop never gave up: {}", status_of(a, id).await);
+}
+
+#[tokio::test]
+async fn a_graceful_stop_sends_the_profile_keys_and_never_closes_the_pane() {
+    let a = app("");
+    *a.fake.graceful_works.lock().unwrap() = true;
+    let id = a.create().await;
+    let (s, v) = a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    wait_status(&a, &id, "exited").await;
+    assert_eq!(
+        a.fake.stops.lock().unwrap().as_slice(),
+        ["graceful:ctrl+c,ctrl+c"]
+    );
+    // 終わったセッションへの DELETE は、何もしない
+    let (s, v) = a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!((s, v["status"].clone()), (StatusCode::OK, json!("exited")));
+    assert_eq!(a.fake.stops.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_agent_that_ignores_the_request_gets_its_pane_closed() {
+    let a = app("");
+    *a.fake.force_works.lock().unwrap() = true;
+    let id = a.create().await;
+    let (s, _) = a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    wait_status(&a, &id, "exited").await;
+    assert_eq!(
+        a.fake.stops.lock().unwrap().as_slice(),
+        ["graceful:ctrl+c,ctrl+c", "force"]
+    );
+}
+
+/// 終了を確認できなければ、`exited` とは記録しない。もう一度 `DELETE` できる。
+#[tokio::test]
+async fn an_unconfirmed_stop_stays_stopping_and_can_be_retried() {
+    let a = app("");
+    let id = a.create().await;
+    let (s, _) = a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let v = wait_unconfirmed(&a, &id).await;
+    assert_eq!(v["status"], "stopping", "{v}");
+    assert!(v["stop_error"].is_string());
+    // 入力は受け付けない
+    let (s, r) = a
+        .send(
+            "POST",
+            &format!("/v1/sessions/{id}/keys"),
+            Some(r#"{"keys":["a"]}"#),
+        )
+        .await;
+    assert_eq!((s, code(&r)), (StatusCode::CONFLICT, "session_not_running"));
+    // 再試行
+    *a.fake.force_works.lock().unwrap() = true;
+    let (s, _) = a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    wait_status(&a, &id, "exited").await;
+    assert!(status_of(&a, &id).await.get("stop_error").is_none());
+}
+
+#[tokio::test]
+async fn stopping_an_unknown_session_and_the_slot_of_an_unconfirmed_one() {
+    let a = app("[limits]\nmax_sessions = 1\n");
+    let (s, v) = a
+        .send("DELETE", "/v1/sessions/ses_ffffffffffffffff", None)
+        .await;
+    assert_eq!((s, code(&v)), (StatusCode::NOT_FOUND, "session_not_found"));
+    let id = a.create().await;
+    a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    wait_unconfirmed(&a, &id).await;
+    // 確認できないまま残ったセッションは、枠を使い続ける（pane が残っているかもしれない）
+    let (s, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::TOO_MANY_REQUESTS, "too_many_sessions")
+    );
+}
+
+/// pane が外から閉じられていたら、確認できていなかった停止も、終了になる。
+#[tokio::test]
+async fn a_pane_that_disappears_later_completes_an_unconfirmed_stop() {
+    let a = app("");
+    let id = a.create().await;
+    a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    wait_unconfirmed(&a, &id).await;
+    a.fake.remove(&id);
+    assert_eq!(status_of(&a, &id).await["status"], "exited");
+}
+
+/// 手順が動いている間の `DELETE` は、二つ目の手順を始めない。再試行中は、前回の失敗を引きずらない。
+#[tokio::test]
+async fn delete_while_stopping_does_not_start_a_second_procedure() {
+    let a = app("");
+    let id = a.create().await;
+    a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    wait_unconfirmed(&a, &id).await;
+    let before = a.fake.stops.lock().unwrap().len();
+
+    *a.fake.stop_delay_ms.lock().unwrap() = 400;
+    *a.fake.graceful_works.lock().unwrap() = true;
+    let path = format!("/v1/sessions/{id}");
+    let (s, v) = a.send("DELETE", &path, None).await;
+    assert_eq!(
+        (s, v["status"].clone()),
+        (StatusCode::ACCEPTED, json!("stopping"))
+    );
+    assert!(
+        v.get("stop_error").is_none(),
+        "a retry in progress is not a failure: {v}"
+    );
+    for _ in 0..3 {
+        let (s, v) = a.send("DELETE", &path, None).await;
+        assert_eq!(
+            (s, v["status"].clone()),
+            (StatusCode::ACCEPTED, json!("stopping"))
+        );
+    }
+    wait_status(&a, &id, "exited").await;
+    assert_eq!(
+        a.fake.stops.lock().unwrap().len(),
+        before + 1,
+        "exactly one more procedure"
+    );
 }

@@ -236,6 +236,18 @@ async fn full_session_lifecycle_against_a_real_herdr() {
         Err(RuntimeError::Unsupported(_))
     ));
 
+    // --- 正常終了：ctrl+c を 2 回送ると、エージェントが終わり、pane がなくなる ---
+    let id2 = SessionId::generate();
+    let h2 = rt.start(&h.spec(&id2, &[])).await.unwrap();
+    let keys = vec![key("ctrl+c"), key("ctrl+c")];
+    assert_eq!(
+        rt.stop(&h2, &StopMode::Graceful { keys }, Duration::from_secs(5))
+            .await
+            .unwrap(),
+        StopOutcome::Gone
+    );
+    assert!(rt.list().await.unwrap().iter().all(|a| a.session_id != id2));
+
     // --- 終了：pane を閉じる。イベントが届き、一覧から消える ---
     assert_eq!(
         rt.stop(&handle, &StopMode::Force, Duration::from_secs(5))
