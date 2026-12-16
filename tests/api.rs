@@ -228,6 +228,7 @@ struct App {
     /// 監査ログのディレクトリと、`log_payloads`。
     audit: Option<(std::path::PathBuf, bool)>,
     perms: Option<toboe::auth::Permissions>,
+    sessions: Option<Arc<Sessions>>,
     _dir: Arc<tempfile::TempDir>,
 }
 
@@ -247,6 +248,7 @@ fn app_with(extra: &str, claude_extra: &str) -> App {
         extra: (extra.into(), claude_extra.into()),
         audit: None,
         perms: None,
+        sessions: None,
         _dir: dir,
     };
     a.boot()
@@ -272,8 +274,13 @@ impl App {
                 toboe::audit::AuditLog::open(dir, *payloads, 30).unwrap(),
             ));
         }
+        let handle = Arc::clone(&state.sessions);
         let app = router(state).layer(axum::Extension(who));
-        App { app, ..self }
+        App {
+            app,
+            sessions: Some(handle),
+            ..self
+        }
     }
 
     /// 既定の端末は、すべてできる（`/keys` も）。権限のテストは、`perms` を差し替える。
@@ -2537,5 +2544,76 @@ async fn denied_operations_are_audited_as_denied() {
             rows[0]["status"].clone()
         ),
         (json!("session.create"), json!("denied"), json!(403))
+    );
+}
+
+// ---- 保持期間（#19） ----
+
+#[tokio::test]
+async fn expired_exited_sessions_are_purged_but_live_and_lost_ones_are_kept() {
+    use time::OffsetDateTime;
+    let a = app("");
+    let gone = a.create().await;
+    let live = a.create().await;
+    let lost = a.create().await;
+    // `gone` が終了する。`lost` は、実行基盤に agent のない pane が残っている
+    a.fake.remove(&gone);
+    a.fake.agents.lock().unwrap().iter_mut().for_each(|x| {
+        if x.session_id.as_str() == lost {
+            x.agent = None;
+        }
+    });
+    let (_, v) = a.send("GET", &format!("/v1/sessions/{gone}"), None).await;
+    assert_eq!(v["status"], "exited");
+    let (_, v) = a.send("GET", &format!("/v1/sessions/{lost}"), None).await;
+    assert_eq!(v["status"], "lost");
+
+    let sessions = a.sessions.clone().unwrap();
+    let day = Duration::from_secs(86_400);
+    let now = OffsetDateTime::now_utc();
+    // 期限の前は、消さない
+    assert_eq!(sessions.purge_exited(now + day * 29, day * 30), 0);
+    let (st, _) = a.send("GET", &format!("/v1/sessions/{gone}"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    // 期限を過ぎたら、終了したものだけ消える
+    assert_eq!(sessions.purge_exited(now + day * 31, day * 30), 1);
+    let (st, v) = a.send("GET", &format!("/v1/sessions/{gone}"), None).await;
+    assert_eq!((st, code(&v)), (StatusCode::NOT_FOUND, "session_not_found"));
+    for id in [&live, &lost] {
+        let (st, _) = a.send("GET", &format!("/v1/sessions/{id}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{id} is kept");
+    }
+    // 消した記録は、再起動しても戻らない
+    let a = a.restart();
+    let (st, _) = a.send("GET", &format!("/v1/sessions/{gone}"), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // 何もなければ、0 件
+    assert_eq!(
+        a.sessions
+            .clone()
+            .unwrap()
+            .purge_exited(now + day * 99, day * 30),
+        0
+    );
+}
+
+#[tokio::test]
+async fn exiting_frees_the_inquiries_and_the_event_buffer_at_once() {
+    let a = app("");
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    let q = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    a.fake.remove(&id);
+    let (_, v) = a.send("GET", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(v["status"], "exited");
+    // 問い合わせは、なくなっている（`stale` で残らない）
+    assert!(inquiries(&a, &id).await.is_empty());
+    let (st, v) = answer(&a, &id, &q, r#"{"keys":["1"]}"#).await;
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::CONFLICT, "session_not_running")
     );
 }

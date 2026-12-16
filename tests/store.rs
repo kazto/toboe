@@ -109,10 +109,119 @@ fn rows_with_an_unknown_state_are_skipped_not_fatal() {
     let c = rusqlite::Connection::open(&path).unwrap();
     c.execute_batch(
         "PRAGMA ignore_check_constraints = ON;
-         INSERT INTO sessions VALUES ('ses_cccccccc', NULL, 'p', 'w', 'u', '2026-01-01T00:00:00Z', 'weird', 0);",
+         INSERT INTO sessions VALUES ('ses_cccccccc', NULL, 'p', 'w', 'u', '2026-01-01T00:00:00Z', 'weird', 0, NULL);",
     )
     .unwrap();
     let all = s.load_all().unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].id, "ses_aaaaaaaa");
+}
+
+#[test]
+fn only_exited_rows_older_than_the_cutoff_are_purged() {
+    let s = Store::open_in_memory().unwrap();
+    for (id, st) in [
+        ("ses_exited01", StoredState::Starting),
+        ("ses_exited02", StoredState::Starting),
+        ("ses_lost0001", StoredState::Starting),
+        ("ses_active01", StoredState::Starting),
+    ] {
+        s.insert(&session(id, st)).unwrap();
+    }
+    s.set_state("ses_exited01", StoredState::Exited, false)
+        .unwrap();
+    s.set_state("ses_exited02", StoredState::Exited, false)
+        .unwrap();
+    s.set_state("ses_lost0001", StoredState::Lost, false)
+        .unwrap();
+    s.set_state("ses_active01", StoredState::Active, false)
+        .unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    // 期限の前は、何も消えない
+    assert!(
+        s.purge_exited(now - time::Duration::days(1))
+            .unwrap()
+            .is_empty()
+    );
+    let mut gone = s.purge_exited(now + time::Duration::days(1)).unwrap();
+    gone.sort();
+    assert_eq!(gone, ["ses_exited01", "ses_exited02"]);
+    assert!(s.exists("ses_lost0001").unwrap() && s.exists("ses_active01").unwrap());
+}
+
+/// 終了した時刻は、最初に終了になったときの時刻のまま。再び保存しても、延びない。
+/// 終了から戻った（`lost` など）ら、起点は消える。
+#[test]
+fn the_exit_time_is_set_once_and_cleared_when_the_session_is_not_exited() {
+    let s = Store::open_in_memory().unwrap();
+    s.insert(&session("ses_aaaaaaaa", StoredState::Active))
+        .unwrap();
+    s.set_state("ses_aaaaaaaa", StoredState::Exited, false)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let first_cutoff = time::OffsetDateTime::now_utc() - time::Duration::milliseconds(1000);
+    s.set_state("ses_aaaaaaaa", StoredState::Exited, false)
+        .unwrap(); // 保存し直し
+    assert_eq!(
+        s.purge_exited(first_cutoff).unwrap(),
+        ["ses_aaaaaaaa"],
+        "the first exit time is kept"
+    );
+
+    s.insert(&session("ses_bbbbbbbb", StoredState::Active))
+        .unwrap();
+    s.set_state("ses_bbbbbbbb", StoredState::Exited, false)
+        .unwrap();
+    s.set_state("ses_bbbbbbbb", StoredState::Lost, false)
+        .unwrap();
+    let far = time::OffsetDateTime::now_utc() + time::Duration::days(400);
+    assert!(
+        s.purge_exited(far).unwrap().is_empty(),
+        "lost is never purged"
+    );
+    // 戻ったあとに、もう一度終了したら、そこから数え直す
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let cutoff = time::OffsetDateTime::now_utc() - time::Duration::milliseconds(1000);
+    s.set_state("ses_bbbbbbbb", StoredState::Exited, false)
+        .unwrap();
+    assert!(
+        s.purge_exited(cutoff).unwrap().is_empty(),
+        "the clock restarted"
+    );
+}
+
+/// 前の版（スキーマ 1）のファイルを開くと、移行される。終了済みのものは、移行した時刻から数える。
+#[test]
+fn a_version_1_database_is_migrated_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v1.db");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, name TEXT, profile TEXT NOT NULL, workspace TEXT NOT NULL,
+                created_by TEXT NOT NULL, created_at TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('starting','active','stopping','exited','lost')),
+                stop_failed INTEGER NOT NULL DEFAULT 0) STRICT;
+             INSERT INTO sessions VALUES ('ses_oldexit1', NULL, 'claude', 'w', 'phone', '2025-01-01T00:00:00Z', 'exited', 0);
+             INSERT INTO sessions VALUES ('ses_oldlive1', NULL, 'claude', 'w', 'phone', '2025-01-01T00:00:00Z', 'active', 0);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.load_all().unwrap().len(), 2, "nothing was lost");
+    let now = time::OffsetDateTime::now_utc();
+    assert!(
+        s.purge_exited(now - time::Duration::days(1))
+            .unwrap()
+            .is_empty(),
+        "counted from the migration"
+    );
+    assert_eq!(
+        s.purge_exited(now + time::Duration::days(1)).unwrap(),
+        ["ses_oldexit1"]
+    );
+    drop(s);
+    Store::open(&path).unwrap(); // 二度目は、移行しない
 }

@@ -197,6 +197,48 @@ impl Sessions {
         })
     }
 
+    /// 終了してから `retention` を過ぎたセッションの記録を消す（設計 6.6）。消した数を返す。
+    /// `now` は、テストで時刻を動かすため。
+    pub fn purge_exited(&self, now: OffsetDateTime, retention: Duration) -> usize {
+        let Some(store) = &self.store else {
+            return 0;
+        };
+        let ids = match store.purge_exited(now - retention) {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot purge expired session records");
+                return 0;
+            }
+        };
+        let mut map = self.inner.lock().expect("not poisoned");
+        for id in &ids {
+            if let Some(sid) = SessionId::parse(id)
+                && map
+                    .get(&sid)
+                    .is_some_and(|r| matches!(r.local, Local::Exited))
+            {
+                map.remove(&sid);
+            }
+        }
+        if !ids.is_empty() {
+            tracing::info!(count = ids.len(), "purged expired session records");
+        }
+        ids.len()
+    }
+
+    /// 起動時と、1 時間おきに、期限を過ぎた記録を消す。
+    pub fn spawn_retention(self: &Arc<Self>, retention: Duration) -> tokio::task::JoinHandle<()> {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await; // 最初の 1 回は、すぐ
+                this.purge_exited(OffsetDateTime::now_utc(), retention);
+            }
+        })
+    }
+
     /// 状態の変化を保存する。失敗は、ログに残して続ける（起動の前の記録だけは、失敗したら進まない）。
     fn save(&self, id: &SessionId, rec: &Record) {
         if let Some(store) = &self.store

@@ -99,6 +99,9 @@ pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError
             .with_event_buffer(config.limits.event_buffer as usize),
     );
     let _monitor = sessions.spawn_monitor(Duration::from_secs(3));
+    let _retention = sessions.spawn_retention(Duration::from_secs(
+        u64::from(config.sessions.retention_days) * 86_400,
+    ));
     let audit = Arc::new(
         AuditLog::open(
             &config.audit.dir,
