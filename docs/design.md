@@ -588,7 +588,7 @@ workspace_roots = ["/var/lib/toboe-agent/src"]
 - [ ] 証明書の発行・失効をどこまで toboe のサブコマンドで面倒を見るか
 - [ ] クライアント（CLI、スマートフォン向け UI）の形。`blocked` になったときのプッシュ通知の要否
 - [x] 端末ごとの権限の粒度（`role`、`allow_keys`、`profiles`。5.3）
-- [ ] ライセンス
+- [x] ライセンス → MIT OR Apache-2.0（Rust の慣例。`LICENSE-MIT`、`LICENSE-APACHE`）
 
 ## 12. マイルストーン（案）
 
