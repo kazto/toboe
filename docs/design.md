@@ -237,6 +237,17 @@ toboe は herdr の状態をそのまま返さず、独自の状態に変換し�
 - マシンを再起動した場合、herdr はレイアウトと対応エージェントの会話を復元するが、元のプロセスは戻らない。toboe は、`pane.list` で復元された pane の `label` を手がかりに、既存のセッションへ結び付け直す。`label` が空の pane や、`restore_error` がある pane は `lost` にする。
 - herdr は状態を数秒おき（3 秒から 6 秒の間）に保存する。サーバを `kill -9` で止めたところ、`label` を付けてから 3 秒以内だと pane ごと失われ、6 秒後なら残った（`docs/herdr-api-notes.md` の 12.9）。クラッシュや電源断では、直近の pane が失われうるので、toboe は SQLite への記録を先に書き、herdr に pane がなければ `lost` にする。実機の再起動は未検証
 
+実装の取り決め（`src/sessions.rs`、`src/store.rs`）：
+
+- 保存するのは、ID、名前、プロファイル、ワークスペース（相対パス）、作成者、作成日時、状態（`starting` / `active` / `stopping` / `exited` / `lost`）、停止の失敗の有無だけ。本文や画面は保存しない。herdr 側の識別子（`pane_id`）も保存しない（`label` で引くため）。ファイルは `0600`、`journal_mode=WAL`、`synchronous=FULL`
+- 起動の**前**に記録を書く。書けなければ、起動しない（`503 storage_unavailable`）。起動に失敗したら、記録を消す
+- toboe の再起動後は、記録を読み込むだけで、状態は決めない。最初に herdr の一覧が取れたときに、突き合わせる。herdr が答えないうちに `lost` とは決めない
+  - pane が見つからない → `lost`（保存する。あとで同じ `label` が現れても戻さない）
+  - pane はあるが、エージェントが動いていない、または `restore_error` がある → `lost`（マシンの再起動で、レイアウトと `label` は復元されるが、プロセスは戻らないため）
+  - 保存した状態が `stopping` の pane がある → `stopping` のまま。手順は動いていないので、`DELETE` で続きができる
+- `lost` は枠を占めない。`DELETE` で、残っている pane を閉じて `exited` にできる
+- **限界**: 動いている toboe の目の前で pane が消えた場合は、`exited` にする（`exec` で起動しているので、エージェントが終わると pane も閉じる。herdr のクラッシュで失われた場合と、見分けられない）。`lost` になるのは、toboe の再起動をまたいだ場合だけ
+
 ### 6.4 問い合わせの扱い
 
 herdr の `blocked` 状態で「エージェントが返答を待っている」ことは分かるが、何を聞かれているかは画面から読む必要がある。

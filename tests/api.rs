@@ -179,7 +179,9 @@ struct App {
     app: Router,
     fake: Arc<Fake>,
     root: std::path::PathBuf,
-    _dir: tempfile::TempDir,
+    db: std::path::PathBuf,
+    extra: (String, String),
+    _dir: Arc<tempfile::TempDir>,
 }
 
 fn app(extra: &str) -> App {
@@ -187,28 +189,42 @@ fn app(extra: &str) -> App {
 }
 
 fn app_with(extra: &str, claude_extra: &str) -> App {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = Arc::new(tempfile::tempdir().unwrap());
     let root = std::fs::canonicalize(dir.path()).unwrap();
     std::fs::create_dir_all(root.join("proj")).unwrap();
-    let mut cfg = config(extra, claude_extra);
-    for p in cfg.profiles.values_mut() {
-        p.workspace_roots = vec![root.clone()];
-    }
-    let fake = Arc::new(Fake::default());
-    let sessions = Arc::new(Sessions::new(
-        fake.clone(),
-        cfg.limits.max_sessions as usize,
-    ));
-    let who = ClientIdentity {
-        name: "phone".into(),
-        spki: toboe::config::Spki([0u8; 32]),
-    };
-    let app = router(AppState::new(Arc::new(cfg), sessions)).layer(axum::Extension(who));
-    App {
-        app,
-        fake,
+    let a = App {
+        app: Router::new(),
+        fake: Arc::new(Fake::default()),
+        db: root.join("toboe.db"),
         root,
+        extra: (extra.into(), claude_extra.into()),
         _dir: dir,
+    };
+    a.boot()
+}
+
+impl App {
+    /// toboe を（再）起動する：同じ実行基盤と同じデータベースで、登録簿を作り直す。
+    fn boot(self) -> App {
+        let mut cfg = config(&self.extra.0, &self.extra.1);
+        for p in cfg.profiles.values_mut() {
+            p.workspace_roots = vec![self.root.clone()];
+        }
+        let store = Arc::new(toboe::store::Store::open(&self.db).unwrap());
+        let sessions = Arc::new(
+            Sessions::with_store(self.fake.clone(), cfg.limits.max_sessions as usize, store)
+                .unwrap(),
+        );
+        let who = ClientIdentity {
+            name: "phone".into(),
+            spki: toboe::config::Spki([0u8; 32]),
+        };
+        let app = router(AppState::new(Arc::new(cfg), sessions)).layer(axum::Extension(who));
+        App { app, ..self }
+    }
+
+    fn restart(self) -> App {
+        self.boot()
     }
 }
 
@@ -825,4 +841,200 @@ async fn the_per_profile_session_limit_is_separate_from_the_global_one() {
     // 終了したら、空く
     a.fake.remove(&first);
     a.create().await;
+}
+
+// ---- 永続化と、再起動後の復元（#16） ----
+
+impl Fake {
+    fn set_agent(&self, id: &str, agent: Option<&str>, restore_error: Option<&str>) {
+        let mut a = self.agents.lock().unwrap();
+        let x = a.iter_mut().find(|x| x.session_id.as_str() == id).unwrap();
+        x.agent = agent.map(str::to_string);
+        x.restore_error = restore_error.map(str::to_string);
+    }
+}
+
+#[tokio::test]
+async fn sessions_survive_a_restart_of_toboe() {
+    let a = app("");
+    let id = a.create().await;
+    let before = status_of(&a, &id).await;
+    let a = a.restart();
+    let after = status_of(&a, &id).await;
+    assert_eq!(after["status"], "idle");
+    for k in [
+        "id",
+        "name",
+        "profile",
+        "workspace",
+        "created_at",
+        "created_by",
+    ] {
+        assert_eq!(after[k], before[k], "{k}");
+    }
+    let (_, v) = a.send("GET", "/v1/sessions", None).await;
+    assert_eq!(v["sessions"].as_array().unwrap().len(), 1);
+    // 復元したセッションを、そのまま操作できる
+    let (s, _) = a
+        .send(
+            "POST",
+            &format!("/v1/sessions/{id}/prompts"),
+            Some(r#"{"text":"hi"}"#),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn a_session_whose_pane_is_gone_after_a_restart_is_lost_and_stays_lost() {
+    let a = app("");
+    let id = a.create().await;
+    a.fake.remove(&id); // herdr のクラッシュで、直近の pane が失われた
+    let a = a.restart();
+    assert_eq!(status_of(&a, &id).await["status"], "lost");
+    // 入力は受け付けない
+    let (s, v) = a
+        .send(
+            "POST",
+            &format!("/v1/sessions/{id}/prompts"),
+            Some(r#"{"text":"x"}"#),
+        )
+        .await;
+    assert_eq!((s, code(&v)), (StatusCode::CONFLICT, "session_not_running"));
+    // もう一度再起動しても、`lost` のまま（保存されている）。同じ label が現れても、戻らない
+    a.fake.set(&id, Status::Idle);
+    let a = a.restart();
+    assert_eq!(status_of(&a, &id).await["status"], "lost");
+}
+
+/// マシンの再起動：pane と label は復元されるが、プロセスは戻らない。
+#[tokio::test]
+async fn a_restored_shell_without_the_agent_is_lost() {
+    let a = app("");
+    let id = a.create().await;
+    a.fake.set_agent(&id, None, None);
+    let a = a.restart();
+    assert_eq!(status_of(&a, &id).await["status"], "lost");
+    // 復元に失敗した pane も、同じ
+    let b = app("");
+    let id = b.create().await;
+    b.fake
+        .set_agent(&id, Some("claude"), Some("could not resume"));
+    let b = b.restart();
+    assert_eq!(status_of(&b, &id).await["status"], "lost");
+}
+
+/// herdr がまだ答えないうちに、`lost` と決めつけない。
+#[tokio::test]
+async fn nothing_is_decided_while_the_runtime_is_unreachable() {
+    let a = app("");
+    let id = a.create().await;
+    let a = a.restart();
+    *a.fake.down.lock().unwrap() = true;
+    let (s, _) = a.send("GET", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    *a.fake.down.lock().unwrap() = false;
+    assert_eq!(status_of(&a, &id).await["status"], "idle");
+}
+
+#[tokio::test]
+async fn exited_sessions_stay_exited_across_restarts() {
+    let a = app("");
+    *a.fake.graceful_works.lock().unwrap() = true;
+    let id = a.create().await;
+    a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    wait_status(&a, &id, "exited").await;
+    let a = a.restart();
+    assert_eq!(status_of(&a, &id).await["status"], "exited");
+    a.fake.set(&id, Status::Idle);
+    assert_eq!(status_of(&a, &id).await["status"], "exited");
+    // 枠を占めない
+    let (_, v) = a.send("GET", "/v1/sessions", None).await;
+    assert_eq!(v["sessions"].as_array().unwrap().len(), 1);
+}
+
+/// 停止の途中で toboe が止まった：もう一度 `DELETE` で、続きができる。
+#[tokio::test]
+async fn a_stop_interrupted_by_a_restart_can_be_resumed() {
+    let a = app("");
+    let id = a.create().await;
+    *a.fake.stop_delay_ms.lock().unwrap() = 300;
+    a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    let a = a.restart(); // 手順は、旧プロセスのもの。ここでは、動いていない
+    assert_eq!(status_of(&a, &id).await["status"], "stopping");
+    *a.fake.stop_delay_ms.lock().unwrap() = 0;
+    *a.fake.graceful_works.lock().unwrap() = true;
+    let (s, _) = a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    wait_status(&a, &id, "exited").await;
+}
+
+/// 見失ったセッションは、`DELETE` で片付けられ、枠を占めない。
+#[tokio::test]
+async fn a_lost_session_can_be_cleaned_up_and_does_not_hold_a_slot() {
+    let a = app("[limits]\nmax_sessions = 1\n");
+    let id = a.create().await;
+    a.fake.remove(&id);
+    let a = a.restart();
+    assert_eq!(status_of(&a, &id).await["status"], "lost");
+    let second = a.create().await; // 枠は空いている
+    assert_ne!(second, id);
+    *a.fake.graceful_works.lock().unwrap() = true;
+    let (s, _) = a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    wait_status(&a, &id, "exited").await;
+}
+
+/// 記録は、起動の前に書く。書けなければ、起動しない。
+#[tokio::test]
+async fn a_session_is_recorded_before_it_starts_and_not_started_if_that_fails() {
+    let a = app("");
+    // データベースを壊す
+    rusqlite::Connection::open(&a.db)
+        .unwrap()
+        .execute_batch("DROP TABLE sessions;")
+        .unwrap();
+    let (s, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
+    );
+    assert!(
+        a.fake.specs.lock().unwrap().is_empty(),
+        "nothing was started"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_start_leaves_no_record() {
+    let a = app("");
+    *a.fake.fail_start.lock().unwrap() = true;
+    let (s, _) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    let store = toboe::store::Store::open(&a.db).unwrap();
+    assert!(store.load_all().unwrap().is_empty());
+}
+
+/// 動いているセッションの pane が、エージェントのいないシェルになった（復元された pane など）。
+#[tokio::test]
+async fn a_running_session_whose_pane_lost_its_agent_is_reported_lost_but_can_recover() {
+    let a = app("");
+    let id = a.create().await;
+    a.fake.set_agent(&id, None, None);
+    assert_eq!(status_of(&a, &id).await["status"], "lost");
+    // 検知が戻れば、元に戻る（一時的な揺れで、記録は変わらない）
+    a.fake.set_agent(&id, Some("claude"), None);
+    assert_eq!(status_of(&a, &id).await["status"], "idle");
 }

@@ -1,8 +1,12 @@
 //! セッションの登録簿（設計 6.2、6.3）。
 //!
-//! toboe が起動したセッションを、メモリ上で覚える（再起動をまたぐ永続化は #16）。状態は、問い合わせの
-//! たびに実行基盤から取り、ここで覚えているのは、実行基盤が知らない情報（名前、プロファイル、
-//! 作成した端末など）と、「終了した」という事実だけ。
+//! toboe が起動したセッションを覚える。状態は、問い合わせのたびに実行基盤から取り、ここで覚えて
+//! いるのは、実行基盤が知らない情報（名前、プロファイル、作成した端末など）と、「終了した」などの
+//! 事実だけ。`store` があれば、SQLite にも書く（設計 6.3）。起動の**前に**書くので、落ちても、
+//! 「記録はあるが pane がない」（`lost`）になり、「pane はあるが誰のものか分からない」にはならない。
+//!
+//! 再起動したときは、保存した記録を `Restored` として読み込み、最初に実行基盤の一覧と突き合わせた
+//! ときに、状態を決める（実行基盤がまだ答えないうちに、`lost` と決めつけない）。
 //!
 //! 終了の判定：覚えているセッションが、実行基盤の一覧から消えていたら `exited` にする。`exec` で
 //! 起動しているので、エージェントが終わると pane も消える。`exited` になったセッションは、実行基盤に
@@ -20,6 +24,7 @@ use crate::runtime::{
     Key, Runtime, RuntimeAgent, RuntimeError, RuntimeHandle, SessionId, Status, StopMode,
     StopOutcome,
 };
+use crate::store::{Store, StoredSession, StoredState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Local {
@@ -29,6 +34,10 @@ enum Local {
     /// 停止中。`exited` と確認できるまで、この状態のまま。
     Stopping,
     Exited,
+    /// 実行基盤にも、pane が見つからない（または、エージェントが戻っていない）。
+    Lost,
+    /// 保存した記録から読み込んだだけで、実行基盤とまだ突き合わせていない。
+    Restored(StoredState),
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +83,7 @@ pub struct Sessions {
     runtime: Arc<dyn Runtime>,
     max_sessions: usize,
     inner: Mutex<HashMap<SessionId, Record>>,
+    store: Option<Arc<Store>>,
 }
 
 /// `begin_stop` の結果。
@@ -97,6 +107,8 @@ pub enum Full {
     Global,
     /// プロファイルごとの上限。
     Profile,
+    /// 記録を書けなかった。起動の前に書けなければ、起動しない。
+    Storage,
 }
 
 impl Sessions {
@@ -105,6 +117,58 @@ impl Sessions {
             runtime,
             max_sessions,
             inner: Mutex::new(HashMap::new()),
+            store: None,
+        }
+    }
+
+    /// 保存先つき。保存してある記録を読み込む（実行基盤との突き合わせは、最初の問い合わせで行う）。
+    pub fn with_store(
+        runtime: Arc<dyn Runtime>,
+        max_sessions: usize,
+        store: Arc<Store>,
+    ) -> Result<Self, crate::store::StoreError> {
+        let mut map = HashMap::new();
+        for s in store.load_all()? {
+            let (Some(id), Ok(created_at)) = (
+                SessionId::parse(&s.id),
+                OffsetDateTime::parse(&s.created_at, &Rfc3339),
+            ) else {
+                tracing::warn!(session = %s.id, "skipping a stored session that cannot be read");
+                continue;
+            };
+            map.insert(
+                id,
+                Record {
+                    name: s.name,
+                    profile: s.profile,
+                    workspace: s.workspace,
+                    created_at,
+                    created_by: s.created_by,
+                    local: match s.state {
+                        StoredState::Exited => Local::Exited,
+                        StoredState::Lost => Local::Lost,
+                        other => Local::Restored(other),
+                    },
+                    stop_in_flight: false,
+                    stop_failed: s.stop_failed,
+                },
+            );
+        }
+        tracing::info!(sessions = map.len(), "restored sessions from the database");
+        Ok(Self {
+            runtime,
+            max_sessions,
+            inner: Mutex::new(map),
+            store: Some(store),
+        })
+    }
+
+    /// 状態の変化を保存する。失敗は、ログに残して続ける（起動の前の記録だけは、失敗したら進まない）。
+    fn save(&self, id: &SessionId, rec: &Record) {
+        if let Some(store) = &self.store
+            && let Err(e) = store.set_state(id.as_str(), stored_state(rec.local), rec.stop_failed)
+        {
+            tracing::error!(session = %id, error = %e, "cannot save the session state");
         }
     }
 
@@ -115,33 +179,51 @@ impl Sessions {
     /// 起動の枠を確保する。終了していないセッションの数が、上限を超えないようにする。
     pub fn reserve(&self, new: NewSession) -> Result<SessionId, Full> {
         let mut map = self.inner.lock().expect("not poisoned");
-        let live = map.values().filter(|r| r.local != Local::Exited).count();
+        let live = map.values().filter(|r| counts_toward_limit(r)).count();
         if live >= self.max_sessions {
             return Err(Full::Global);
         }
         if let Some(max) = new.profile_max {
             let same = map
                 .values()
-                .filter(|r| r.local != Local::Exited && r.profile == new.profile)
+                .filter(|r| counts_toward_limit(r) && r.profile == new.profile)
                 .count();
             if same >= max {
                 return Err(Full::Profile);
             }
         }
         let id = SessionId::generate();
-        map.insert(
-            id.clone(),
-            Record {
-                name: new.name,
-                profile: new.profile,
-                workspace: new.workspace,
-                created_at: OffsetDateTime::now_utc(),
-                created_by: new.created_by,
-                local: Local::Starting,
-                stop_in_flight: false,
+        let rec = Record {
+            name: new.name,
+            profile: new.profile,
+            workspace: new.workspace,
+            created_at: OffsetDateTime::now_utc(),
+            created_by: new.created_by,
+            local: Local::Starting,
+            stop_in_flight: false,
+            stop_failed: false,
+        };
+        // 起動の前に、記録を書く
+        if let Some(store) = &self.store {
+            let stored = StoredSession {
+                id: id.to_string(),
+                name: rec.name.clone(),
+                profile: rec.profile.clone(),
+                workspace: rec.workspace.clone(),
+                created_by: rec.created_by.clone(),
+                created_at: rec
+                    .created_at
+                    .format(&Rfc3339)
+                    .expect("a timestamp formats as rfc3339"),
+                state: StoredState::Starting,
                 stop_failed: false,
-            },
-        );
+            };
+            if let Err(e) = store.insert(&stored) {
+                tracing::error!(error = %e, "cannot record the session before starting it");
+                return Err(Full::Storage);
+            }
+        }
+        map.insert(id.clone(), rec);
         Ok(id)
     }
 
@@ -149,12 +231,18 @@ impl Sessions {
     pub fn activate(&self, id: &SessionId) {
         if let Some(r) = self.inner.lock().expect("not poisoned").get_mut(id) {
             r.local = Local::Active;
+            self.save(id, r);
         }
     }
 
     /// 起動に失敗した。枠を返す。
     pub fn release(&self, id: &SessionId) {
         self.inner.lock().expect("not poisoned").remove(id);
+        if let Some(store) = &self.store
+            && let Err(e) = store.delete(id.as_str())
+        {
+            tracing::error!(session = %id, error = %e, "cannot remove the record of a failed start");
+        }
     }
 
     /// 停止を始める。`stopping` にして、手順が動いていることを記録する（設計 6.5 の 1）。
@@ -168,10 +256,12 @@ impl Sessions {
             // 手順が動いているなら、もう一つは始めない（`DELETE` を繰り返しても、同じ結果になる）
             Local::Stopping if rec.stop_in_flight => StopStart::InFlight,
             Local::Starting => StopStart::Starting,
-            Local::Active | Local::Stopping => {
+            // 見失ったセッションも、止められる（残っている pane を閉じ、`exited` にして片付ける）
+            Local::Active | Local::Stopping | Local::Lost | Local::Restored(_) => {
                 rec.local = Local::Stopping;
                 rec.stop_in_flight = true;
                 rec.stop_failed = false;
+                self.save(id, rec);
                 StopStart::Started
             }
         }
@@ -217,6 +307,7 @@ impl Sessions {
                 rec.stop_failed = true;
                 tracing::error!(session = %id, "could not confirm that the session ended; it stays in `stopping`");
             }
+            self.save(id, rec);
         }
     }
 
@@ -226,7 +317,7 @@ impl Sessions {
         let mut map = self.inner.lock().expect("not poisoned");
         let mut views: Vec<(OffsetDateTime, SessionView)> = map
             .iter_mut()
-            .map(|(id, rec)| (rec.created_at, view(id, rec, &agents)))
+            .map(|(id, rec)| (rec.created_at, self.refresh(id, rec, &agents)))
             .collect();
         views.sort_by_key(|v| std::cmp::Reverse(v.0));
         Ok(views.into_iter().map(|(_, v)| v).collect())
@@ -239,14 +330,65 @@ impl Sessions {
         }
         let agents = self.runtime.list().await?;
         let mut map = self.inner.lock().expect("not poisoned");
-        Ok(map.get_mut(id).map(|rec| view(id, rec, &agents)))
+        Ok(map.get_mut(id).map(|rec| self.refresh(id, rec, &agents)))
+    }
+
+    /// 実行基盤の一覧から状態を決め、記録が変わっていたら保存する。
+    fn refresh(&self, id: &SessionId, rec: &mut Record, agents: &[RuntimeAgent]) -> SessionView {
+        let before = (rec.local, rec.stop_failed);
+        let v = view(id, rec, agents);
+        if (rec.local, rec.stop_failed) != before {
+            self.save(id, rec);
+        }
+        v
+    }
+}
+
+/// 枠を占めるか。終了したものと、見失ったもの（pane がない）は、占めない。
+fn counts_toward_limit(r: &Record) -> bool {
+    !matches!(r.local, Local::Exited | Local::Lost)
+}
+
+fn stored_state(l: Local) -> StoredState {
+    match l {
+        Local::Starting => StoredState::Starting,
+        Local::Active => StoredState::Active,
+        Local::Stopping => StoredState::Stopping,
+        Local::Exited => StoredState::Exited,
+        Local::Lost => StoredState::Lost,
+        // まだ突き合わせていない。前に保存した状態のままにする
+        Local::Restored(prev) => prev,
     }
 }
 
 fn view(id: &SessionId, rec: &mut Record, agents: &[RuntimeAgent]) -> SessionView {
     let found = agents.iter().find(|a| &a.session_id == id);
+    // pane はあるが、エージェントが動いていない。マシンの再起動で復元された pane（`label` は残るが、
+    // プロセスは戻らない）か、復元に失敗した pane。`exec` で起動しているので、エージェントが
+    // 終わった pane は閉じるため、通常はここに来ない
+    let dead_pane = found.is_some_and(|a| a.agent.is_none() || a.restore_error.is_some());
     let status = match (rec.local, found) {
         (Local::Exited, _) => Status::Exited,
+        (Local::Lost, _) => Status::Lost,
+        (Local::Restored(prev), found) => match found {
+            // 見つからない：toboe か herdr が止まっている間に、なくなった
+            None => {
+                rec.local = Local::Lost;
+                Status::Lost
+            }
+            Some(_) if dead_pane => Status::Lost,
+            Some(a) => {
+                if prev == StoredState::Stopping {
+                    // 停止の途中で toboe が止まった。手順は動いていないので、もう一度 `DELETE` できる
+                    rec.local = Local::Stopping;
+                    Status::Stopping
+                } else {
+                    rec.local = Local::Active;
+                    a.status
+                }
+            }
+        },
+        (Local::Active, Some(_)) if dead_pane => Status::Lost,
         // 停止の手順が動いている間は、手順が決める。終わっても確認できなかったあとで、pane が
         // なくなっていたら、そこで初めて終了と分かる
         (Local::Stopping, found) => {

@@ -8,5 +8,6 @@ pub mod reload;
 pub mod runtime;
 pub mod server;
 pub mod sessions;
+pub mod store;
 pub mod tls;
 pub mod workspace;

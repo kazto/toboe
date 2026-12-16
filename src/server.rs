@@ -16,6 +16,7 @@ use crate::reload::watch_sighup;
 use crate::runtime::RuntimeError;
 use crate::runtime::herdr::HerdrRuntime;
 use crate::sessions::Sessions;
+use crate::store::{Store, StoreError};
 use crate::tls::{AllowListHandle, MtlsServer, TlsError, server_config};
 
 const BIND_RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -24,6 +25,8 @@ const BIND_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 pub enum ServerError {
     #[error("herdr is not usable: {0}")]
     Runtime(RuntimeError),
+    #[error("cannot open the session database: {0}")]
+    Store(StoreError),
     #[error("TLS setup failed: {0}")]
     Tls(#[from] TlsError),
     #[error("cannot bind {addr}: {source}")]
@@ -86,7 +89,11 @@ pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError
     tracing::info!(%addr, clients = config.clients.len(), "listening (mTLS required)");
 
     let runtime = herdr_runtime(&config).await?;
-    let sessions = Arc::new(Sessions::new(runtime, config.limits.max_sessions as usize));
+    let store = Arc::new(Store::open(&config.sessions.db_path).map_err(ServerError::Store)?);
+    let sessions = Arc::new(
+        Sessions::with_store(runtime, config.limits.max_sessions as usize, store)
+            .map_err(ServerError::Store)?,
+    );
     let state = AppState::new(Arc::new(config), sessions);
     MtlsServer::new(listener, tls, handle, router(state))
         .serve(async move { shutdown.wait().await })

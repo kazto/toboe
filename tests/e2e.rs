@@ -115,6 +115,7 @@ fn config_text(
     let mut text = format!(
         "[server]\nlisten = \"{listen_ip}:{port}\"\ntls_cert = \"{d}/server.crt\"\n\
          tls_key = \"{d}/server.key\"\nclient_ca = \"{d}/ca.crt\"\n{extra_server}\n\
+         [sessions]\ndb_path = \"{d}/toboe.db\"\n\
          [runtime.herdr]\nsocket = \"/run/toboe-herdr/herdr.sock\"\n\
          [profiles.claude]\nagent = \"claude\"\nworkspace_roots = [\"/srv/src\"]\n"
     );

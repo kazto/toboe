@@ -86,6 +86,21 @@ fn profile_session_limit_has_a_range() {
     }
 }
 
+#[test]
+fn db_path_must_be_absolute_and_has_a_default() {
+    let c = Config::parse(MINIMAL).unwrap();
+    assert_eq!(
+        c.sessions.db_path,
+        std::path::Path::new("/var/lib/toboe/toboe.db")
+    );
+    for bad in ["toboe.db", "~/toboe.db", "/var/lib/../toboe.db"] {
+        assert_rejected(
+            &format!("{MINIMAL}[sessions]\ndb_path = {bad:?}\n"),
+            "sessions.db_path",
+        );
+    }
+}
+
 fn problems(text: &str) -> Vec<String> {
     match Config::parse(text) {
         Err(ConfigError::Invalid(p)) => p,

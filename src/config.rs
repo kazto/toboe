@@ -187,11 +187,16 @@ impl Default for Audit {
 #[serde(deny_unknown_fields, default)]
 pub struct Sessions {
     pub retention_days: u32,
+    /// セッションのメタデータを保存する SQLite のファイル。
+    pub db_path: PathBuf,
 }
 
 impl Default for Sessions {
     fn default() -> Self {
-        Self { retention_days: 30 }
+        Self {
+            retention_days: 30,
+            db_path: PathBuf::from("/var/lib/toboe/toboe.db"),
+        }
     }
 }
 
@@ -335,6 +340,7 @@ impl Config {
             36_500,
             &mut p,
         );
+        check_path("sessions.db_path", &self.sessions.db_path, &mut p);
         check_range(
             "sessions.retention_days",
             u64::from(self.sessions.retention_days),

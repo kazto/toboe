@@ -40,6 +40,7 @@ retention_days = 365
 
 [sessions]
 retention_days = 30
+# db_path = "/var/lib/toboe/toboe.db"   # セッションのメタデータ（本文は保存しない）。0600 で作る
 
 # agent と permission_mode は、`exec <agent> ...` としてシェルに入力されるため、
 # [A-Za-z0-9_-] の 1〜32 文字に限る。

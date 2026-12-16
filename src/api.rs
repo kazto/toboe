@@ -307,6 +307,11 @@ async fn create_session(
                 "too_many_sessions",
                 "the maximum number of sessions is reached",
             ),
+            Full::Storage => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+                "the session could not be recorded",
+            ),
             Full::Profile => ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_sessions",
