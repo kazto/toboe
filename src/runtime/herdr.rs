@@ -506,10 +506,14 @@ impl Runtime for HerdrRuntime {
                 if let Err(e) = self.send_keys_to(&pane.pane_id, keys).await {
                     // 1 回目のキーでエージェントが終わって、pane が閉じることがある（2 回目の送信は失敗する）。
                     // pane がなくなっていれば、成功
-                    return match self.find(&h.session_id).await {
-                        Err(RuntimeError::NotFound) => Ok(StopOutcome::Gone),
-                        _ => Err(e),
-                    };
+                    // 閉じるのが、わずかに遅れることがあるので、少し待つ
+                    for _ in 0..20 {
+                        if matches!(self.find(&h.session_id).await, Err(RuntimeError::NotFound)) {
+                            return Ok(StopOutcome::Gone);
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    return Err(e);
                 }
             }
             StopMode::Force => {

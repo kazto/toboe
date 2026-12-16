@@ -4,6 +4,7 @@ pub mod auth;
 pub mod bind;
 pub mod certs;
 pub mod config;
+pub mod ctl;
 pub mod events;
 pub mod idempotency;
 pub mod inquiries;

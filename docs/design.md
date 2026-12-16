@@ -581,6 +581,18 @@ workspace_roots = ["/var/lib/toboe-agent/src"]
 - 実行基盤: herdr（Unix ソケット、NDJSON）
 - サンドボックス: bubblewrap または systemd のサンドボックス機能
 
+## 10.5 クライアント（`toboe ctl`）
+
+クライアントの形（#21）：
+
+- **CLI を、toboe 自身に同梱する**: `toboe ctl [--url ..] [--cert ..] [--key ..] [--ca ..] <command>`（環境変数 `TOBOE_URL`、`TOBOE_CERT`、`TOBOE_KEY`、`TOBOE_CA` も使える）。HTTPS + mTLS で API を呼ぶ。サーバの証明書は、`--ca` で与えた CA で検証する。`http://` は断る
+- コマンド：`profiles`、`ls`、`start <profile> <workspace> [--name]`、`show`、`prompt <id> <text|->`、`screen`、`inquiries`、`answer <id> <inquiry-id|latest> <key>...`、`keys`、`stop`、`events [<id>]`。`--json` で、応答をそのまま出す
+- `start` と `prompt` には、操作ごとに新しい `Idempotency-Key` を付ける（8.3）。再送しても、二重に実行されない
+- `events` は、切れたら、最後の ID（`Last-Event-ID`）から、つなぎ直す（`--no-reconnect` で止める）。1 つのセッションを見ているときは、`exit` で終わる。`inquiry` イベントが来たら、`toboe ctl answer <id> latest 1` のように答える
+- 画面・問い合わせ・イベントの内容は、標準出力に出すだけで、ファイルにもログにも書かない。秘密鍵は、読むだけ
+- **スマートフォン向け UI は、作らない**（今は）。ブラウザでのクライアント証明書の運用が、実機で確かめられていない（#10）。確かめたうえで、必要なら、別のクライアント（Web UI など）を作る。API は、そのまま使える
+- **プッシュ通知は、toboe には入れない**。`blocked` は、`inquiry` イベント（`toboe ctl events`）で分かる。通知が欲しいときは、`toboe ctl --json events | ...` の出力を、通知の仕組み（ntfy など）に渡す。toboe が外部へ送信する機能を持つと、画面の内容（秘密を含みうる）が、外へ出る経路になるため
+
 ## 11. 未決事項
 
 - [x] herdr の socket API の各メソッドのパラメータとレスポンスの確認（`docs/herdr-api-notes.md`）

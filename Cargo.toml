@@ -11,7 +11,7 @@ async-trait = "0.1.92"
 axum = "0.8.9"
 futures = "0.3.34"
 http-body-util = "0.1.5"
-hyper = { version = "1.13.1", features = ["server", "http1", "http2"] }
+hyper = { version = "1.13.1", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "0.1.22", features = ["server-auto", "tokio", "service"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem", "x509-parser"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }

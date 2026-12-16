@@ -16,6 +16,18 @@ toboe は herdr（`toboe-agent` ユーザー）にエージェントを動かさ
 
 サンドボックスができるまで、信頼できないエージェントや、信頼できない入力を扱わせる用途には使わないでください。詳しくは [docs/deployment.md](docs/deployment.md) を参照してください。
 
+## クライアント
+
+`toboe ctl` が、API を呼ぶコマンドラインのクライアント（設計 10.5）。
+
+```sh
+export TOBOE_URL=host:8443 TOBOE_CA=server-ca.crt TOBOE_CERT=phone.crt TOBOE_KEY=phone.key
+toboe ctl start claude my/project --name fix   # セッション ID を表示
+toboe ctl prompt ses_... "テストを直して"
+toboe ctl events ses_...                       # blocked になったら inquiry が流れる
+toboe ctl answer ses_... latest 1              # 許可する
+```
+
 ## ライセンス
 
 [MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE) のどちらかを選んで使えます。
