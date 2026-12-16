@@ -65,6 +65,10 @@ pub struct Server {
     /// `0.0.0.0` / `::` への bind を許す。既定は拒否（設計 5.1）。
     #[serde(default)]
     pub allow_unspecified_listen: bool,
+    /// bind に失敗したときに、リトライを続ける秒数（起動時に tailnet のアドレスがまだない場合に備える）。
+    /// 0 ならリトライしない。
+    #[serde(default = "default_bind_timeout_secs")]
+    pub bind_timeout_secs: u32,
     pub tls_cert: PathBuf,
     pub tls_key: PathBuf,
     pub client_ca: PathBuf,
@@ -199,6 +203,10 @@ pub struct Profile {
     pub stop_keys: Vec<String>,
 }
 
+fn default_bind_timeout_secs() -> u32 {
+    60
+}
+
 fn default_permission_mode() -> String {
     "default".into()
 }
@@ -248,6 +256,14 @@ impl Config {
         check_path("server.tls_key", &s.tls_key, &mut p);
         check_path("server.client_ca", &s.client_ca, &mut p);
         check_path("runtime.herdr.socket", &self.runtime.herdr.socket, &mut p);
+
+        check_range(
+            "server.bind_timeout_secs",
+            u64::from(s.bind_timeout_secs),
+            0,
+            3600,
+            &mut p,
+        );
 
         // limits
         let l = &self.limits;

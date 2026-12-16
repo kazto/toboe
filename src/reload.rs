@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::JoinHandle;
 
 use crate::config::{Config, ConfigError};
 use crate::tls::AllowListHandle;
@@ -20,16 +21,20 @@ pub fn reload_from_file(handle: &AllowListHandle, path: &Path) -> Result<usize, 
     Ok(config.clients.len())
 }
 
-/// SIGHUP を受けるたびに、許可リストを読み直す。
-pub async fn reload_on_sighup(handle: AllowListHandle, path: PathBuf) -> std::io::Result<()> {
+/// SIGHUP を受けるたびに、許可リストを読み直すタスクを起動する。
+///
+/// シグナルのハンドラは、この関数が返るまでに登録される。SIGHUP を登録する前に受け取ると、
+/// プロセスが終了してしまうため、bind などの時間のかかる処理より前に呼ぶこと。
+pub fn watch_sighup(handle: AllowListHandle, path: PathBuf) -> std::io::Result<JoinHandle<()>> {
     let mut hup = signal(SignalKind::hangup())?;
-    while hup.recv().await.is_some() {
-        match reload_from_file(&handle, &path) {
-            Ok(n) => tracing::info!(clients = n, "reloaded the allow list"),
-            Err(e) => {
-                tracing::error!("cannot reload the config; keeping the current allow list: {e}")
+    Ok(tokio::spawn(async move {
+        while hup.recv().await.is_some() {
+            match reload_from_file(&handle, &path) {
+                Ok(n) => tracing::info!(clients = n, "reloaded the allow list"),
+                Err(e) => {
+                    tracing::error!("cannot reload the config; keeping the current allow list: {e}")
+                }
             }
         }
-    }
-    Ok(())
+    }))
 }

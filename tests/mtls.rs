@@ -1,77 +1,28 @@
 //! mTLS のテスト。本物の TLS 接続で、認証と許可リストの動作を確かめる。
 
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::routing::get;
 use axum::{Extension, Router};
-use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose,
-};
+use rcgen::{Certificate, ExtendedKeyUsagePurpose, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
-use toboe::auth::{AllowList, ClientIdentity, SharedAllowList, spki_sha256};
-use toboe::config::{Client, Spki};
+mod common;
+use common::*;
+
+use toboe::auth::{AllowList, ClientIdentity, SharedAllowList};
+use toboe::config::Client;
 use toboe::reload::reload_from_file;
 use toboe::tls::{AllowListHandle, MtlsServer, server_config};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-
-// ---- テスト用の証明書 ----
-
-struct Ca {
-    params: CertificateParams,
-    key: KeyPair,
-    cert: Certificate,
-}
-
-fn make_ca(cn: &str) -> Ca {
-    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    params.distinguished_name.push(DnType::CommonName, cn);
-    let key = KeyPair::generate().unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    Ca { params, key, cert }
-}
-
-fn issue(ca: &Ca, cn: &str, key: &KeyPair, usage: ExtendedKeyUsagePurpose) -> Certificate {
-    let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
-    params.distinguished_name.push(DnType::CommonName, cn);
-    params.extended_key_usages = vec![usage];
-    let issuer = Issuer::from_params(&ca.params, &ca.key);
-    params.signed_by(key, &issuer).unwrap()
-}
-
-struct Device {
-    key: KeyPair,
-    cert: Certificate,
-}
-
-fn device(ca: &Ca, cn: &str) -> Device {
-    let key = KeyPair::generate().unwrap();
-    let cert = issue(ca, cn, &key, ExtendedKeyUsagePurpose::ClientAuth);
-    Device { key, cert }
-}
-
-fn spki_of(cert: &Certificate) -> Spki {
-    spki_sha256(cert.der()).unwrap()
-}
-
-fn client(name: &str, cert: &Certificate) -> Client {
-    Client {
-        name: name.to_string(),
-        spki_sha256: spki_of(cert),
-    }
-}
 
 // ---- テスト用のサーバ ----
 
@@ -82,12 +33,6 @@ struct Fixture {
     server_ca: Ca,
     client_ca: Ca,
     _dir: tempfile::TempDir,
-}
-
-fn write(dir: &Path, name: &str, contents: &str) -> std::path::PathBuf {
-    let path = dir.join(name);
-    std::fs::write(&path, contents).unwrap();
-    path
 }
 
 async fn start(client_ca: Ca, allowed: &[Client]) -> Fixture {
@@ -184,43 +129,6 @@ async fn whoami(stream: &mut TlsStream<TcpStream>) -> std::io::Result<(u16, Stri
     tokio::time::timeout(TIMEOUT, read_response(stream))
         .await
         .map_err(|_| std::io::Error::other("response timed out"))?
-}
-
-async fn read_response(stream: &mut TlsStream<TcpStream>) -> std::io::Result<(u16, String)> {
-    let mut buf = Vec::new();
-    let header_end = loop {
-        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i + 4;
-        }
-        let mut chunk = [0u8; 1024];
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    };
-    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let status: u16 = head.split(' ').nth(1).unwrap().parse().unwrap();
-    let len: usize = head
-        .lines()
-        .find_map(|l| {
-            l.to_ascii_lowercase()
-                .strip_prefix("content-length:")
-                .map(|v| v.trim().parse().unwrap())
-        })
-        .unwrap_or(0);
-    while buf.len() < header_end + len {
-        let mut chunk = [0u8; 1024];
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    Ok((
-        status,
-        String::from_utf8_lossy(&buf[header_end..header_end + len]).to_string(),
-    ))
 }
 
 /// 接続して `/whoami` を呼ぶ。拒否されたら `Err`（TLS 1.3 では、拒否はハンドシェイクの後の

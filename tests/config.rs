@@ -214,6 +214,19 @@ fn unsafe_permission_modes_need_allow_unsafe() {
 }
 
 #[test]
+fn bind_timeout_has_a_default_and_a_range() {
+    assert_eq!(Config::parse(MINIMAL).unwrap().server.bind_timeout_secs, 60);
+    let text = MINIMAL.replacen(
+        "client_ca = \"/etc/toboe/ca.crt\"",
+        "client_ca = \"/etc/toboe/ca.crt\"\nbind_timeout_secs = 0",
+        1,
+    );
+    assert_eq!(Config::parse(&text).unwrap().server.bind_timeout_secs, 0);
+    let text = text.replace("bind_timeout_secs = 0", "bind_timeout_secs = 100000");
+    assert_rejected(&text, "server.bind_timeout_secs");
+}
+
+#[test]
 fn rejects_out_of_range_limits() {
     for (k, v) in [
         ("max_sessions", "0"),

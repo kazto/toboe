@@ -43,7 +43,8 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args { config, check_only })
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -72,12 +73,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    tracing::info!(
-        clients = config.clients.len(),
-        profiles = config.profiles.len(),
-        "config loaded"
-    );
-    // TODO: サーバの起動は #2（mTLS）、#3（bind）、#7（API）で実装する
-    tracing::error!("the server is not implemented yet");
-    ExitCode::FAILURE
+    match toboe::server::run(config, args.config).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!("{e}");
+            ExitCode::FAILURE
+        }
+    }
 }

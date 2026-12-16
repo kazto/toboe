@@ -1,0 +1,439 @@
+//! 実際の `toboe` バイナリを起動して、mTLS・bind・SIGHUP・SIGTERM を確かめる。
+
+mod common;
+
+use std::net::TcpListener as StdListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rcgen::{Certificate, ExtendedKeyUsagePurpose, KeyPair};
+use rustls::pki_types::ServerName;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+
+use common::*;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Daemon {
+    child: Child,
+    port: u16,
+    config_path: PathBuf,
+    log_path: PathBuf,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn signal(&self, sig: &str) {
+        let status = Command::new("kill")
+            .args([&format!("-{sig}"), &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    async fn wait_exit(&mut self) -> std::process::ExitStatus {
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(s) = self.child.try_wait().unwrap() {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("toboe did not exit in time; log:\n{}", self.log());
+    }
+
+    async fn wait_listening(&self) {
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            if TcpStream::connect(("127.0.0.1", self.port)).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("toboe did not start listening; log:\n{}", self.log());
+    }
+}
+
+struct Pki {
+    dir: tempfile::TempDir,
+    client_ca: Ca,
+    server_ca: Ca,
+}
+
+fn pki() -> Pki {
+    let client_ca = make_ca("client CA");
+    let server_ca = make_ca("server CA");
+    let server_key = KeyPair::generate().unwrap();
+    let server_cert = issue(
+        &server_ca,
+        "toboe",
+        &server_key,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "server.crt", &server_cert.pem());
+    write(dir.path(), "server.key", &server_key.serialize_pem());
+    write(dir.path(), "ca.crt", &client_ca.cert.pem());
+    Pki {
+        dir,
+        client_ca,
+        server_ca,
+    }
+}
+
+fn free_port() -> u16 {
+    StdListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn config_text(
+    dir: &Path,
+    port: u16,
+    listen_ip: &str,
+    clients: &[(&str, &Certificate)],
+    extra_server: &str,
+) -> String {
+    let d = dir.display();
+    let mut text = format!(
+        "[server]\nlisten = \"{listen_ip}:{port}\"\ntls_cert = \"{d}/server.crt\"\n\
+         tls_key = \"{d}/server.key\"\nclient_ca = \"{d}/ca.crt\"\n{extra_server}\n\
+         [runtime.herdr]\nsocket = \"/run/toboe-herdr/herdr.sock\"\n\
+         [profiles.claude]\nagent = \"claude\"\nworkspace_roots = [\"/srv/src\"]\n"
+    );
+    for (name, cert) in clients {
+        text.push_str(&format!(
+            "[[clients]]\nname = {name:?}\nspki_sha256 = \"{}\"\n",
+            spki_of(cert)
+        ));
+    }
+    text
+}
+
+fn spawn(pki: &Pki, port: u16, config: &str) -> Daemon {
+    let config_path = write(pki.dir.path(), "config.toml", config);
+    let log_path = pki.dir.path().join("toboe.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_toboe"))
+        .args(["--config", config_path.to_str().unwrap()])
+        .stderr(Stdio::from(log))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    Daemon {
+        child,
+        port,
+        config_path,
+        log_path,
+    }
+}
+
+async fn connect(
+    pki: &Pki,
+    port: u16,
+    who: Option<(&Certificate, &KeyPair)>,
+) -> std::io::Result<TlsStream<TcpStream>> {
+    let config = client_config(&pki.server_ca, who, &[b"http/1.1"]);
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await?;
+    let name = ServerName::try_from("localhost").unwrap();
+    tokio::time::timeout(
+        TIMEOUT,
+        TlsConnector::from(Arc::new(config)).connect(name, tcp),
+    )
+    .await
+    .map_err(|_| std::io::Error::other("handshake timed out"))?
+}
+
+async fn get(stream: &mut TlsStream<TcpStream>, path: &str) -> std::io::Result<(u16, String)> {
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    stream.write_all(req.as_bytes()).await?;
+    tokio::time::timeout(TIMEOUT, read_response(stream))
+        .await
+        .map_err(|_| std::io::Error::other("response timed out"))?
+}
+
+async fn healthz(
+    pki: &Pki,
+    port: u16,
+    who: Option<(&Certificate, &KeyPair)>,
+) -> std::io::Result<(u16, String)> {
+    let mut s = connect(pki, port, who).await?;
+    get(&mut s, "/healthz").await
+}
+
+#[tokio::test]
+async fn serves_healthz_only_to_allowed_clients() {
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let stranger = device(&pki.client_ca, "stranger");
+    let port = free_port();
+    let d = spawn(
+        &pki,
+        port,
+        &config_text(
+            pki.dir.path(),
+            port,
+            "127.0.0.1",
+            &[("laptop", &laptop.cert)],
+            "",
+        ),
+    );
+    d.wait_listening().await;
+
+    assert_eq!(
+        healthz(&pki, port, Some((&laptop.cert, &laptop.key)))
+            .await
+            .unwrap(),
+        (200, "ok".to_string()),
+        "log:\n{}",
+        d.log()
+    );
+    assert!(
+        healthz(&pki, port, Some((&stranger.cert, &stranger.key)))
+            .await
+            .is_err()
+    );
+    assert!(healthz(&pki, port, None).await.is_err());
+    // 認証はクライアント証明書だけ。トークンやクエリ文字列では通らない
+    let mut s = connect(&pki, port, Some((&stranger.cert, &stranger.key))).await;
+    if let Ok(s) = s.as_mut() {
+        assert!(get(s, "/healthz?token=letmein").await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn sighup_reloads_the_allow_list_and_cuts_off_removed_clients() {
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let phone = device(&pki.client_ca, "phone");
+    let port = free_port();
+    let both = config_text(
+        pki.dir.path(),
+        port,
+        "127.0.0.1",
+        &[("laptop", &laptop.cert), ("phone", &phone.cert)],
+        "",
+    );
+    let d = spawn(&pki, port, &both);
+    d.wait_listening().await;
+
+    let mut open = connect(&pki, port, Some((&laptop.cert, &laptop.key)))
+        .await
+        .unwrap();
+    assert_eq!(get(&mut open, "/healthz").await.unwrap().0, 200);
+
+    // laptop を外して SIGHUP
+    write(
+        pki.dir.path(),
+        "config.toml",
+        &config_text(
+            pki.dir.path(),
+            port,
+            "127.0.0.1",
+            &[("phone", &phone.cert)],
+            "",
+        ),
+    );
+    d.signal("HUP");
+
+    let deadline = Instant::now() + TIMEOUT;
+    while get(&mut open, "/healthz").await.is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the open connection was not closed; log:\n{}",
+            d.log()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        healthz(&pki, port, Some((&laptop.cert, &laptop.key)))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        healthz(&pki, port, Some((&phone.cert, &phone.key)))
+            .await
+            .unwrap()
+            .0,
+        200
+    );
+
+    // 不正な設定に書き換えて SIGHUP しても、今のリストは変わらず、プロセスも落ちない
+    write(
+        d.config_path.parent().unwrap(),
+        "config.toml",
+        "not = [valid",
+    );
+    d.signal("HUP");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        healthz(&pki, port, Some((&phone.cert, &phone.key)))
+            .await
+            .unwrap()
+            .0,
+        200
+    );
+    assert!(
+        d.log().contains("keeping the current allow list"),
+        "log:\n{}",
+        d.log()
+    );
+}
+
+#[tokio::test]
+async fn retries_binding_until_the_address_is_free() {
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let blocker = StdListener::bind("127.0.0.1:0").unwrap();
+    let port = blocker.local_addr().unwrap().port();
+    let d = spawn(
+        &pki,
+        port,
+        &config_text(
+            pki.dir.path(),
+            port,
+            "127.0.0.1",
+            &[("laptop", &laptop.cert)],
+            "bind_timeout_secs = 10",
+        ),
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    drop(blocker); // 起動の後で、ポートを空ける
+    d.wait_listening().await;
+    assert_eq!(
+        healthz(&pki, port, Some((&laptop.cert, &laptop.key)))
+            .await
+            .unwrap()
+            .0,
+        200
+    );
+    assert!(
+        d.log().contains("cannot bind yet; retrying"),
+        "log:\n{}",
+        d.log()
+    );
+}
+
+#[tokio::test]
+async fn exits_with_an_error_when_binding_keeps_failing() {
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let blocker = StdListener::bind("127.0.0.1:0").unwrap();
+    let port = blocker.local_addr().unwrap().port();
+    let mut d = spawn(
+        &pki,
+        port,
+        &config_text(
+            pki.dir.path(),
+            port,
+            "127.0.0.1",
+            &[("laptop", &laptop.cert)],
+            "bind_timeout_secs = 1",
+        ),
+    );
+    let status = d.wait_exit().await;
+    assert!(!status.success());
+    assert!(d.log().contains("cannot bind"), "log:\n{}", d.log());
+}
+
+#[tokio::test]
+async fn sigterm_stops_the_server_cleanly_even_while_waiting_to_bind() {
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+
+    // 起動済みのサーバ
+    let port = free_port();
+    let mut d = spawn(
+        &pki,
+        port,
+        &config_text(
+            pki.dir.path(),
+            port,
+            "127.0.0.1",
+            &[("laptop", &laptop.cert)],
+            "",
+        ),
+    );
+    d.wait_listening().await;
+    d.signal("TERM");
+    assert!(d.wait_exit().await.success(), "log:\n{}", d.log());
+
+    // bind をリトライしている最中のサーバ（リトライの待ち時間より早く終わる）
+    let blocker = StdListener::bind("127.0.0.1:0").unwrap();
+    let port = blocker.local_addr().unwrap().port();
+    let mut d = spawn(
+        &pki,
+        port,
+        &config_text(
+            pki.dir.path(),
+            port,
+            "127.0.0.1",
+            &[("laptop", &laptop.cert)],
+            "bind_timeout_secs = 60",
+        ),
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(d.log().contains("cannot bind yet"), "log:\n{}", d.log());
+    d.signal("TERM");
+    assert!(d.wait_exit().await.success(), "log:\n{}", d.log());
+    drop(blocker);
+}
+
+#[tokio::test]
+async fn refuses_to_start_with_an_unsafe_or_broken_config() {
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let port = free_port();
+
+    // 全インターフェースへの bind
+    let mut d = spawn(
+        &pki,
+        port,
+        &config_text(
+            pki.dir.path(),
+            port,
+            "0.0.0.0",
+            &[("laptop", &laptop.cert)],
+            "",
+        ),
+    );
+    assert_eq!(d.wait_exit().await.code(), Some(1));
+    assert!(
+        d.log().contains("binds every interface"),
+        "log:\n{}",
+        d.log()
+    );
+
+    // サーバ鍵が無い
+    std::fs::remove_file(pki.dir.path().join("server.key")).unwrap();
+    let mut d = spawn(
+        &pki,
+        port,
+        &config_text(
+            pki.dir.path(),
+            port,
+            "127.0.0.1",
+            &[("laptop", &laptop.cert)],
+            "",
+        ),
+    );
+    assert_eq!(d.wait_exit().await.code(), Some(1));
+    assert!(d.log().contains("server.key"), "log:\n{}", d.log());
+}

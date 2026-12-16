@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use toboe::auth::{AllowList, SharedAllowList};
 use toboe::config::Spki;
-use toboe::reload::reload_on_sighup;
+use toboe::reload::watch_sighup;
 use toboe::tls::AllowListHandle;
 
 fn config(clients: &[(&str, &str)]) -> String {
@@ -61,9 +61,8 @@ async fn sighup_reloads_the_allow_list_and_a_bad_file_keeps_the_old_one() {
     let initial = toboe::config::Config::load(&path).unwrap();
     let allow = SharedAllowList::new(AllowList::from_clients(&initial.clients));
     let handle = AllowListHandle::new(allow.clone());
-    // ハンドラの登録は非同期なので、登録できたことを確かめてから SIGHUP を送る
-    let task = tokio::spawn(reload_on_sighup(handle, path.clone()));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // ハンドラは、watch_sighup が返るまでに登録される
+    let task = watch_sighup(handle, path.clone()).unwrap();
     assert!(allow.load().contains(&a) && !allow.load().contains(&b));
 
     // laptop を外して phone を足し、SIGHUP を送る

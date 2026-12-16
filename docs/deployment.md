@@ -73,6 +73,47 @@ systemctl enable --now toboe-herdr.service toboe.service
 
 toboe 本体を実装したら（#1）、同じ検査を起動時にコードで行い、このスクリプトを置き換える。
 
+## 端末の追加と失効
+
+端末は、クライアント証明書の**公開鍵（SPKI）の SHA-256**で識別する。証明書全体ではなく公開鍵なので、同じ鍵で証明書を更新しても、設定を変えなくてよい。
+
+### 指紋を求める
+
+`openssl` で計算できる（動作確認済み。toboe の値と一致する）。
+
+```sh
+openssl x509 -in laptop.crt -pubkey -noout \
+  | openssl pkey -pubin -outform DER \
+  | sha256sum | cut -d' ' -f1
+```
+
+### 追加
+
+`/etc/toboe/config.toml` に追記して、SIGHUP を送る（再起動は要らない）。
+
+```toml
+[[clients]]
+name = "kazto-laptop"
+spki_sha256 = "<上で求めた 64 文字>"
+```
+
+```sh
+systemctl reload toboe.service   # SIGHUP を送る
+```
+
+許可リストにない端末が接続しようとすると、ログに `rejected a client certificate: not in the allow list spki=<指紋>` と出る。この指紋を、確認したうえで設定に追加してもよい。
+
+### 失効
+
+端末をなくしたら、`[[clients]]` から外して、同じく `systemctl reload toboe.service` を送る。**開いている接続（SSE を含む）も切断される**。
+
+- 設定が不正だと、再読み込みは**失敗し、今の許可リストが残る**（ログに `keeping the current allow list` と出る）。失効のつもりが反映されていないことに注意する。`toboe --config /etc/toboe/config.toml --check-config` で、先に確認できる
+- 再読み込みされるのは許可リスト（`[[clients]]`）だけ。`listen` などの変更は、再起動が必要
+
+## 起動時の bind
+
+tailnet のアドレスは、tailscaled が起動するまで存在しない。bind に失敗したら、`server.bind_timeout_secs`（既定 60 秒）の間、1 秒ごとにリトライする。リトライするのは、待てば直りうる失敗（アドレスがまだない、ポートが使用中）だけ。権限の不足などは、すぐに失敗する。リトライ中も、SIGTERM ですぐに終了する。
+
 ## 既知の制限（重要）
 
 **サンドボックスができるまで、エージェントは herdr のソケットに接続できる。**
@@ -86,4 +127,4 @@ toboe 本体を実装したら（#1）、同じ検査を起動時にコードで
 
 - 検証済み：unit の構文（`systemd-analyze verify`）、`sysusers.d` / `tmpfiles.d` の解釈、検査スクリプトの動作、`toboe` と `toboe-agent` を別ユーザーにした権限（ユーザー名前空間の中で、herdr を実際に動かして確認）
 - **未検証：実際の systemd での起動**。root 権限が必要なため、まだ動かしていない。`ExecStartPre=+` / `ExecStartPost=+` の動作、`ProtectSystem=full` が herdr とエージェントの動作に影響しないか（書き込み先は `/var/lib/toboe-agent` と `/run/toboe-herdr` のみ）、`tailscaled.service` の名前などを、実機で確認すること
-- `toboe` のコマンドラインは `toboe --config <path> [--check-config]`（#1 で確定）。サーバ本体は未実装で、`ExecStart=` のプロセスは「not implemented yet」で終了する
+- `toboe` のコマンドラインは `toboe --config <path> [--check-config]`。起動すると mTLS で待ち受け、今のところ `/healthz` だけに応答する（API は #7）

@@ -9,6 +9,9 @@ tls_cert = "/etc/toboe/server.crt"
 tls_key = "/etc/toboe/server.key"
 client_ca = "/etc/toboe/ca.crt"
 
+# bind に失敗したときに、リトライを続ける秒数（既定 60）。tailscaled が起動する前に起動した場合に備える
+# bind_timeout_secs = 60
+
 [limits]
 max_sessions = 8
 max_prompt_bytes = 262144
