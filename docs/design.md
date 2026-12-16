@@ -357,8 +357,42 @@ ACP（Agent Client Protocol）は、エディタとコーディングエージ�
 
 注意点：
 
-- アダプタによって実装に差がある。たとえば Copilot CLI の `--acp` モードは、許可要求を送らずにツール実行を自動承認するという報告がある（出典を確認して追記する）
-- エージェントのプロセスが toboe（または別のホストプロセス）の子になるため、herdr ほど簡単にはプロセスを生かし続けられない
+- アダプタによって実装に差がある（7.1）
+- エージェントのプロセスが toboe（または別のホストプロセス）の子になるため、herdr ほど簡単にはプロセスを生かし続けられない（7.3）
+
+### 7.1 調査結果（2026-12-16。実装はしていない）
+
+出典は検索結果の抜粋で、仕様の本文は確認していない。実装する前に、一次資料（<https://agentclientprotocol.com>）で、そのときの版を確かめる。
+
+- **許可要求の形**: `session/request_permission` の `params` に、`sessionId`、`toolCall`、`options`（各 `optionId`、`name`、`kind`）が入る。クライアントは `outcome`（`selected` と `optionId`、または `cancelled`）で答える。`session/cancel` を受けたら、保留中の許可要求のすべてに `cancelled` で答える義務がある。v2 では、`title`、`description`、`subject` が加わる
+- **`optionId` は、エージェントが決める不透明な値**: 標準の意味を持つのは `kind`（`allow_once`、`allow_always`、`reject_once`、`reject_always`）。TypeScript SDK の例には `allow` / `deny` のような ID もある。**クライアントは、ID の文字列ではなく `kind` で選ぶ**。toboe の API は、`option_id` をそのまま受け付けたうえで、問い合わせの表示に `kind` を含める
+- **許可要求を送らないアダプタがある**: Copilot CLI の `--acp` は、許可要求を送らずに自動承認する（[#845](https://github.com/github/copilot-cli/issues/845)）。1.0.81-1 で再発し、報告されている（[#4537](https://github.com/github/copilot-cli/issues/4537)）。ほかに、Qwen Code でも、承認モードを無視して自動実行するという報告がある（[#11887](https://github.com/QwenLM/qwen-code/issues/11887)）。**toboe の安全の前提（許可要求で止まる）が、アダプタ次第で崩れる**。プロファイルごとに「許可要求が来ること」を確かめる手段（起動時の確認ではなく、ツール実行を試すテスト）が要る。確かめられないアダプタは、`allow_unsafe` 相当の明示がないと使えないようにする
+- **アダプタ**: Gemini CLI は ACP をネイティブに話す（フラグは版により `--experimental-acp` または `--acp`）。Claude Code と Codex は、変換するアダプタ（`@agentclientprotocol/claude-agent-acp`、`@agentclientprotocol/codex-acp` など。名前は版で変わる）が要る。名前・フラグは、実装時に確かめる
+- 失敗した許可要求の応答は、Copilot CLI では、ユーザーの拒否として記録される（[#5514](https://github.com/github/copilot-cli/issues/5514)）。toboe 側の障害（再接続中など）で応答できないときは、エラーではなく `cancelled` で答える
+
+### 7.2 `AcpRuntime` の設計案
+
+- `Runtime` trait を、そのまま実装する。`start` はアダプタを子プロセスとして起動し（`initialize` → `session/new`、`cwd` と環境変数はプロファイルから）、`prompt` は `session/prompt`、`stop` は `session/cancel` のあとにプロセスを終える
+- 状態：`working`（`session/prompt` の応答待ち）、`blocked`（許可要求が保留中）、`idle`（それ以外）。herdr のような画面の推定ではなく、**プロトコルから正確に決まる**
+- 問い合わせ：許可要求を、そのまま問い合わせにする。`screen` の代わりに、`toolCall` の内容と `options` を JSON で持たせる（画面の `screen` の形は変えず、`details` を足す）。回答は `{ "option_id": ... }`。`Answer::OptionId` が、すでにある。ハッシュによる「古い問い合わせ」の検出は、許可要求の JSON-RPC の `id` で置き換える（`id` が保留中のものと違えば `inquiry_stale`）
+- `screen` と `keys`：ACP には、画面がない。`screen` は、直近の出力（`session/update` のテキスト）を、メモリ上のリングバッファから返す。`keys` は、`501 not_supported`
+- **`answer_keys` の制限（6.4）に当たるもの**: `allow_always` の選択肢は、権限を永続的に広げる。プロファイルで、許可する `kind`（既定は `allow_once` と `reject_once`）を決める。それ以外は、`403 option_not_allowed`
+
+### 7.3 プロセスを生かし続ける方法
+
+アダプタは、stdio の子プロセスなので、親（toboe）が死ぬと、標準入出力が切れる。選択肢：
+
+1. **toboe の子にする**（最も簡単）: toboe を再起動すると、セッションは失われる（`lost`）。短い作業向き。`session/load` に対応するアダプタなら、再起動後に会話を復元できるが、実行中の作業は止まる
+2. **ホストプロセスを分ける**（推奨案）: `toboe acp-host` のような小さな常駐プロセスが、アダプタを子として持ち、Unix ソケットで toboe とつなぐ。toboe が再起動しても、ホストとアダプタは生き続ける。herdr と同じ構造（ユーザー分離とソケットの権限は 5.5 に従う）。systemd のユニットが 1 つ増える
+3. **herdr の pane の中でアダプタを動かす**: herdr のプロセスの生存の仕組みを借りられるが、stdio が pane の端末になるので、JSON-RPC には向かない（採らない）
+
+実装するなら、2 を採る。1 は、最初の実装として許容する（`lost` の扱いは、#6 の仕組みに合う）。
+
+### 7.4 実装する前に決めること
+
+- 実際に使うアダプタ（claude、codex、gemini のどれか）。アダプタが決まれば、7.1 の「許可要求が来ること」の確認を、そのアダプタで行える（認証情報が要る）
+- 7.3 の 1 と 2 のどちらにするか
+- `inquiry` の形を、画面の問い合わせ（`screen`）と、構造化した問い合わせ（`details`）で、どう両立させるか（API の `GET .../inquiries` に、`options` を足す）
 
 ## 8. API
 
