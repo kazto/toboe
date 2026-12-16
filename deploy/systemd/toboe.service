@@ -11,7 +11,6 @@ Type=simple
 User=toboe
 Group=toboe
 UMask=0077
-ExecStartPre=/usr/lib/toboe/toboe-check-perms gateway
 # 設定の誤り（`~`、0.0.0.0 への bind、未知のキーなど）は、起動前に分かる
 ExecStartPre=/usr/bin/toboe --config /etc/toboe/config.toml --check-config
 ExecStart=/usr/bin/toboe --config /etc/toboe/config.toml

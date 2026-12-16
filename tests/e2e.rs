@@ -130,11 +130,17 @@ fn config_text(
 }
 
 fn spawn(pki: &Pki, port: u16, config: &str) -> Daemon {
+    spawn_env(pki, port, config, &[])
+}
+
+fn spawn_env(pki: &Pki, port: u16, config: &str, env: &[(&str, &str)]) -> Daemon {
     let config_path = write(pki.dir.path(), "config.toml", config);
     let log_path = pki.dir.path().join("toboe.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_toboe"))
         .args(["--config", config_path.to_str().unwrap()])
+        .env_remove("TOBOE_PERMS_STRICT")
+        .envs(env.iter().copied())
         .stderr(Stdio::from(log))
         .stdout(Stdio::null())
         .spawn()
@@ -478,4 +484,41 @@ async fn lists_profiles_without_internal_paths_and_uses_the_error_format() {
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["error"]["code"], "not_found");
     assert!(json["error"]["message"].is_string());
+}
+
+/// 秘密鍵が group / other から読める状態では、起動しない（設計 5.5）。`TOBOE_PERMS_STRICT=0` なら、
+/// 警告だけで起動する。
+#[tokio::test]
+async fn refuses_to_start_when_the_private_key_is_readable_by_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let port = free_port();
+    let key = pki.dir.path().join("server.key");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let config = config_text(
+        pki.dir.path(),
+        port,
+        "127.0.0.1",
+        &[("laptop", &laptop.cert)],
+        "",
+    );
+
+    let mut d = spawn(&pki, port, &config);
+    assert_eq!(d.wait_exit().await.code(), Some(1));
+    let log = d.log();
+    assert!(
+        log.contains("file permissions are too loose"),
+        "log:\n{log}"
+    );
+    assert!(log.contains("server.tls_key"), "log:\n{log}");
+    drop(d);
+
+    let d = spawn_env(&pki, port, &config, &[("TOBOE_PERMS_STRICT", "0")]);
+    d.wait_listening().await;
+    assert!(
+        d.log().contains("TOBOE_PERMS_STRICT=0"),
+        "log:\n{}",
+        d.log()
+    );
 }

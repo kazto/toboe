@@ -62,16 +62,16 @@ systemctl enable --now toboe-herdr.service toboe.service
 
 ## 起動前の権限の検査
 
-`toboe-check-perms` が、起動の直前（`ExecStartPre=`）に権限を確認し、緩すぎる場合は**起動を拒否する**。
+権限が緩すぎる場合は、**起動を拒否する**。検査は 2 か所にある。
 
-| 検査 | 対象 | 内容 |
-|------|------|------|
-| `gateway` | `toboe.service`（`toboe` で実行） | `/etc/toboe` と `/var/lib/toboe` の配下がすべて `toboe` の所有で、group/other に権限がない。ソケットのディレクトリが `toboe-agent:toboe` の `0750`、ソケットが `0660` |
-| `herdr` | `toboe-herdr.service`（`toboe-agent` で実行） | ホームが `0700`。ソケットのディレクトリが `0750`。herdr の設定に `pane_history = true` がない |
+| 検査 | どこで | 内容 |
+|------|--------|------|
+| toboe 本体（`src/perms.rs`） | `toboe` の起動時（何かを開く前） | 設定ファイル、TLS の秘密鍵、SQLite（と `-wal` / `-shm`）、監査ログのディレクトリ（配下も）が、`toboe` 自身の所有で、group / other に権限がない。herdr のソケットとそのディレクトリに、other の権限がない。シンボリックリンクは拒否する。存在しないものは、飛ばす（SQLite と監査ログは、起動の途中で、正しい権限で作られる） |
+| `toboe-check-perms herdr` | `toboe-herdr.service` の `ExecStartPre=`（`toboe-agent` で実行） | ホームが `0700`。ソケットのディレクトリが `toboe-agent:toboe` の `0750`。herdr の設定に `pane_history = true` がない |
 
-`TOBOE_PERMS_STRICT=0` を環境変数に指定すると、拒否せずに警告だけ出す（移行時のみ）。
+toboe 本体は、グループ名の照合をしない（所有者と、モードのビットだけを見る）。ソケットのグループ（`toboe`）は、`tmpfiles.d` と `toboe-herdr-socket-perms` が受け持つ。
 
-toboe 本体を実装したら（#1）、同じ検査を起動時にコードで行い、このスクリプトを置き換える。
+`TOBOE_PERMS_STRICT=0` を環境変数に指定すると、どちらも拒否せずに警告だけ出す（移行時のみ）。
 
 ## 端末の追加と失効
 

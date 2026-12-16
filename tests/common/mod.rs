@@ -66,9 +66,12 @@ pub fn client(name: &str, cert: &Certificate) -> Client {
     }
 }
 
+/// ファイルを書く。toboe は、設定や秘密鍵が group / other から読めると起動しないので、`0600`。
 pub fn write(dir: &Path, name: &str, contents: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
     std::fs::write(&path, contents).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     path
 }
 

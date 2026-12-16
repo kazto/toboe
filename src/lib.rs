@@ -10,6 +10,7 @@ pub mod idempotency;
 pub mod inquiries;
 pub mod limits;
 pub mod logging;
+pub mod perms;
 pub mod reload;
 pub mod runtime;
 pub mod server;
