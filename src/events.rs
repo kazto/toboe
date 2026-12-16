@@ -130,6 +130,16 @@ impl EventHub {
         }
     }
 
+    /// イベントを 1 件出す（セッションのバッファと、横断のバッファに入る）。
+    pub fn publish(&self, id: &SessionId, kind: &'static str, data: String) {
+        let mut inner = self.inner.lock().expect("not poisoned");
+        // 終了して閉じたセッションには、出さない
+        if inner.logs.get(id).is_some_and(|l| l.tx.is_none()) {
+            return;
+        }
+        self.push(&mut inner, id, kind, data);
+    }
+
     /// 状態を知らせる。前に出したものと同じなら、何もしない。`exited` になったら、`exit` も出して、
     /// バッファを解放し、ストリームを閉じる。
     pub fn announce_status(&self, id: &SessionId, status: &'static str, stop_error: bool) {

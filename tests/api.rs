@@ -37,6 +37,9 @@ struct Fake {
     /// `stop` にかかる時間（ミリ秒）。
     stop_delay_ms: Mutex<u64>,
     screen: Mutex<String>,
+    answers: Mutex<Vec<Vec<String>>>,
+    force_stale: Mutex<bool>,
+    answer_fails: Mutex<bool>,
 }
 
 impl Fake {
@@ -89,8 +92,36 @@ impl Runtime for Fake {
         self.prompts.lock().unwrap().push(text.into());
         Ok(())
     }
-    async fn answer(&self, _: &RuntimeHandle, _: &Inquiry, _: &Answer) -> Result<(), RuntimeError> {
-        unreachable!()
+    async fn answer(
+        &self,
+        _: &RuntimeHandle,
+        inquiry: &Inquiry,
+        answer: &Answer,
+    ) -> Result<(), RuntimeError> {
+        if *self.answer_fails.lock().unwrap() {
+            return Err(RuntimeError::Unavailable("/secret/sock".into()));
+        }
+        let text = {
+            let s = self.screen.lock().unwrap();
+            if s.is_empty() {
+                "hello\nscreen".to_string()
+            } else {
+                s.clone()
+            }
+        };
+        if *self.force_stale.lock().unwrap()
+            || toboe::runtime::herdr::screen_hash(&text) != inquiry.screen_hash
+        {
+            return Err(RuntimeError::InquiryStale);
+        }
+        let Answer::Keys(keys) = answer else {
+            unreachable!()
+        };
+        self.answers
+            .lock()
+            .unwrap()
+            .push(keys.iter().map(|k| k.as_str().to_string()).collect());
+        Ok(())
     }
     async fn send_keys(&self, _: &RuntimeHandle, keys: &[Key]) -> Result<(), RuntimeError> {
         if keys.iter().any(|k| k.as_str() == "bogus") {
@@ -1731,4 +1762,390 @@ async fn streams_and_rate_limited_requests_are_audited() {
     assert_eq!(rows[4]["status"], 429);
     assert_eq!(rows[4]["result"], "denied");
     assert_eq!(rows[4]["session"], id);
+}
+
+// ---- 問い合わせ（#15） ----
+
+async fn inquiries(a: &App, id: &str) -> Vec<Value> {
+    let (s, v) = a
+        .send("GET", &format!("/v1/sessions/{id}/inquiries"), None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["inquiries"].as_array().unwrap().clone()
+}
+
+async fn answer(a: &App, id: &str, iid: &str, body: &str) -> (StatusCode, Value) {
+    a.send(
+        "POST",
+        &format!("/v1/sessions/{id}/inquiries/{iid}"),
+        Some(body),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_blocked_session_gets_one_open_inquiry_with_the_screen_and_its_hash() {
+    let a = app("");
+    let id = a.create().await;
+    assert!(
+        inquiries(&a, &id).await.is_empty(),
+        "nothing is asked while the agent is idle"
+    );
+    a.fake.set(&id, Status::Blocked);
+    *a.fake.screen.lock().unwrap() = "Do you want to proceed?\n 1. Yes\n 4. No".into();
+    let list = inquiries(&a, &id).await;
+    assert_eq!(list.len(), 1);
+    let q = &list[0];
+    assert_eq!(q["status"], "open");
+    assert_eq!(q["screen"], "Do you want to proceed?\n 1. Yes\n 4. No");
+    assert_eq!(q["screen_hash"].as_str().unwrap().len(), 64);
+    assert!(q["id"].as_str().unwrap().starts_with("inq_"));
+    // 何度見ても、同じ問い合わせ
+    assert_eq!(inquiries(&a, &id).await, list);
+}
+
+#[tokio::test]
+async fn leaving_blocked_or_a_new_prompt_makes_the_old_inquiry_stale_and_announces_it() {
+    let a = app("");
+    let id = a.create().await;
+    let mut s = a.sse(&id, None).await.unwrap();
+    s.catch_up().await;
+    a.fake.set(&id, Status::Blocked);
+    *a.fake.screen.lock().unwrap() = "first".into();
+    let first = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let e = s.until("inquiry", |e| e.event == "inquiry").await;
+    assert_eq!(e.data["inquiry_id"], json!(first));
+    assert_eq!(e.data["screen"], "first");
+    assert_eq!(e.data["session_id"], json!(id));
+    assert!(e.id.is_some());
+
+    // blocked のまま、画面が変わった（次の許可要求）
+    *a.fake.screen.lock().unwrap() = "second".into();
+    let list = inquiries(&a, &id).await;
+    assert_eq!(list.len(), 1);
+    let second = list[0]["id"].as_str().unwrap().to_string();
+    assert_ne!(first, second);
+    let closed = s.until("closed", |e| e.event == "inquiry_closed").await;
+    assert_eq!(
+        (&closed.data["inquiry_id"], &closed.data["status"]),
+        (&json!(first), &json!("stale"))
+    );
+    s.until("second", |e| {
+        e.event == "inquiry" && e.data["inquiry_id"] == json!(second)
+    })
+    .await;
+
+    // blocked を抜けた
+    a.change(&id, Status::Working).await;
+    let closed = s.until("closed 2", |e| e.event == "inquiry_closed").await;
+    assert_eq!(
+        (&closed.data["inquiry_id"], &closed.data["status"]),
+        (&json!(second), &json!("stale"))
+    );
+    assert!(inquiries(&a, &id).await.is_empty());
+    // 古い問い合わせへの回答は、受け付けない
+    let (st, v) = answer(&a, &id, &first, r#"{"keys":["1"]}"#).await;
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "inquiry_not_open"));
+    assert!(a.fake.answers.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn answering_sends_the_keys_once_and_does_not_reopen_the_same_screen() {
+    let a = app("");
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    let q = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut s = a.all_events().await;
+    let (st, v) = answer(&a, &id, &q, r#"{"keys":["1","enter"]}"#).await;
+    assert_eq!(
+        (st, v["accepted"].clone()),
+        (StatusCode::OK, json!(true)),
+        "{v}"
+    );
+    assert_eq!(a.fake.answers.lock().unwrap().as_slice(), [["1", "enter"]]);
+    let closed = s.until("closed", |e| e.event == "inquiry_closed").await;
+    assert_eq!(
+        (&closed.data["inquiry_id"], &closed.data["status"]),
+        (&json!(q), &json!("answered"))
+    );
+    // エージェントが動き出す前に同じ画面から、作り直さない
+    assert!(inquiries(&a, &id).await.is_empty());
+    // 二度目の回答は、受け付けない
+    let (st, v) = answer(&a, &id, &q, r#"{"keys":["1"]}"#).await;
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "inquiry_not_open"));
+    assert_eq!(a.fake.answers.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn keys_that_widen_permissions_are_refused_before_anything_changes() {
+    let a = app("");
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    let q = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for body in [
+        r#"{"keys":["2"]}"#,
+        r#"{"keys":["3"]}"#,
+        r#"{"keys":["1","3"]}"#,
+        r#"{"keys":["ctrl+c"]}"#,
+    ] {
+        let (st, v) = answer(&a, &id, &q, body).await;
+        assert_eq!(
+            (st, code(&v)),
+            (StatusCode::FORBIDDEN, "key_not_allowed"),
+            "{body}"
+        );
+    }
+    assert!(
+        a.fake.answers.lock().unwrap().is_empty(),
+        "nothing was sent"
+    );
+    // 問い合わせは、まだ `open`。許可されたキーで答えられる
+    assert_eq!(inquiries(&a, &id).await.len(), 1);
+    let (st, _) = answer(&a, &id, &q, r#"{"keys":["4"]}"#).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_allowed_answer_keys_come_from_the_profile() {
+    let a = app_with("", "answer_keys = [\"y\"]");
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    let q = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, v) = answer(&a, &id, &q, r#"{"keys":["1"]}"#).await;
+    assert_eq!((st, code(&v)), (StatusCode::FORBIDDEN, "key_not_allowed"));
+    let (st, _) = answer(&a, &id, &q, r#"{"keys":["y"]}"#).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_screen_that_changed_at_the_last_moment_is_not_answered() {
+    let a = app("");
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    let q = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // 回答の直前の確認で、画面が違っていた（実行基盤が `InquiryStale` を返す）
+    *a.fake.force_stale.lock().unwrap() = true;
+    let mut s = a.sse(&id, None).await.unwrap();
+    s.catch_up().await;
+    let (st, v) = answer(&a, &id, &q, r#"{"keys":["1"]}"#).await;
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "inquiry_stale"));
+    let closed = s.until("closed", |e| e.event == "inquiry_closed").await;
+    assert_eq!(
+        (&closed.data["inquiry_id"], &closed.data["status"]),
+        (&json!(q), &json!("stale"))
+    );
+    assert!(
+        a.fake.answers.lock().unwrap().is_empty(),
+        "the keys were not sent"
+    );
+    // その問い合わせは、もう答えられない
+    *a.fake.force_stale.lock().unwrap() = false;
+    let (st, v) = answer(&a, &id, &q, r#"{"keys":["1"]}"#).await;
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "inquiry_not_open"));
+}
+
+/// 画面が変わったことを、回答の前の確認で見つけた場合も、古い問い合わせには送らない。
+#[tokio::test]
+async fn an_answer_to_a_superseded_inquiry_is_not_sent() {
+    let a = app("");
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    *a.fake.screen.lock().unwrap() = "one".into();
+    let old = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    *a.fake.screen.lock().unwrap() = "two".into(); // 次の許可要求に移った。まだ誰も気づいていない
+    let (st, v) = answer(&a, &id, &old, r#"{"keys":["1"]}"#).await;
+    assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "inquiry_not_open"));
+    assert!(a.fake.answers.lock().unwrap().is_empty());
+    // 新しい問い合わせには、答えられる
+    let new = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(new, old);
+    assert_eq!(
+        answer(&a, &id, &new, r#"{"keys":["1"]}"#).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_failed_send_leaves_the_inquiry_open_for_a_retry() {
+    let a = app("");
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    let q = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    *a.fake.answer_fails.lock().unwrap() = true;
+    let (st, v) = answer(&a, &id, &q, r#"{"keys":["1"]}"#).await;
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, "runtime_unavailable")
+    );
+    assert!(!v.to_string().contains("secret"));
+    *a.fake.answer_fails.lock().unwrap() = false;
+    assert_eq!(
+        answer(&a, &id, &q, r#"{"keys":["1"]}"#).await.0,
+        StatusCode::OK
+    );
+}
+
+/// 2 台の端末が同時に答えても、送られるのは 1 つだけ。
+#[tokio::test]
+async fn simultaneous_answers_send_exactly_one() {
+    let a = app("");
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    let q = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let attempts = (0..8).map(|_| answer(&a, &id, &q, r#"{"keys":["1"]}"#));
+    let results = futures::future::join_all(attempts).await;
+    let ok = results.iter().filter(|(s, _)| *s == StatusCode::OK).count();
+    let conflict = results
+        .iter()
+        .filter(|(s, v)| *s == StatusCode::CONFLICT && code(v) == "inquiry_not_open")
+        .count();
+    assert_eq!((ok, conflict), (1, 7), "{results:?}");
+    assert_eq!(a.fake.answers.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn inquiry_errors_and_validation() {
+    let a = app("");
+    let id = a.create().await;
+    let (st, v) = a
+        .send("GET", "/v1/sessions/ses_ffffffffffffffff/inquiries", None)
+        .await;
+    assert_eq!((st, code(&v)), (StatusCode::NOT_FOUND, "session_not_found"));
+    for bad in ["x", "inq_UPPER", "inq_a"] {
+        let (st, v) = answer(&a, &id, bad, r#"{"keys":["1"]}"#).await;
+        assert_eq!(
+            (st, code(&v)),
+            (StatusCode::NOT_FOUND, "inquiry_not_found"),
+            "{bad}"
+        );
+    }
+    a.fake.set(&id, Status::Blocked);
+    inquiries(&a, &id).await;
+    let (st, v) = answer(&a, &id, "inq_0123456789abcdef", r#"{"keys":["1"]}"#).await;
+    assert_eq!((st, code(&v)), (StatusCode::NOT_FOUND, "inquiry_not_found"));
+    let q = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for body in [
+        r#"{"keys":[]}"#,
+        r#"{"keys":[""]}"#,
+        r#"{"keys":["1"],"option_id":"allow"}"#,
+        r#"{"text":"1"}"#,
+    ] {
+        let (st, _) = answer(&a, &id, &q, body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert!(a.fake.answers.lock().unwrap().is_empty());
+    // 終了したセッション
+    a.fake.remove(&id);
+    let (st, v) = answer(&a, &id, &q, r#"{"keys":["1"]}"#).await;
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::CONFLICT, "session_not_running")
+    );
+    assert!(inquiries(&a, &id).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_monitor_opens_inquiries_without_anyone_asking() {
+    let a = app("").restart_with_monitor();
+    let id = a.create().await;
+    let mut s = a.all_events().await;
+    s.catch_up().await;
+    a.fake.set(&id, Status::Blocked);
+    *a.fake.screen.lock().unwrap() = "Allow edit?".into();
+    let e = s.until("inquiry", |e| e.event == "inquiry").await;
+    assert_eq!(
+        (&e.data["session_id"], &e.data["screen"]),
+        (&json!(id), &json!("Allow edit?"))
+    );
+    // 次の許可要求に移ると、これも誰も問い合わせなくても拾う
+    *a.fake.screen.lock().unwrap() = "Allow bash?".into();
+    s.until("closed", |e| e.event == "inquiry_closed").await;
+    let e = s.until("inquiry 2", |e| e.event == "inquiry").await;
+    assert_eq!(e.data["screen"], "Allow bash?");
+}
+
+impl App {
+    async fn all_events(&self) -> Sse {
+        self.sse_all(None).await.unwrap()
+    }
+}
+
+/// 問い合わせの操作も、監査ログに残る。回答のキーは `log_payloads` のときだけ。画面は書かない。
+#[tokio::test]
+async fn inquiry_operations_are_audited_and_the_screen_never_is() {
+    for payloads in [false, true] {
+        let mut a = app("");
+        a.audit = Some((a.root.join("audit"), payloads));
+        let a = a.boot();
+        let id = a.create().await;
+        a.fake.set(&id, Status::Blocked);
+        *a.fake.screen.lock().unwrap() = "SECRET-SCREEN-TEXT".into();
+        let q = inquiries(&a, &id).await[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st, _) = answer(&a, &id, &q, r#"{"keys":["3"]}"#).await; // 許可されていない
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = answer(&a, &id, &q, r#"{"keys":["1"]}"#).await;
+        assert_eq!(st, StatusCode::OK);
+        let rows = audit_rows(&a);
+        let ops: Vec<_> = rows.iter().map(|r| r["op"].as_str().unwrap()).collect();
+        assert_eq!(
+            ops,
+            [
+                "session.create",
+                "inquiry.list",
+                "inquiry.answer",
+                "inquiry.answer"
+            ]
+        );
+        assert_eq!(rows[2]["status"], 403);
+        assert_eq!(rows[2]["result"], "denied");
+        assert_eq!(
+            (rows[3]["status"].clone(), rows[3]["session"].clone()),
+            (json!(200), json!(id))
+        );
+        assert_eq!(rows[3]["detail"]["inquiry"], json!(q));
+        assert_eq!(rows[3]["detail"]["count"], 1);
+        let all = serde_json::to_string(&rows).unwrap();
+        assert!(
+            !all.contains("SECRET-SCREEN-TEXT"),
+            "the screen is never audited"
+        );
+        if payloads {
+            assert_eq!(rows[3]["payload"]["keys"], json!(["1"]));
+        } else {
+            assert!(rows[3].get("payload").is_none());
+        }
+    }
 }

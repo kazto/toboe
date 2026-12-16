@@ -18,7 +18,7 @@ use crate::auth::ClientIdentity;
 use crate::config::{Config, Profile};
 use crate::limits::{RateLimiter, SseLimiter};
 use crate::runtime::{AgentSpec, Key, RuntimeError, SessionId, Status};
-use crate::sessions::{Full, NewSession, SessionView, Sessions, StopStart};
+use crate::sessions::{AnswerError, Full, NewSession, SessionView, Sessions, StopStart};
 use crate::workspace::{self, WorkspaceError};
 
 #[derive(Clone)]
@@ -120,6 +120,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sessions/{id}/keys", post(keys))
         .route("/v1/sessions/{id}/events", get(session_events))
         .route("/v1/events", get(all_events))
+        .route("/v1/sessions/{id}/inquiries", get(list_inquiries))
+        .route("/v1/sessions/{id}/inquiries/{iid}", post(answer_inquiry))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(axum::middleware::from_fn_with_state(
@@ -826,6 +828,8 @@ fn operation(method: &axum::http::Method, route: Option<&str>) -> Option<&'stati
         (&Method::GET, "/v1/sessions/{id}/events") => "session.events",
         (&Method::GET, "/v1/events") => "events.stream",
         (&Method::POST, "/v1/sessions/{id}/keys") => "session.keys",
+        (&Method::GET, "/v1/sessions/{id}/inquiries") => "inquiry.list",
+        (&Method::POST, "/v1/sessions/{id}/inquiries/{iid}") => "inquiry.answer",
         _ => "other",
     })
 }
@@ -870,4 +874,133 @@ async fn audit(
         resp.extensions().get::<AuditPayload>().map(|d| &d.0),
     );
     resp
+}
+
+#[derive(Serialize)]
+struct InquiryList {
+    inquiries: Vec<crate::inquiries::InquiryView>,
+}
+
+/// 未回答（`open`）の問い合わせ。`blocked` のセッションでは、今の画面で作る。
+async fn list_inquiries(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<InquiryList>, ApiError> {
+    let id = parse_id(&id)?;
+    state
+        .sessions
+        .get(&id)
+        .await
+        .map_err(runtime_error)?
+        .ok_or_else(session_not_found)?;
+    let inquiries = state
+        .sessions
+        .open_inquiries(&id)
+        .await
+        .map_err(runtime_error)?;
+    Ok(Json(InquiryList { inquiries }))
+}
+
+/// 問い合わせに回答する（設計 6.4、8.6）。
+///
+/// キーは、プロファイルの `answer_keys` にあるものだけ。それ以外（権限を永続的に広げる選択肢など）は
+/// `403 key_not_allowed`。`open` でなければ `409 inquiry_not_open`、送る直前に画面が変わっていれば
+/// `409 inquiry_stale`（キーは送らない）。
+async fn answer_inquiry(
+    State(state): State<AppState>,
+    Extension(who): Extension<ClientIdentity>,
+    Path((id, iid)): Path<(String, String)>,
+    ApiJson(req): ApiJson<KeysRequest>,
+) -> Result<
+    (
+        Extension<AuditDetail>,
+        Extension<AuditPayload>,
+        Json<Accepted>,
+    ),
+    ApiError,
+> {
+    let id = parse_id(&id)?;
+    let not_found = || {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "inquiry_not_found",
+            "inquiry not found",
+        )
+    };
+    if !crate::inquiries::is_inquiry_id(&iid) {
+        return Err(not_found());
+    }
+    if req.keys.is_empty() || req.keys.len() > MAX_KEYS {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "keys must have 1 to 64 entries",
+        ));
+    }
+    let keys: Vec<Key> = req
+        .keys
+        .iter()
+        .map(|k| {
+            Key::parse(k).ok_or_else(|| {
+                ApiError::new(StatusCode::BAD_REQUEST, "invalid_key", "unsupported key")
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let view = state
+        .sessions
+        .get(&id)
+        .await
+        .map_err(runtime_error)?
+        .ok_or_else(session_not_found)?;
+    let profile = state
+        .config
+        .profiles
+        .get(&view.profile)
+        .ok_or(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "internal error",
+        ))?;
+    // 許可していないキーは、問い合わせの状態を変える前に断る
+    if let Some(bad) = keys
+        .iter()
+        .find(|k| !profile.answer_keys.iter().any(|a| a == k.as_str()))
+    {
+        tracing::warn!(client = %who.name, session = %id, key = %bad.as_str(), "answer key not allowed");
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "key_not_allowed",
+            "this key cannot be used to answer",
+        ));
+    }
+    require_running(&state, &id).await?;
+    let count = keys.len();
+    state
+        .sessions
+        .answer(&id, &iid, keys)
+        .await
+        .map_err(|e| match e {
+            AnswerError::NotFound => not_found(),
+            AnswerError::NotOpen => ApiError::new(
+                StatusCode::CONFLICT,
+                "inquiry_not_open",
+                "the inquiry is not open",
+            ),
+            AnswerError::Stale => ApiError::new(
+                StatusCode::CONFLICT,
+                "inquiry_stale",
+                "the screen changed since the inquiry was created",
+            ),
+            AnswerError::Runtime(e) => runtime_error(e),
+        })?;
+    // どのキーかは、記録しない（回答の内容）。個数だけ
+    tracing::info!(client = %who.name, session = %id, inquiry = %iid, count, "inquiry answered");
+    // 回答のキーは、`audit.log_payloads` のときだけ、監査ログに書かれる
+    Ok((
+        Extension(AuditDetail(
+            serde_json::json!({ "inquiry": iid, "count": count }),
+        )),
+        Extension(AuditPayload(serde_json::json!({ "keys": req.keys }))),
+        Json(Accepted { accepted: true }),
+    ))
 }

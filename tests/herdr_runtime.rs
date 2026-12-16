@@ -255,18 +255,20 @@ async fn full_session_lifecycle_against_a_real_herdr() {
             .unwrap(),
         StopOutcome::Gone
     );
+    // pane が閉じたことが、イベントで分かる。購読の接続が張られる前に作られた pane は、閉じても
+    // どのセッションか分からないので、取り直し（`Resync`）になる。`Exited` への変換は、単体テストで確認している
     let mut saw_exit = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     while tokio::time::Instant::now() < deadline && !saw_exit {
         if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), events.next()).await
         {
-            saw_exit = ev
-                == RuntimeEvent::Exited {
+            saw_exit =
+                ev == RuntimeEvent::Exited {
                     session_id: id.clone(),
-                };
+                } || ev == RuntimeEvent::Resync;
         }
     }
-    assert!(saw_exit, "an Exited event for the closed pane");
+    assert!(saw_exit, "an Exited or Resync event for the closed pane");
     assert!(rt.list().await.unwrap().iter().all(|a| a.session_id != id));
 
     // --- いなくなったセッション ---

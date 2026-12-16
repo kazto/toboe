@@ -21,6 +21,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::events::EventHub;
+use crate::inquiries::{ANSWER_GRACE, InquiryRec, InquiryStatus, InquiryView, KEEP_CLOSED};
 use crate::runtime::{
     Key, Runtime, RuntimeAgent, RuntimeError, RuntimeHandle, SessionId, Status, StopMode,
     StopOutcome,
@@ -86,6 +87,21 @@ pub struct Sessions {
     inner: Mutex<HashMap<SessionId, Record>>,
     store: Option<Arc<Store>>,
     hub: Arc<EventHub>,
+    /// セッションごとの問い合わせ（メモリ上だけ）。
+    inquiries: Mutex<HashMap<SessionId, Vec<InquiryRec>>>,
+    /// セッションごとの、問い合わせの検出と回答を直列にするロック。
+    locks: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// `answer` の失敗。
+#[derive(Debug)]
+pub enum AnswerError {
+    NotFound,
+    /// `open` ではない（もう回答された、または `stale`）。
+    NotOpen,
+    /// 送る直前に、画面が変わっていた。
+    Stale,
+    Runtime(RuntimeError),
 }
 
 /// `begin_stop` の結果。
@@ -121,6 +137,8 @@ impl Sessions {
             inner: Mutex::new(HashMap::new()),
             store: None,
             hub: Arc::new(EventHub::new(1000)),
+            inquiries: Mutex::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -174,6 +192,8 @@ impl Sessions {
             inner: Mutex::new(map),
             store: Some(store),
             hub: Arc::new(EventHub::new(1000)),
+            inquiries: Mutex::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -263,7 +283,19 @@ impl Sessions {
                     _ = tick.tick() => {}
                 }
                 // 取りこぼし（`Resync`）も、ここで状態を取り直して埋める
-                let _ = this.list().await;
+                if let Ok(views) = this.list().await {
+                    // `blocked` の間は、画面を見て、問い合わせを作り、次の許可要求への移りを拾う
+                    for v in views
+                        .iter()
+                        .filter(|v| v.status == Status::Blocked.as_str())
+                    {
+                        if let Some(id) = SessionId::parse(&v.id) {
+                            let lock = this.lock_for(&id);
+                            let _guard = lock.lock().await;
+                            this.apply_inquiries(&id, true).await;
+                        }
+                    }
+                }
             }
         })
     }
@@ -382,12 +414,237 @@ impl Sessions {
         Ok(map.get_mut(id).map(|rec| self.refresh(id, rec, &agents)))
     }
 
+    fn lock_for(&self, id: &SessionId) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            self.locks
+                .lock()
+                .expect("not poisoned")
+                .entry(id.clone())
+                .or_default(),
+        )
+    }
+
+    /// `open` の問い合わせを、すべて `stale` にして、知らせる。
+    fn close_open_inquiries(&self, id: &SessionId) {
+        let mut map = self.inquiries.lock().expect("not poisoned");
+        if let Some(list) = map.get_mut(id) {
+            for q in list.iter_mut().filter(|q| q.status == InquiryStatus::Open) {
+                q.status = InquiryStatus::Stale;
+                self.announce_closed(id, q);
+            }
+        }
+    }
+
+    fn announce_closed(&self, id: &SessionId, q: &InquiryRec) {
+        self.hub.publish(
+            id,
+            "inquiry_closed",
+            serde_json::json!({
+                "session_id": id.as_str(),
+                "inquiry_id": q.id,
+                "status": q.status.as_str(),
+            })
+            .to_string(),
+        );
+    }
+
+    /// 新しい問い合わせを作って、知らせる。古い終わったものは、捨てる。
+    fn open_inquiry(&self, id: &SessionId, screen: String, hash: [u8; 32]) {
+        let rec = InquiryRec::new(screen, hash);
+        let mut map = self.inquiries.lock().expect("not poisoned");
+        let list = map.entry(id.clone()).or_default();
+        self.hub.publish(
+            id,
+            "inquiry",
+            serde_json::json!({
+                "session_id": id.as_str(),
+                "inquiry_id": rec.id,
+                "screen": rec.screen,
+                "screen_hash": crate::inquiries::hex(&rec.hash),
+            })
+            .to_string(),
+        );
+        list.push(rec);
+        let closed = list
+            .iter()
+            .filter(|q| q.status != InquiryStatus::Open)
+            .count();
+        if closed > KEEP_CLOSED {
+            let mut drop_n = closed - KEEP_CLOSED;
+            list.retain(|q| {
+                if q.status != InquiryStatus::Open && drop_n > 0 {
+                    drop_n -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    /// 問い合わせを、今の画面に合わせる。`blocked` でなければ、閉じる。セッションのロックを持って呼ぶ。
+    ///
+    /// - `open` がなければ、今の画面で作る
+    /// - `open` があって、画面が変わっていれば、`stale` にして、新しく作る（次の許可要求に移った）
+    async fn apply_inquiries(&self, id: &SessionId, blocked: bool) {
+        if !blocked {
+            self.close_open_inquiries(id);
+            return;
+        }
+        let handle = RuntimeHandle::new(id.clone());
+        // 取れなければ、次の機会に（作りも閉じもしない）
+        let Ok(snap) = self.runtime.snapshot(&handle).await else {
+            return;
+        };
+        let current = self
+            .inquiries
+            .lock()
+            .expect("not poisoned")
+            .get(id)
+            .and_then(|l| {
+                l.iter()
+                    .find(|q| q.status == InquiryStatus::Open)
+                    .map(|q| q.hash)
+            });
+        match current {
+            Some(h) if h == snap.hash => {}
+            Some(_) => {
+                self.close_open_inquiries(id);
+                self.open_inquiry(id, snap.text, snap.hash);
+            }
+            None => {
+                // 回答した直後は、同じ画面から作り直さない（エージェントが動き出すのを待つ）
+                let just_answered = self
+                    .inquiries
+                    .lock()
+                    .expect("not poisoned")
+                    .get(id)
+                    .is_some_and(|l| {
+                        l.iter().any(|q| {
+                            q.status == InquiryStatus::Answered
+                                && q.hash == snap.hash
+                                && q.answered_at.is_some_and(|t| t.elapsed() < ANSWER_GRACE)
+                        })
+                    });
+                if !just_answered {
+                    self.open_inquiry(id, snap.text, snap.hash);
+                }
+            }
+        }
+    }
+
+    /// 状態を最新にして、問い合わせを今の画面に合わせる。
+    async fn sync_inquiries(&self, id: &SessionId) -> Result<(), RuntimeError> {
+        let lock = self.lock_for(id);
+        let _guard = lock.lock().await;
+        self.sync_locked(id).await
+    }
+
+    async fn sync_locked(&self, id: &SessionId) -> Result<(), RuntimeError> {
+        let Some(v) = self.get(id).await? else {
+            return Ok(());
+        };
+        self.apply_inquiries(id, v.status == Status::Blocked.as_str())
+            .await;
+        Ok(())
+    }
+
+    /// 未回答（`open`）の問い合わせ。
+    pub async fn open_inquiries(&self, id: &SessionId) -> Result<Vec<InquiryView>, RuntimeError> {
+        self.sync_inquiries(id).await?;
+        Ok(self
+            .inquiries
+            .lock()
+            .expect("not poisoned")
+            .get(id)
+            .map(|l| {
+                l.iter()
+                    .filter(|q| q.status == InquiryStatus::Open)
+                    .map(InquiryRec::view)
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// 問い合わせに回答する。`keys` が、プロファイルで許可したものかは、呼び出し側が確かめておく。
+    pub async fn answer(
+        &self,
+        id: &SessionId,
+        inquiry_id: &str,
+        keys: Vec<Key>,
+    ) -> Result<(), AnswerError> {
+        let lock = self.lock_for(id);
+        // 同じセッションへの回答は、1 つずつ。2 台から同時に答えても、送られるのは 1 つだけ
+        let _guard = lock.lock().await;
+        self.sync_locked(id).await.map_err(AnswerError::Runtime)?;
+
+        let hash = {
+            let mut map = self.inquiries.lock().expect("not poisoned");
+            let q = map
+                .get_mut(id)
+                .and_then(|l| l.iter_mut().find(|q| q.id == inquiry_id))
+                .ok_or(AnswerError::NotFound)?;
+            if q.status != InquiryStatus::Open {
+                return Err(AnswerError::NotOpen);
+            }
+            // 先に `answered` にする（compare-and-set）。送るのは、そのあと
+            q.status = InquiryStatus::Answered;
+            q.answered_at = Some(std::time::Instant::now());
+            q.hash
+        };
+        let inquiry = crate::runtime::Inquiry {
+            id: inquiry_id.to_string(),
+            screen_hash: hash,
+        };
+        let handle = RuntimeHandle::new(id.clone());
+        let result = self
+            .runtime
+            .answer(&handle, &inquiry, &crate::runtime::Answer::Keys(keys))
+            .await;
+        let mut map = self.inquiries.lock().expect("not poisoned");
+        let q = map
+            .get_mut(id)
+            .and_then(|l| l.iter_mut().find(|q| q.id == inquiry_id));
+        match result {
+            Ok(()) => {
+                if let Some(q) = q {
+                    self.announce_closed(id, q);
+                }
+                Ok(())
+            }
+            // 送る直前に、画面が変わっていた。キーは送っていない
+            Err(RuntimeError::InquiryStale) => {
+                if let Some(q) = q {
+                    q.status = InquiryStatus::Stale;
+                    self.announce_closed(id, q);
+                }
+                Err(AnswerError::Stale)
+            }
+            // 送れなかった。もう一度、回答できる
+            Err(e) => {
+                if let Some(q) = q {
+                    q.status = InquiryStatus::Open;
+                }
+                Err(AnswerError::Runtime(e))
+            }
+        }
+    }
+
     /// 実行基盤の一覧から状態を決め、記録が変わっていたら保存する。
     fn refresh(&self, id: &SessionId, rec: &mut Record, agents: &[RuntimeAgent]) -> SessionView {
         let before = (rec.local, rec.stop_failed);
         let v = view(id, rec, agents);
         if (rec.local, rec.stop_failed) != before {
             self.save(id, rec);
+        }
+        // `blocked` を抜けたら、問い合わせはすべて `stale`。状態の通知より先に出す
+        if v.status != Status::Blocked.as_str() {
+            self.close_open_inquiries(id);
+        }
+        if v.status == Status::Exited.as_str() {
+            // 終了したセッションの問い合わせは、すぐに解放する（設計 6.6）
+            self.inquiries.lock().expect("not poisoned").remove(id);
+            self.locks.lock().expect("not poisoned").remove(id);
         }
         self.hub
             .announce_status(id, v.status, v.stop_error.is_some());

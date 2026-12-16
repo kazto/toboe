@@ -4,6 +4,7 @@ pub mod auth;
 pub mod bind;
 pub mod config;
 pub mod events;
+pub mod inquiries;
 pub mod limits;
 pub mod logging;
 pub mod reload;

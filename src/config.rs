@@ -221,6 +221,10 @@ pub struct Profile {
     /// 正常終了を求めてから、pane を閉じるまで待つ秒数。
     #[serde(default = "default_stop_grace_secs")]
     pub stop_grace_secs: u32,
+    /// 問い合わせへの回答で送れるキー。ここにないキーは `403 key_not_allowed`。
+    /// 権限を永続的に広げる選択肢（claude の「今後は許可」など）を、送れなくするため（設計 6.4）。
+    #[serde(default = "default_answer_keys")]
+    pub answer_keys: Vec<String>,
     /// このプロファイルで同時に動かせるセッション数。省略すると、全体の上限だけ。
     #[serde(default)]
     pub max_sessions: Option<u32>,
@@ -232,6 +236,10 @@ fn default_bind_timeout_secs() -> u32 {
 
 fn default_permission_mode() -> String {
     "default".into()
+}
+
+fn default_answer_keys() -> Vec<String> {
+    ["1", "4", "enter", "esc"].map(String::from).to_vec()
 }
 
 fn default_stop_grace_secs() -> u32 {
@@ -428,6 +436,13 @@ impl Config {
             }
             if !(1..=300).contains(&prof.stop_grace_secs) {
                 p.push(format!("{at}.stop_grace_secs: must be between 1 and 300"));
+            }
+            for (i, key) in prof.answer_keys.iter().enumerate() {
+                if key.is_empty() || key.len() > 32 || key.chars().any(char::is_control) {
+                    p.push(format!(
+                        "{at}.answer_keys[{i}]: must be 1-32 printable characters"
+                    ));
+                }
             }
             if prof.stop_keys.is_empty() {
                 p.push(format!("{at}.stop_keys: must not be empty"));

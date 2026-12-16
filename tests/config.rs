@@ -101,6 +101,27 @@ fn db_path_must_be_absolute_and_has_a_default() {
     }
 }
 
+#[test]
+fn answer_keys_default_to_the_safe_set_and_are_validated() {
+    let c = Config::parse(MINIMAL).unwrap();
+    assert_eq!(c.profiles["claude"].answer_keys, ["1", "4", "enter", "esc"]);
+    // 権限を広げる選択肢（2、3）は、既定では含まれない
+    assert!(
+        !c.profiles["claude"]
+            .answer_keys
+            .iter()
+            .any(|k| k == "2" || k == "3")
+    );
+    let ok = format!("{MINIMAL}answer_keys = [\"y\", \"ctrl+c\"]\n");
+    assert_eq!(
+        Config::parse(&ok).unwrap().profiles["claude"].answer_keys,
+        ["y", "ctrl+c"]
+    );
+    for bad in ["[\"\"]", "[\"a\\nb\"]"] {
+        assert_rejected(&format!("{MINIMAL}answer_keys = {bad}\n"), "answer_keys");
+    }
+}
+
 fn problems(text: &str) -> Vec<String> {
     match Config::parse(text) {
         Err(ConfigError::Invalid(p)) => p,

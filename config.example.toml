@@ -51,6 +51,7 @@ workspace_roots = ["/var/lib/toboe-agent/src"]
 permission_mode = "default"   # default / plan 以外は allow_unsafe = true が必要
 stop_keys = ["ctrl+c", "ctrl+c"]
 # max_sessions = 4       # このプロファイルで同時に動かせる数（省略すると全体の上限だけ）
+# answer_keys = ["1", "4", "enter", "esc"]   # 問い合わせへの回答で送れるキー（2、3 は権限を広げるので、既定では送れない）
 # stop_grace_secs = 10   # 正常終了を求めてから、pane を閉じるまで待つ秒数
 
 [profiles.codex]

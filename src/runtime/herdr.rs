@@ -502,7 +502,16 @@ impl Runtime for HerdrRuntime {
             Err(e) => return Err(e),
         };
         match mode {
-            StopMode::Graceful { keys } => self.send_keys_to(&pane.pane_id, keys).await?,
+            StopMode::Graceful { keys } => {
+                if let Err(e) = self.send_keys_to(&pane.pane_id, keys).await {
+                    // 1 回目のキーでエージェントが終わって、pane が閉じることがある（2 回目の送信は失敗する）。
+                    // pane がなくなっていれば、成功
+                    return match self.find(&h.session_id).await {
+                        Err(RuntimeError::NotFound) => Ok(StopOutcome::Gone),
+                        _ => Err(e),
+                    };
+                }
+            }
             StopMode::Force => {
                 self.call("pane.close", json!({"pane_id": pane.pane_id}))
                     .await
