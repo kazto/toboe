@@ -27,6 +27,8 @@ struct Fake {
     agents: Mutex<Vec<RuntimeAgent>>,
     specs: Mutex<Vec<AgentSpec>>,
     prompts: Mutex<Vec<String>>,
+    /// `prompt` が、記録したあとに待つ時間（ミリ秒）。
+    prompt_delay_ms: Mutex<u64>,
     keys: Mutex<Vec<Vec<String>>>,
     fail_start: Mutex<bool>,
     down: Mutex<bool>,
@@ -90,6 +92,10 @@ impl Runtime for Fake {
             return Err(RuntimeError::AgentBlocked);
         }
         self.prompts.lock().unwrap().push(text.into());
+        let delay = *self.prompt_delay_ms.lock().unwrap();
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         Ok(())
     }
     async fn answer(
@@ -2148,4 +2154,186 @@ async fn inquiry_operations_are_audited_and_the_screen_never_is() {
             assert!(rows[3].get("payload").is_none());
         }
     }
+}
+
+/// `Idempotency-Key` つきで送る。レスポンスのヘッダも返す。
+async fn send_keyed(a: &App, path: &str, key: &str, body: &str) -> (StatusCode, Value, bool) {
+    let req = Request::post(path.to_string())
+        .header("content-type", "application/json")
+        .header("idempotency-key", key)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = a.app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let replayed = resp.headers().contains_key("idempotent-replayed");
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap(), replayed)
+}
+
+const CREATE: &str = r#"{"profile":"claude","workspace":"proj","name":"n1"}"#;
+
+#[tokio::test]
+async fn a_retried_create_returns_the_first_result_and_starts_one_agent() {
+    let a = app("");
+    let (s1, v1, r1) = send_keyed(&a, "/v1/sessions", "key-1", CREATE).await;
+    let (s2, v2, r2) = send_keyed(&a, "/v1/sessions", "key-1", CREATE).await;
+    assert_eq!((s1, s2), (StatusCode::CREATED, StatusCode::CREATED));
+    assert_eq!((r1, r2), (false, true));
+    assert_eq!(v1["id"], v2["id"]);
+    assert_eq!(a.fake.specs.lock().unwrap().len(), 1);
+    // 別のキーなら、別のセッション
+    let (_, v3, _) = send_keyed(&a, "/v1/sessions", "key-2", CREATE).await;
+    assert_ne!(v1["id"], v3["id"]);
+    assert_eq!(a.fake.specs.lock().unwrap().len(), 2);
+    // キーなしは、これまでどおり
+    a.create().await;
+    assert_eq!(a.fake.specs.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_retried_prompt_is_sent_once() {
+    let a = app("");
+    let id = a.create().await;
+    let p = format!("/v1/sessions/{id}/prompts");
+    let (s1, _, _) = send_keyed(&a, &p, "k", r#"{"text":"hello"}"#).await;
+    let (s2, _, r2) = send_keyed(&a, &p, "k", r#"{"text":"hello"}"#).await;
+    assert_eq!(
+        (s1, s2, r2),
+        (StatusCode::ACCEPTED, StatusCode::ACCEPTED, true)
+    );
+    assert_eq!(a.fake.prompts.lock().unwrap().len(), 1);
+    // 同じキーで、指示の内容が違う
+    let (s3, v3, _) = send_keyed(&a, &p, "k", r#"{"text":"other"}"#).await;
+    assert_eq!(
+        (s3, code(&v3)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "idempotency_key_reused")
+    );
+    assert_eq!(a.fake.prompts.lock().unwrap().len(), 1);
+    // 同じキーで、別のセッションへの指示も、別のリクエスト
+    let other = a.create().await;
+    let (s4, v4, _) = send_keyed(
+        &a,
+        &format!("/v1/sessions/{other}/prompts"),
+        "k",
+        r#"{"text":"hello"}"#,
+    )
+    .await;
+    assert_eq!(
+        (s4, code(&v4)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "idempotency_key_reused")
+    );
+}
+
+#[tokio::test]
+async fn transient_failures_are_not_remembered_and_bad_keys_are_rejected() {
+    let a = app("");
+    *a.fake.fail_start.lock().unwrap() = true;
+    let (s, _, _) = send_keyed(&a, "/v1/sessions", "retry", CREATE).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    *a.fake.fail_start.lock().unwrap() = false;
+    let (s, _, replayed) = send_keyed(&a, "/v1/sessions", "retry", CREATE).await;
+    assert_eq!((s, replayed), (StatusCode::CREATED, false));
+
+    for bad in ["", "has space", &"x".repeat(256)] {
+        let (s, v, _) = send_keyed(&a, "/v1/sessions", bad, CREATE).await;
+        assert_eq!(
+            (s, code(&v)),
+            (StatusCode::BAD_REQUEST, "invalid_idempotency_key"),
+            "{bad:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn replays_are_audited_with_the_original_session() {
+    let mut a = app("");
+    a.audit = Some((a.root.join("audit"), true));
+    let a = a.boot();
+    let (_, v, _) = send_keyed(&a, "/v1/sessions", "k", CREATE).await;
+    send_keyed(&a, "/v1/sessions", "k", CREATE).await;
+    let rows = audit_rows(&a);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["session"], v["id"]);
+    assert_eq!(rows[1]["detail"]["replayed"], true);
+    assert!(rows[0]["detail"].get("replayed").is_none());
+}
+
+fn keyed_post(path: &str, key: &str, body: &str) -> Request<Body> {
+    Request::post(path.to_string())
+        .header("content-type", "application/json")
+        .header("idempotency-key", key)
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_duplicate_while_the_first_is_running_is_refused_not_run_twice() {
+    let a = app("");
+    let id = a.create().await;
+    *a.fake.prompt_delay_ms.lock().unwrap() = 300;
+    let p = format!("/v1/sessions/{id}/prompts");
+    let first = {
+        let (app, p) = (a.app.clone(), p.clone());
+        tokio::spawn(async move {
+            app.oneshot(keyed_post(&p, "k", r#"{"text":"hi"}"#))
+                .await
+                .unwrap()
+                .status()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (s, v, _) = send_keyed(&a, &p, "k", r#"{"text":"hi"}"#).await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::CONFLICT, "idempotency_key_in_progress")
+    );
+    assert_eq!(first.await.unwrap(), StatusCode::ACCEPTED);
+    assert_eq!(a.fake.prompts.lock().unwrap().len(), 1);
+}
+
+/// クライアントが切断して future が落とされても、ハンドラは最後まで動き、再送は二重に実行されない。
+#[tokio::test]
+async fn a_disconnect_mid_request_does_not_make_the_retry_run_twice() {
+    let a = app("");
+    let id = a.create().await;
+    *a.fake.prompt_delay_ms.lock().unwrap() = 300;
+    let p = format!("/v1/sessions/{id}/prompts");
+    let first = {
+        let (app, p) = (a.app.clone(), p.clone());
+        tokio::spawn(async move {
+            let _ = app.oneshot(keyed_post(&p, "k", r#"{"text":"hi"}"#)).await;
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    first.abort(); // 切断
+    // まだ処理中
+    let (s, v, _) = send_keyed(&a, &p, "k", r#"{"text":"hi"}"#).await;
+    assert_eq!(
+        (s, code(&v)),
+        (StatusCode::CONFLICT, "idempotency_key_in_progress")
+    );
+    // 終わったあとは、保存した結果が返る
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (s, _, replayed) = send_keyed(&a, &p, "k", r#"{"text":"hi"}"#).await;
+    assert_eq!((s, replayed), (StatusCode::ACCEPTED, true));
+    assert_eq!(a.fake.prompts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn only_successes_are_remembered_and_replays_spend_rate_tokens() {
+    let a = app("[limits]\nrate_per_minute = 60\nrate_burst = 4\n");
+    let id = a.create().await; // 1
+    let p = format!("/v1/sessions/{id}/prompts");
+    // blocked の間は 409。保存しないので、解けたあとの再送は送られる
+    *a.fake.blocked.lock().unwrap() = true;
+    let (s, _, _) = send_keyed(&a, &p, "k", r#"{"text":"hi"}"#).await; // 2
+    assert_eq!(s, StatusCode::CONFLICT);
+    *a.fake.blocked.lock().unwrap() = false;
+    let (s, _, replayed) = send_keyed(&a, &p, "k", r#"{"text":"hi"}"#).await; // 3
+    assert_eq!((s, replayed), (StatusCode::ACCEPTED, false));
+    let (s, _, replayed) = send_keyed(&a, &p, "k", r#"{"text":"hi"}"#).await; // 4（再生）
+    assert_eq!((s, replayed), (StatusCode::ACCEPTED, true));
+    let (s, _, _) = send_keyed(&a, &p, "k", r#"{"text":"hi"}"#).await; // 5（制限）
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(a.fake.prompts.lock().unwrap().len(), 1);
 }

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::audit::AuditLog;
 use crate::auth::ClientIdentity;
 use crate::config::{Config, Profile};
+use crate::idempotency::{self, Begin, IdempotencyStore, Saved};
 use crate::limits::{RateLimiter, SseLimiter};
 use crate::runtime::{AgentSpec, Key, RuntimeError, SessionId, Status};
 use crate::sessions::{AnswerError, Full, NewSession, SessionView, Sessions, StopStart};
@@ -30,6 +31,8 @@ pub struct AppState {
     pub sse: Arc<SseLimiter>,
     /// 監査ログ（設計 5.4）。
     pub audit: Arc<AuditLog>,
+    /// `Idempotency-Key`（設計 8.3）。
+    pub idempotency: Arc<IdempotencyStore>,
 }
 
 impl AppState {
@@ -41,6 +44,7 @@ impl AppState {
             config,
             sessions,
             audit: Arc::new(AuditLog::disabled()),
+            idempotency: Arc::new(IdempotencyStore::new()),
         }
     }
 
@@ -123,6 +127,11 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/sessions/{id}/inquiries", get(list_inquiries))
         .route("/v1/sessions/{id}/inquiries/{iid}", post(answer_inquiry))
         .fallback(not_found)
+        // 一番内側。再生したレスポンスも、レート制限と監査ログを通る
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            idempotency,
+        ))
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -1003,4 +1012,184 @@ async fn answer_inquiry(
         Extension(AuditPayload(serde_json::json!({ "keys": req.keys }))),
         Json(Accepted { accepted: true }),
     ))
+}
+
+/// 再生のときに付け直す、監査ログ用の情報。本文（`AuditPayload`）は、メモリにも残さない。
+struct AuditExt {
+    detail: Option<AuditDetail>,
+    session: Option<AuditSession>,
+}
+
+/// 保存したレスポンスを返す。ハンドラは動かさない。
+fn replay(saved: Saved) -> Response {
+    let mut resp = Response::new(axum::body::Body::from(saved.body));
+    *resp.status_mut() = saved.status;
+    *resp.headers_mut() = saved.headers;
+    resp.headers_mut().insert(
+        "idempotent-replayed",
+        axum::http::HeaderValue::from_static("true"),
+    );
+    if let Some(ext) = saved.ext.and_then(|e| e.downcast::<AuditExt>().ok()) {
+        let mut detail = ext
+            .detail
+            .as_ref()
+            .map_or_else(|| serde_json::json!({}), |d| d.0.clone());
+        if let Some(o) = detail.as_object_mut() {
+            o.insert("replayed".into(), true.into());
+        }
+        resp.extensions_mut().insert(AuditDetail(detail));
+        if let Some(s) = &ext.session {
+            resp.extensions_mut().insert(s.clone());
+        }
+    }
+    resp
+}
+
+/// `Idempotency-Key` を受け付けるルート（設計 8.3）。
+fn accepts_idempotency_key(method: &axum::http::Method, route: Option<&str>) -> bool {
+    *method == axum::http::Method::POST
+        && matches!(route, Some("/v1/sessions" | "/v1/sessions/{id}/prompts"))
+}
+
+/// `Idempotency-Key`（設計 8.3）。同じ端末から同じキーで、同じ内容のリクエストが来たら、最初の
+/// 結果を返す。内容が違えば `422`、最初のリクエストが処理中なら `409`。
+async fn idempotency(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_owned());
+    if !accepts_idempotency_key(req.method(), route.as_deref()) {
+        return next.run(req).await;
+    }
+    let Some(raw) = req.headers().get("idempotency-key") else {
+        return next.run(req).await;
+    };
+    let key = match raw.to_str() {
+        Ok(k) if idempotency::valid_key(k) => k.to_owned(),
+        _ => {
+            return ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_idempotency_key",
+                "Idempotency-Key must be 1-255 printable ASCII characters",
+            )
+            .into_response();
+        }
+    };
+    let Some(who) = req
+        .extensions()
+        .get::<ClientIdentity>()
+        .map(|w| w.name.clone())
+    else {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized", "unauthorized")
+            .into_response();
+    };
+
+    // 内容の指紋を取るため、ボディを読む（上限は、ボディの上限と同じ）
+    let limit = usize::try_from(state.config.limits.max_prompt_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_add(4096);
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, limit).await {
+        Ok(b) => b,
+        // 上限を超えたときだけ `413`。途中で切れたなど、ほかの失敗は `400`
+        Err(e)
+            if std::error::Error::source(&e)
+                .is_some_and(|s| s.is::<http_body_util::LengthLimitError>()) =>
+        {
+            return ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "request body is too large",
+            )
+            .into_response();
+        }
+        Err(_) => {
+            return ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid request body",
+            )
+            .into_response();
+        }
+    };
+    let fp = idempotency::fingerprint(parts.method.as_str(), parts.uri.path(), &bytes);
+    let guard = match state
+        .idempotency
+        .begin(&who, &key, fp, std::time::Instant::now())
+    {
+        Begin::Run(g) => g,
+        Begin::Replay(saved) => return replay(saved),
+        Begin::Reused => {
+            return ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "idempotency_key_reused",
+                "the Idempotency-Key was used with a different request",
+            )
+            .into_response();
+        }
+        Begin::InProgress => {
+            return ApiError::new(
+                StatusCode::CONFLICT,
+                "idempotency_key_in_progress",
+                "a request with this Idempotency-Key is still being processed",
+            )
+            .into_response();
+        }
+    };
+    req = Request::from_parts(parts, axum::body::Body::from(bytes));
+
+    // ハンドラは、別のタスクで最後まで動かす。クライアントが切断すると、このリクエストの future は
+    // 落とされるが、副作用（指示の送信、エージェントの起動）はすでに起きていることがある。ここで
+    // キーを忘れると、再送が二重に実行される。タスクは結果を保存するまで動き、再送は、処理中なら
+    // `409`、終わっていれば保存した結果を受け取る
+    let task = tokio::spawn(async move {
+        let resp = next.run(req).await;
+        if !idempotency::cacheable(resp.status()) {
+            guard.finish(None, std::time::Instant::now());
+            return resp;
+        }
+        // 保存するために、レスポンスのボディを読む（小さい JSON だけ）
+        let (parts, body) = resp.into_parts();
+        let Ok(body) = axum::body::to_bytes(body, 1 << 20).await else {
+            guard.finish(None, std::time::Instant::now());
+            return ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "internal error",
+            )
+            .into_response();
+        };
+        let mut headers = axum::http::HeaderMap::new();
+        if let Some(ct) = parts.headers.get(axum::http::header::CONTENT_TYPE) {
+            headers.insert(axum::http::header::CONTENT_TYPE, ct.clone());
+        }
+        // 監査ログに渡す拡張も、再生のときに付け直す。本文（`AuditPayload`）は、持たない
+        let audit_ext = AuditExt {
+            detail: parts.extensions.get::<AuditDetail>().cloned(),
+            session: parts.extensions.get::<AuditSession>().cloned(),
+        };
+        guard.finish(
+            Some(Saved {
+                status: parts.status,
+                headers,
+                body: body.clone(),
+                ext: Some(Arc::new(audit_ext)),
+            }),
+            std::time::Instant::now(),
+        );
+        Response::from_parts(parts, axum::body::Body::from(body))
+    });
+    // タスクが panic したときは、`guard` が落ちてキーを忘れる
+    task.await.unwrap_or_else(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "internal error",
+        )
+        .into_response()
+    })
 }
