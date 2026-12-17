@@ -7,16 +7,18 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use toboe::runtime::net_proxy::{
-    AllowFn, BridgeConfig, DialFn, ProxyConfig, ResolveFn, bind_unix, is_internal_ip, serve_bridge,
-    serve_proxy,
+    AllowFn, BridgeConfig, DialFn, LocalNets, LocalNetsFn, ProxyConfig, ResolveFn, bind_unix,
+    is_internal_ip, relay, serve_bridge, serve_proxy,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -100,9 +102,14 @@ impl Drop for Running {
     }
 }
 
+fn empty_local_nets() -> LocalNetsFn {
+    Arc::new(LocalNets::empty)
+}
+
 fn with_safe_dial() -> ProxyConfig {
     ProxyConfig {
         dial: safe_dial(),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     }
 }
@@ -190,6 +197,7 @@ async fn connect_uses_the_resolved_address() {
         is_allowed: allow_addr(addr),
         resolver: resolve_marked(Arc::clone(&resolved), vec![addr]),
         dial: safe_dial(),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     })
     .await;
@@ -216,6 +224,7 @@ async fn ip_literal_connects_only_when_that_address_is_allowed() {
         is_allowed: allow_addr(addr),
         resolver: resolve_marked(Arc::clone(&resolved), vec![]),
         dial: safe_dial(),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     })
     .await;
@@ -243,6 +252,7 @@ async fn internal_ip_literal_is_rejected_without_connecting() {
     let running = Running::start(ProxyConfig {
         resolver: resolve_marked(Arc::clone(&resolved), vec![addr]),
         dial: safe_dial(),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     })
     .await;
@@ -271,6 +281,7 @@ async fn ipv6_loopback_literal_is_rejected() {
     let running = Running::start(ProxyConfig {
         resolver: resolve_marked(Arc::clone(&resolved), Vec::new()),
         dial: safe_dial(),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     })
     .await;
@@ -302,6 +313,7 @@ async fn plain_http_is_rejected_without_resolving() {
     let running = Running::start(ProxyConfig {
         resolver: resolve_marked(Arc::clone(&resolved), vec!["1.1.1.1:80".parse().unwrap()]),
         dial: safe_dial(),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     })
     .await;
@@ -330,6 +342,7 @@ async fn mixed_resolution_is_rejected_without_connecting() {
         is_allowed: allow_addr(addr),
         resolver: resolve_to(vec![addr, internal]),
         dial: safe_dial(),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     })
     .await;
@@ -356,6 +369,7 @@ async fn resolution_of_only_internal_addresses_is_rejected() {
             "192.168.1.1:443".parse().unwrap(),
         ]),
         dial: safe_dial(),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     })
     .await;
@@ -393,6 +407,7 @@ async fn tries_the_next_resolved_address_after_a_failure() {
                 }
             }
         }),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     })
     .await;
@@ -412,6 +427,7 @@ async fn header_timeout_is_rejected() {
     let running = Running::start(ProxyConfig {
         header_timeout: Duration::from_millis(150),
         dial: safe_dial(),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     })
     .await;
@@ -429,6 +445,7 @@ async fn dial_timeout_is_rejected_without_a_real_connect() {
         is_allowed: allow_addr(addr),
         resolver: resolve_to(vec![addr]),
         dial: dial_fn(|_addr| async { std::future::pending::<io::Result<TcpStream>>().await }),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     })
     .await;
@@ -451,6 +468,7 @@ async fn resolve_timeout_is_rejected() {
             Box::pin(async { std::future::pending::<io::Result<Vec<SocketAddr>>>().await })
         }),
         dial: safe_dial(),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     })
     .await;
@@ -482,6 +500,7 @@ async fn idle_timeout_closes_the_tunnel() {
         is_allowed: allow_addr(addr),
         resolver: resolve_to(vec![addr]),
         dial: safe_dial(),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     })
     .await;
@@ -502,6 +521,7 @@ async fn concurrency_limit_rejects_the_extra_connection() {
             Box::pin(async { std::future::pending::<io::Result<Vec<SocketAddr>>>().await })
         }),
         dial: safe_dial(),
+        local_nets: empty_local_nets(),
         ..ProxyConfig::default()
     })
     .await;
@@ -606,6 +626,7 @@ async fn shutdown_stops_accepting_and_leaves_the_socket_file() {
             ProxyConfig {
                 header_timeout: Duration::from_millis(200),
                 dial: safe_dial(),
+                local_nets: empty_local_nets(),
                 ..ProxyConfig::default()
             },
             async move {
@@ -756,4 +777,265 @@ fn net_bridge_rejects_bad_arguments() {
         assert!(err.contains(needle), "{args:?}: {err}");
         assert!(err.contains("usage:"), "{args:?}: {err}");
     }
+}
+
+#[tokio::test]
+async fn relay_ends_when_the_peer_never_reads() {
+    let (a, mut a_peer) = tokio::io::duplex(1024);
+    let (b, _b_peer) = tokio::io::duplex(1024);
+    let finished = tokio::spawn(async move {
+        relay(a, b, Duration::from_millis(300)).await;
+    });
+    let writer = tokio::spawn(async move {
+        let chunk = vec![0u8; 64 * 1024];
+        while a_peer.write_all(&chunk).await.is_ok() {}
+    });
+    tokio::time::timeout(Duration::from_secs(3), finished)
+        .await
+        .expect("relay is stuck in write_all")
+        .unwrap();
+    writer.abort();
+}
+
+/// 片方の読み取りはすぐ失敗し、もう片方の読み取りは戻ってこない。
+struct End {
+    fail_read: bool,
+}
+
+impl AsyncRead for End {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.fail_read {
+            Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, "reset")))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl AsyncWrite for End {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+/// 1 バイトだけ読んで、そのあとの読み書きは戻ってこない。
+struct ChunkThenStuck {
+    sent: bool,
+}
+
+impl AsyncRead for ChunkThenStuck {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if !this.sent {
+            this.sent = true;
+            buf.put_slice(&[1]);
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl AsyncWrite for ChunkThenStuck {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn relay_write_times_out_when_both_directions_block() {
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        relay(
+            ChunkThenStuck { sent: false },
+            ChunkThenStuck { sent: false },
+            Duration::from_millis(300),
+        ),
+    )
+    .await
+    .expect("relay is stuck in write_all");
+}
+
+#[tokio::test]
+async fn relay_closes_the_other_direction_when_one_side_errors() {
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        relay(
+            End { fail_read: true },
+            End { fail_read: false },
+            Duration::from_secs(30),
+        ),
+    )
+    .await
+    .expect("relay did not close the other direction");
+}
+
+#[tokio::test]
+async fn on_link_prefix_is_rejected_without_connecting() {
+    let dialled = Arc::new(AtomicBool::new(false));
+    let dialled_in_dial = Arc::clone(&dialled);
+    let mut nets = LocalNets::empty();
+    nets.include(
+        "203.0.113.10".parse().unwrap(),
+        Some("255.255.255.0".parse().unwrap()),
+    );
+    nets.include(
+        "2001:db8:9::1".parse().unwrap(),
+        Some("ffff:ffff:ffff:ffff::".parse().unwrap()),
+    );
+    let running = Running::start(ProxyConfig {
+        resolver: Arc::new(|host: &str, port: u16| {
+            let host = host.to_string();
+            Box::pin(async move {
+                let ip = match host.as_str() {
+                    "v4.on-link.test" => "203.0.113.50".parse().unwrap(),
+                    "v6.on-link.test" => "2001:db8:9::20".parse().unwrap(),
+                    _ => "8.8.8.8".parse().unwrap(),
+                };
+                Ok(vec![SocketAddr::new(ip, port)])
+            })
+        }),
+        dial: dial_fn(move |addr| {
+            dialled_in_dial.store(true, Ordering::SeqCst);
+            async move {
+                if !addr.ip().is_loopback() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "test dial blocked a non-loopback address",
+                    ));
+                }
+                TcpStream::connect(addr).await
+            }
+        }),
+        local_nets: Arc::new(move || nets.clone()),
+        connect_timeout: Duration::from_secs(2),
+        ..ProxyConfig::default()
+    })
+    .await;
+
+    for authority in ["v4.on-link.test:443", "v6.on-link.test:443"] {
+        let mut client = connect_unix(&running.path).await;
+        client
+            .write_all(connect_req(authority).as_bytes())
+            .await
+            .unwrap();
+        let head = read_head(&mut client).await;
+        assert!(head.starts_with("HTTP/1.1 403 "), "{authority} -> {head}");
+    }
+    assert!(
+        !dialled.load(Ordering::SeqCst),
+        "dialled an on-link address"
+    );
+}
+
+#[tokio::test]
+async fn smtp_port_is_rejected_without_resolving() {
+    let resolved = Arc::new(AtomicBool::new(false));
+    let running = Running::start(ProxyConfig {
+        resolver: resolve_marked(Arc::clone(&resolved), vec!["1.2.3.4:25".parse().unwrap()]),
+        dial: safe_dial(),
+        local_nets: empty_local_nets(),
+        ..ProxyConfig::default()
+    })
+    .await;
+    let mut client = connect_unix(&running.path).await;
+    client
+        .write_all(connect_req("mail.example:25").as_bytes())
+        .await
+        .unwrap();
+    let head = read_head(&mut client).await;
+    assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+    assert!(!resolved.load(Ordering::SeqCst), "port 25 was resolved");
+}
+
+#[tokio::test]
+async fn unusual_ip_literals_are_rejected_after_resolution() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicBool::new(false));
+    let accepted_in_task = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        if listener.accept().await.is_ok() {
+            accepted_in_task.store(true, Ordering::SeqCst);
+        }
+    });
+    let dialled = Arc::new(AtomicBool::new(false));
+    let dialled_in_dial = Arc::clone(&dialled);
+    let running = Running::start(ProxyConfig {
+        connect_timeout: Duration::from_secs(2),
+        dial: dial_fn(move |addr| {
+            dialled_in_dial.store(true, Ordering::SeqCst);
+            async move {
+                if !addr.ip().is_loopback() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "test dial blocked a non-loopback address",
+                    ));
+                }
+                TcpStream::connect(addr).await
+            }
+        }),
+        local_nets: empty_local_nets(),
+        ..ProxyConfig::default()
+    })
+    .await;
+
+    for host in [
+        "2130706433",
+        "127.1",
+        "0177.0.0.1",
+        "0x7f.1",
+        "0x7f000001",
+        "0",
+        "0x0a.1",
+    ] {
+        let mut client = connect_unix(&running.path).await;
+        let authority = format!("{host}:{port}");
+        client
+            .write_all(connect_req(&authority).as_bytes())
+            .await
+            .unwrap();
+        let head = read_head(&mut client).await;
+        assert!(
+            head.starts_with("HTTP/1.1 403 "),
+            "{host} should be rejected after resolution, got {head}"
+        );
+    }
+    assert!(
+        !accepted.load(Ordering::SeqCst),
+        "a literal connected to the local listener"
+    );
+    assert!(!dialled.load(Ordering::SeqCst), "a literal was dialled");
 }

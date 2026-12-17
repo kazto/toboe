@@ -9,9 +9,13 @@
 //! 安全：
 //! - `CONNECT` 以外（平文の HTTP）は拒否する
 //! - 宛先のドメインは制限しない。名前解決の結果のどれか 1 つでも内部アドレスなら、全部拒否する。
-//!   IP リテラルも同じ判定にかける
+//!   IP リテラルも同じ判定にかける。変則的な IP の書き方は、名前解決のあとで同じ判定にかける
+//! - 宛先のポート 25（SMTP）は拒否する
+//! - このホストのインターフェースのアドレスと、その on-link のプレフィックスも拒否する。
+//!   ルータの先の LAN など、このホストに on-link でない範囲は拒否できない（既知の制限）
 //! - 接続には、判定に使った解決済みアドレスをそのまま使う（名前を引き直さない。DNS rebinding 対策）
-//! - ヘッダの読み取り、名前解決、接続、無通信、同時接続数に上限がある
+//! - ヘッダの読み取り、名前解決、接続、無通信、同時接続数に上限がある。
+//!   トンネルの書き込みにも無通信の上限を掛け、片方が終わったらもう片方も閉じる
 //! - ログに宛先のホスト名・IP・URL を出さない（結果と、拒否の理由の種類、件数だけ）
 
 use std::future::Future;
@@ -19,13 +23,13 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 const MAX_HEADER_BYTES: usize = 8192;
 const DEFAULT_MAX_CONNECTIONS: usize = 128;
@@ -34,6 +38,11 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_BRIDGE_MAX_CONNECTIONS: usize = 256;
 const DEFAULT_BRIDGE_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+const LOCAL_NETS_TTL: Duration = Duration::from_secs(1);
+/// 書き込み側の `shutdown` が、相手の読み取り待ちで止まらないようにする上限。
+const SHUTDOWN_CAP: Duration = Duration::from_millis(200);
+const SMTP_PORT: u16 = 25;
 
 const STATUS_BAD_REQUEST: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
 const STATUS_FORBIDDEN: &[u8] = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n";
@@ -55,8 +64,10 @@ pub type ResolveFn = Arc<
 pub type DialFn = Arc<
     dyn Fn(SocketAddr) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>> + Send + Sync,
 >;
+/// このホストのアドレスと on-link の範囲。テストは空の一覧に差し替える。
+pub type LocalNetsFn = Arc<dyn Fn() -> LocalNets + Send + Sync>;
 
-/// プロキシの設定。テストでは `is_allowed` / `resolver` / `dial` を差し替え、
+/// プロキシの設定。テストでは `is_allowed` / `resolver` / `dial` / `local_nets` を差し替え、
 /// ローカルの待ち受けを「外」に見立てる。
 #[derive(Clone)]
 pub struct ProxyConfig {
@@ -70,6 +81,7 @@ pub struct ProxyConfig {
     pub is_allowed: AllowFn,
     pub resolver: ResolveFn,
     pub dial: DialFn,
+    pub local_nets: LocalNetsFn,
 }
 
 impl Default for ProxyConfig {
@@ -82,6 +94,7 @@ impl Default for ProxyConfig {
             is_allowed: Arc::new(|addr| !is_internal_ip(addr.ip())),
             resolver: Arc::new(resolve_default),
             dial: Arc::new(dial_default),
+            local_nets: default_local_nets(),
         }
     }
 }
@@ -103,6 +116,190 @@ fn dial_default(addr: SocketAddr) -> Pin<Box<dyn Future<Output = io::Result<TcpS
         let _ = stream.set_nodelay(true);
         Ok(stream)
     })
+}
+
+/// このホストのインターフェースのアドレスと、その on-link の範囲。
+///
+/// プレフィックスはアドレスとネットマスクから求める。マスクが 0 のときは、そのアドレスだけを
+/// 拒否する（インターネット全体は拒否しない）。一覧は接続のたびに取り、短い間だけ使い回す。
+#[derive(Clone, Debug, Default)]
+pub struct LocalNets {
+    v4_addrs: Vec<Ipv4Addr>,
+    v4_prefixes: Vec<(u32, u32)>,
+    v6_addrs: Vec<Ipv6Addr>,
+    v6_prefixes: Vec<(u128, u128)>,
+}
+
+impl LocalNets {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// `addr` を拒否対象に足す。`mask` が 0 でなければ、同じリンクの範囲も足す。
+    pub fn include(&mut self, addr: IpAddr, mask: Option<IpAddr>) {
+        match addr {
+            IpAddr::V4(v4) => {
+                self.v4_addrs.push(v4);
+                if let Some(IpAddr::V4(m)) = mask {
+                    let bits = u32::from(m);
+                    if bits != 0 {
+                        self.v4_prefixes.push((u32::from(v4), bits));
+                    }
+                }
+            }
+            IpAddr::V6(v6) => {
+                self.v6_addrs.push(v6);
+                if let Some(IpAddr::V6(m)) = mask {
+                    let bits = u128::from(m);
+                    if bits != 0 {
+                        self.v6_prefixes.push((u128::from(v6), bits));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn blocks(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => self.blocks_v4(v4),
+            IpAddr::V6(v6) => {
+                if v6.to_ipv4_mapped().is_some_and(|v4| self.blocks_v4(v4)) {
+                    return true;
+                }
+                self.blocks_v6(v6)
+            }
+        }
+    }
+
+    fn blocks_v4(&self, ip: Ipv4Addr) -> bool {
+        if self.v4_addrs.contains(&ip) {
+            return true;
+        }
+        let n = u32::from(ip);
+        self.v4_prefixes
+            .iter()
+            .any(|(addr, mask)| *mask != 0 && (n & mask) == (addr & mask))
+    }
+
+    fn blocks_v6(&self, ip: Ipv6Addr) -> bool {
+        if self.v6_addrs.contains(&ip) {
+            return true;
+        }
+        let n = u128::from(ip);
+        self.v6_prefixes
+            .iter()
+            .any(|(addr, mask)| *mask != 0 && (n & mask) == (addr & mask))
+    }
+}
+
+/// `getifaddrs` で、このホストのアドレスと on-link の範囲を読む。
+pub fn read_local_nets() -> io::Result<LocalNets> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: 成功時の `head` は `freeifaddrs` が解放する。失敗時は書き込まれない。
+    let rc = unsafe { libc::getifaddrs(&mut head) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _guard = IfAddrList(head);
+    let mut nets = LocalNets::empty();
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` は `getifaddrs` のリストの要素で、`_guard` がまだ解放していない。
+        let ifa = unsafe { &*cur };
+        if let Some(addr) = sockaddr_ip(ifa.ifa_addr) {
+            nets.include(addr, sockaddr_ip(ifa.ifa_netmask));
+            let point_to_point = ifa.ifa_flags & (libc::IFF_POINTOPOINT as libc::c_uint) != 0;
+            if point_to_point {
+                // ポイントツーポイントでは、相手のアドレスが `ifa_ifu` に入る。
+                if let Some(peer) = sockaddr_ip(ifa.ifa_ifu) {
+                    nets.include(peer, None);
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    Ok(nets)
+}
+
+struct IfAddrList(*mut libc::ifaddrs);
+
+impl Drop for IfAddrList {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: ポインタは `getifaddrs` が返したもので、ここで一度だけ解放する。
+            unsafe { libc::freeifaddrs(self.0) }
+        }
+    }
+}
+
+fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
+    if sa.is_null() {
+        return None;
+    }
+    // SAFETY: `getifaddrs` の `sockaddr` は、ファミリに合った大きさで並んでいる。
+    unsafe {
+        match (*sa).sa_family as i32 {
+            libc::AF_INET => {
+                let v4 = &*(sa.cast::<libc::sockaddr_in>());
+                Some(IpAddr::V4(Ipv4Addr::from(v4.sin_addr.s_addr.to_ne_bytes())))
+            }
+            libc::AF_INET6 => {
+                let v6 = &*(sa.cast::<libc::sockaddr_in6>());
+                Some(IpAddr::V6(Ipv6Addr::from(v6.sin6_addr.s6_addr)))
+            }
+            _ => None,
+        }
+    }
+}
+
+struct LocalNetCache {
+    inner: Mutex<LocalNetCacheInner>,
+}
+
+struct LocalNetCacheInner {
+    refreshed: Option<Instant>,
+    nets: LocalNets,
+}
+
+impl LocalNetCache {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(LocalNetCacheInner {
+                refreshed: None,
+                nets: LocalNets::empty(),
+            }),
+        }
+    }
+
+    fn get(&self) -> LocalNets {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = guard.refreshed
+            && at.elapsed() < LOCAL_NETS_TTL
+        {
+            return guard.nets.clone();
+        }
+        match read_local_nets() {
+            Ok(nets) => {
+                guard.refreshed = Some(Instant::now());
+                guard.nets = nets.clone();
+                nets
+            }
+            Err(_) => {
+                // 一覧が取れなくても、固定の内部範囲の判定は続ける。
+                tracing::warn!(
+                    reason = "local_nets_unavailable",
+                    "net proxy could not list interfaces"
+                );
+                guard.refreshed = Some(Instant::now());
+                guard.nets.clone()
+            }
+        }
+    }
+}
+
+fn default_local_nets() -> LocalNetsFn {
+    let cache = Arc::new(LocalNetCache::new());
+    Arc::new(move || cache.get())
 }
 
 /// 中継（`toboe net-bridge`）の設定。
@@ -128,8 +325,11 @@ impl Default for BridgeConfig {
 ///
 /// 仕様の範囲（ループバック、プライベート、リンクローカル、CGNAT / tailnet、`0.0.0.0/8`、
 /// IPv4 を埋め込んだ IPv6）に加え、そこへ届きうる形も拒否する。マルチキャスト、ブロードキャスト、
-/// 廃止された site-local、IPv4 互換・IPv4 変換・6to4・よく知られた NAT64 とそのローカル用プレフィックス。
-/// 埋め込みの IPv4 が公開アドレスなら、その IPv6 アドレスは拒否しない。
+/// クラス E、ベンチマーク用、IETF プロトコル割当、廃止された site-local、IPv4 互換・IPv4 変換・
+/// 6to4・よく知られた NAT64。`64:ff9b:1::/48`（NAT64 のローカル用）はプレフィックス全体を拒否する。
+/// それ以外で、埋め込みの IPv4 が公開アドレスなら、その IPv6 アドレスは拒否しない。
+///
+/// このホスト自身のアドレスと on-link の範囲は、ここではなく [`LocalNets`] が拒否する。
 pub fn is_internal_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_internal_v4(v4),
@@ -138,7 +338,7 @@ pub fn is_internal_ip(ip: IpAddr) -> bool {
 }
 
 fn is_internal_v4(v4: Ipv4Addr) -> bool {
-    let [a, b, _, _] = v4.octets();
+    let [a, b, c, _] = v4.octets();
     a == 0 // 0.0.0.0/8
         || a == 10 // 10.0.0.0/8
         || a == 127 // 127.0.0.0/8
@@ -146,7 +346,10 @@ fn is_internal_v4(v4: Ipv4Addr) -> bool {
         || (a == 169 && b == 254) // 169.254.0.0/16
         || (a == 172 && (16..=31).contains(&b)) // 172.16.0.0/12
         || (a == 192 && b == 168) // 192.168.0.0/16
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24（IETF、DNS64）
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15（ベンチマーク）
         || (a & 0xf0) == 0xe0 // 224.0.0.0/4 マルチキャスト
+        || (a & 0xf0) == 0xf0 // 240.0.0.0/4
         || v4.is_broadcast() // 255.255.255.255
 }
 
@@ -183,9 +386,9 @@ fn is_internal_v6(v6: Ipv6Addr) -> bool {
     if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
         return is_internal_v4(v4_from(seg[6], seg[7]));
     }
-    // 64:ff9b:1::/48（NAT64 のローカル用）。下位 32 ビットが IPv4
+    // 64:ff9b:1::/48（NAT64 のローカル用）。埋め込み位置は下位 32 ビットとは限らない（RFC 6052）。
     if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1 {
-        return is_internal_v4(v4_from(seg[6], seg[7]));
+        return true;
     }
     // 2002::/16（6to4）。16 ビット目から 32 ビットが IPv4
     if seg[0] == 0x2002 {
@@ -224,6 +427,50 @@ pub fn bind_unix(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// `accept` の一時的な失敗（EMFILE など）なら、少し待って続ける。それ以外は待ち受けを終える。
+fn accept_retry_delay(err: &io::Error) -> Option<Duration> {
+    let transient = matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+    ) || matches!(
+        err.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    );
+    transient.then_some(ACCEPT_RETRY)
+}
+
+/// プロキシと中継が共有する待ち受け。一時的な `accept` の失敗では終わらない。
+async fn serve_accepted<T, A, S, H, Fut>(mut accept: A, shutdown: S, mut on_conn: H)
+where
+    A: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<T>>,
+    S: Future<Output = ()>,
+    H: FnMut(T),
+{
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            res = accept() => {
+                match res {
+                    Ok(conn) => on_conn(conn),
+                    Err(e) => {
+                        let Some(delay) = accept_retry_delay(&e) else {
+                            tracing::warn!(reason = "accept_failed", "listener stopped");
+                            break;
+                        };
+                        tracing::warn!(reason = "accept_retry", "listener accept failed");
+                        tokio::select! {
+                            _ = &mut shutdown => break,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// HTTP CONNECT プロキシを実行する。`shutdown` が完了すると、新しい接続を受け付けない。
 /// 受け付け済みの接続は、それぞれの上限まで続く。
 pub async fn serve_proxy<F>(listener: UnixListener, cfg: ProxyConfig, shutdown: F)
@@ -232,29 +479,34 @@ where
 {
     let cfg = Arc::new(cfg);
     let sem = Arc::new(Semaphore::new(cfg.max_connections.max(1)));
-    tokio::pin!(shutdown);
-
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => break,
-            res = listener.accept() => {
-                let Ok((stream, _)) = res else { break; };
-                let Ok(permit) = sem.clone().try_acquire_owned() else {
-                    tracing::warn!(reason = "concurrency_limit", "net proxy rejected connection");
-                    tokio::spawn(async move {
-                        let mut stream = stream;
-                        let _ = stream.write_all(STATUS_UNAVAILABLE).await;
-                    });
-                    continue;
-                };
-                let cfg = Arc::clone(&cfg);
+    let listener = Arc::new(listener);
+    let accept_listener = Arc::clone(&listener);
+    serve_accepted(
+        move || {
+            let listener = Arc::clone(&accept_listener);
+            async move { listener.accept().await.map(|(stream, _)| stream) }
+        },
+        shutdown,
+        move |stream| {
+            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                tracing::warn!(
+                    reason = "concurrency_limit",
+                    "net proxy rejected connection"
+                );
                 tokio::spawn(async move {
-                    let _permit = permit;
-                    handle_client(stream, &cfg).await;
+                    let mut stream = stream;
+                    let _ = stream.write_all(STATUS_UNAVAILABLE).await;
                 });
-            }
-        }
-    }
+                return;
+            };
+            let cfg = Arc::clone(&cfg);
+            tokio::spawn(async move {
+                let _permit = permit;
+                handle_client(stream, &cfg).await;
+            });
+        },
+    )
+    .await;
 }
 
 async fn handle_client(mut client: UnixStream, cfg: &ProxyConfig) {
@@ -292,6 +544,11 @@ async fn handle_client(mut client: UnixStream, cfg: &ProxyConfig) {
         let _ = client.write_all(STATUS_BAD_REQUEST).await;
         return;
     };
+    if port == SMTP_PORT {
+        tracing::info!(reason = "smtp_port", "net proxy rejected destination");
+        let _ = client.write_all(STATUS_FORBIDDEN).await;
+        return;
+    }
 
     // IP リテラルは名前解決しない。名前は、渡された resolver で 1 回だけ引く。
     let resolved: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
@@ -327,6 +584,22 @@ async fn handle_client(mut client: UnixStream, cfg: &ProxyConfig) {
         return;
     }
 
+    let nets = (cfg.local_nets)();
+    let local = resolved
+        .iter()
+        .filter(|addr| nets.blocks(addr.ip()))
+        .count();
+    if local > 0 {
+        tracing::warn!(
+            reason = "local_network",
+            addresses = resolved.len(),
+            blocked = local,
+            "net proxy blocked destination"
+        );
+        let _ = client.write_all(STATUS_FORBIDDEN).await;
+        return;
+    }
+
     let mut upstream =
         match tokio::time::timeout(cfg.connect_timeout, connect_any(&cfg.dial, &resolved)).await {
             Ok(Ok(stream)) => stream,
@@ -354,66 +627,157 @@ async fn handle_client(mut client: UnixStream, cfg: &ProxyConfig) {
     relay(client, upstream, cfg.idle_timeout).await;
 }
 
-/// 双方向に中継する。どちらの向きにも `idle` の間何も流れなければ終わる。
-/// 片方が閉じたら、その向きの書き込みを閉じて、もう片方は続ける。
+/// 双方向に中継する。
+///
+/// 読み取りにも書き込みにも、無通信の上限を掛ける。エラーか時間切れで片方が終わったら、
+/// もう片方もすぐ閉じる。EOF のときは、その向きの書き込みを閉じ、もう片方は無通信の上限の
+/// あいだだけ続ける。どちらの場合も `relay` は戻る。
 pub async fn relay<A, B>(a: A, b: B, idle: Duration)
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let clock = Clock {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let state = Arc::new(RelayState {
         start: Instant::now(),
         last: AtomicU64::new(0),
-    };
+        eof_at: AtomicU64::new(u64::MAX),
+        stop: stop_tx,
+    });
     let (mut ar, mut aw) = tokio::io::split(a);
     let (mut br, mut bw) = tokio::io::split(b);
+    let left = Arc::clone(&state);
     tokio::join!(
-        pump(&mut ar, &mut bw, idle, &clock),
-        pump(&mut br, &mut aw, idle, &clock)
+        pump(&mut ar, &mut bw, idle, &left, stop_rx.clone()),
+        pump(&mut br, &mut aw, idle, &state, stop_rx),
     );
 }
 
-/// 最後に、どちらかの向きへデータが届いた時刻（開始からのミリ秒）。
-struct Clock {
+/// 最後にデータが届いた時刻と、最初の EOF の時刻（開始からのミリ秒）。
+struct RelayState {
     start: Instant,
     last: AtomicU64,
+    eof_at: AtomicU64,
+    stop: watch::Sender<bool>,
 }
 
-impl Clock {
+impl RelayState {
     fn now(&self) -> u64 {
         u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
+
+    fn touch(&self) {
+        self.last.store(self.now(), Ordering::Release);
+    }
+
+    fn mark_eof(&self) {
+        let now = self.now();
+        let _ = self
+            .eof_at
+            .compare_exchange(u64::MAX, now, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    fn halt(&self) {
+        let _ = self.stop.send(true);
+    }
+
+    /// 次の読み書きに使える時間。無通信、または EOF からの猶予を超えていれば `None`。
+    fn budget(&self, idle: Duration) -> Option<Duration> {
+        let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
+        let now = self.now();
+        let since_data = now.saturating_sub(self.last.load(Ordering::Acquire));
+        if since_data >= idle_ms {
+            return None;
+        }
+        let mut left = idle_ms - since_data;
+        let eof = self.eof_at.load(Ordering::Acquire);
+        if eof != u64::MAX {
+            let since_eof = now.saturating_sub(eof);
+            if since_eof >= idle_ms {
+                return None;
+            }
+            left = left.min(idle_ms - since_eof);
+        }
+        Some(Duration::from_millis(left.max(1)))
+    }
 }
 
-async fn pump<R, W>(reader: &mut R, writer: &mut W, idle: Duration, clock: &Clock)
-where
+async fn pump<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    idle: Duration,
+    state: &RelayState,
+    mut stop: watch::Receiver<bool>,
+) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut buf = vec![0u8; 16 * 1024];
-    let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
     loop {
-        let since = clock
-            .now()
-            .saturating_sub(clock.last.load(Ordering::Acquire));
-        if since >= idle_ms {
+        let Some(wait) = state.budget(idle) else {
+            state.halt();
             return;
-        }
-        let wait = Duration::from_millis(idle_ms.saturating_sub(since).max(1));
-        match tokio::time::timeout(wait, reader.read(&mut buf)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => {
-                let _ = writer.shutdown().await;
+        };
+        let read = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => return,
+            read = tokio::time::timeout(wait, reader.read(&mut buf)) => read,
+        };
+        match read {
+            Ok(Ok(0)) => {
+                state.mark_eof();
+                shutdown_bounded(writer).await;
+                return;
+            }
+            Ok(Err(_)) => {
+                state.halt();
+                shutdown_bounded(writer).await;
                 return;
             }
             Ok(Ok(n)) => {
-                if writer.write_all(&buf[..n]).await.is_err() {
+                let Some(wait) = state.budget(idle) else {
+                    state.halt();
+                    return;
+                };
+                if !write_bounded(writer, &buf[..n], wait, &mut stop).await {
+                    state.halt();
+                    shutdown_bounded(writer).await;
                     return;
                 }
-                clock.last.store(clock.now(), Ordering::Release);
+                state.touch();
             }
-            Err(_) => {}
+            Err(_) => {
+                state.halt();
+                return;
+            }
         }
     }
+}
+
+/// 書き込みにも時間切れを掛ける。止める合図が先に来たら、書き込みを中断する。
+async fn write_bounded<W>(
+    writer: &mut W,
+    bytes: &[u8],
+    limit: Duration,
+    stop: &mut watch::Receiver<bool>,
+) -> bool
+where
+    W: AsyncWrite + Unpin,
+{
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopped| *stopped) => false,
+        result = tokio::time::timeout(limit, writer.write_all(bytes)) => {
+            matches!(result, Ok(Ok(())))
+        }
+    }
+}
+
+async fn shutdown_bounded<W>(writer: &mut W)
+where
+    W: AsyncWrite + Unpin,
+{
+    let _ = tokio::time::timeout(SHUTDOWN_CAP, writer.shutdown()).await;
 }
 
 async fn connect_any(dial: &DialFn, addrs: &[SocketAddr]) -> io::Result<TcpStream> {
@@ -501,32 +865,43 @@ pub async fn serve_bridge<F>(
 ) where
     F: Future<Output = ()> + Send,
 {
-    tokio::pin!(shutdown);
     let sem = Arc::new(Semaphore::new(cfg.max_connections.max(1)));
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => break,
-            res = listener.accept() => {
-                let Ok((tcp, _)) = res else { break; };
-                let Ok(permit) = sem.clone().try_acquire_owned() else {
-                    tracing::warn!(reason = "concurrency_limit", "net bridge rejected connection");
-                    continue;
+    let listener = Arc::new(listener);
+    let accept_listener = Arc::clone(&listener);
+    serve_accepted(
+        move || {
+            let listener = Arc::clone(&accept_listener);
+            async move { listener.accept().await.map(|(stream, _)| stream) }
+        },
+        shutdown,
+        move |tcp| {
+            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                tracing::warn!(
+                    reason = "concurrency_limit",
+                    "net bridge rejected connection"
+                );
+                return;
+            };
+            let path = socket_path.clone();
+            let dial_timeout = cfg.dial_timeout;
+            let idle = cfg.idle_timeout;
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = tcp.set_nodelay(true);
+                let Ok(Ok(unix)) =
+                    tokio::time::timeout(dial_timeout, UnixStream::connect(&path)).await
+                else {
+                    tracing::info!(
+                        reason = "upstream_unavailable",
+                        "net bridge did not connect"
+                    );
+                    return;
                 };
-                let path = socket_path.clone();
-                let dial_timeout = cfg.dial_timeout;
-                let idle = cfg.idle_timeout;
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let _ = tcp.set_nodelay(true);
-                    let Ok(Ok(unix)) = tokio::time::timeout(dial_timeout, UnixStream::connect(&path)).await else {
-                        tracing::info!(reason = "upstream_unavailable", "net bridge did not connect");
-                        return;
-                    };
-                    relay(tcp, unix, idle).await;
-                });
-            }
-        }
-    }
+                relay(tcp, unix, idle).await;
+            });
+        },
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -558,8 +933,16 @@ mod tests {
             "172.31.255.255",
             "192.168.0.1",
             "192.168.255.255",
+            "192.0.0.0",
+            "192.0.0.170",
+            "192.0.0.255",
+            "198.18.0.0",
+            "198.18.0.1",
+            "198.19.255.255",
             "224.0.0.1",
             "239.255.255.255",
+            "240.0.0.1",
+            "255.1.2.3",
             "255.255.255.255",
             "::",
             "::1",
@@ -576,6 +959,8 @@ mod tests {
             "64:ff9b::7f00:1",
             "64:ff9b:1::a00:1",
             "64:ff9b:1::7f00:1",
+            "64:ff9b:1::808:808",
+            "64:ff9b:1:a00:1::",
             "fc00::1",
             "fd00::1",
             "fdff::1",
@@ -600,8 +985,11 @@ mod tests {
             "169.253.0.1",
             "172.15.255.255",
             "172.32.0.1",
+            "192.0.1.1",
             "192.0.2.1",
             "192.167.1.1",
+            "198.17.255.255",
+            "198.20.0.1",
             "198.51.100.1",
             "203.0.113.5",
             "::8.8.8.8",
@@ -612,7 +1000,6 @@ mod tests {
             "2002:0808:0808::",
             "2606:4700::1111",
             "64:ff9b::808:808",
-            "64:ff9b:1::808:808",
             "fbff::1",
             "fe7f::1",
         ] {
@@ -703,6 +1090,7 @@ mod tests {
                 Box::pin(async { Ok(vec!["10.9.8.7:443".parse().unwrap()]) })
             }),
             dial: Arc::new(|_addr| Box::pin(async { Err(io::Error::other("no dial")) })),
+            local_nets: Arc::new(LocalNets::empty),
             ..ProxyConfig::default()
         };
 
@@ -732,5 +1120,114 @@ mod tests {
         for secret in ["zz-secret-host", "10.9.8.7", "hunter2", "secret-path"] {
             assert!(!log.contains(secret), "{secret} leaked into the log: {log}");
         }
+    }
+
+    #[test]
+    fn on_link_prefix_blocks_only_that_prefix() {
+        let mut nets = LocalNets::empty();
+        nets.include(
+            "203.0.113.10".parse().unwrap(),
+            Some("255.255.255.0".parse().unwrap()),
+        );
+        assert!(nets.blocks("203.0.113.10".parse().unwrap()));
+        assert!(nets.blocks("203.0.113.1".parse().unwrap()));
+        assert!(nets.blocks("203.0.113.255".parse().unwrap()));
+        assert!(nets.blocks("::ffff:203.0.113.5".parse().unwrap()));
+        assert!(!nets.blocks("203.0.114.10".parse().unwrap()));
+        assert!(!nets.blocks("8.8.8.8".parse().unwrap()));
+
+        let mut one = LocalNets::empty();
+        one.include(
+            "203.0.113.10".parse().unwrap(),
+            Some("255.255.255.255".parse().unwrap()),
+        );
+        assert!(one.blocks("203.0.113.10".parse().unwrap()));
+        assert!(!one.blocks("203.0.113.11".parse().unwrap()));
+
+        let mut zero = LocalNets::empty();
+        zero.include(
+            "203.0.113.10".parse().unwrap(),
+            Some("0.0.0.0".parse().unwrap()),
+        );
+        assert!(zero.blocks("203.0.113.10".parse().unwrap()));
+        assert!(!zero.blocks("8.8.8.8".parse().unwrap()));
+
+        let mut v6 = LocalNets::empty();
+        v6.include(
+            "2001:db8:9::1".parse().unwrap(),
+            Some("ffff:ffff:ffff:ffff::".parse().unwrap()),
+        );
+        assert!(v6.blocks("2001:db8:9::1".parse().unwrap()));
+        assert!(v6.blocks("2001:db8:9::99".parse().unwrap()));
+        assert!(!v6.blocks("2001:db8:a::1".parse().unwrap()));
+
+        let mut host = LocalNets::empty();
+        host.include(
+            "2001:db8:9::1".parse().unwrap(),
+            Some("::".parse().unwrap()),
+        );
+        assert!(host.blocks("2001:db8:9::1".parse().unwrap()));
+        assert!(!host.blocks("2001:db8:9::2".parse().unwrap()));
+    }
+
+    #[test]
+    fn this_host_addresses_come_from_the_interfaces() {
+        let nets = read_local_nets().unwrap();
+        assert!(
+            nets.blocks("127.0.0.1".parse().unwrap()),
+            "loopback was not listed"
+        );
+    }
+
+    #[tokio::test]
+    async fn transient_accept_error_is_retried() {
+        let left = Arc::new(Mutex::new(vec![
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            Ok(7u8),
+        ]));
+        let got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let got_task = Arc::clone(&got);
+        let left_task = Arc::clone(&left);
+        let task = tokio::spawn(async move {
+            serve_accepted(
+                move || {
+                    let left = Arc::clone(&left_task);
+                    async move {
+                        let next = {
+                            let mut guard = left.lock().unwrap();
+                            if guard.is_empty() {
+                                None
+                            } else {
+                                Some(guard.remove(0))
+                            }
+                        };
+                        match next {
+                            Some(item) => item,
+                            None => std::future::pending().await,
+                        }
+                    }
+                },
+                async move {
+                    let _ = rx.await;
+                },
+                move |_| {
+                    got_task.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while got.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the listener stopped on the first accept error");
+        let _ = tx.send(());
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("serve_accepted did not return")
+            .unwrap();
     }
 }
