@@ -74,16 +74,16 @@ systemctl enable --now toboe-herdr.service toboe.service
 
 ## 起動前の権限の検査
 
-`toboe-check-perms` が、起動の直前（`ExecStartPre=`）に権限を確認し、緩すぎる場合は**起動を拒否する**。
+権限が緩すぎる場合は、**起動を拒否する**。検査は 2 か所にある。
 
-| 検査 | 対象 | 内容 |
-|------|------|------|
-| `gateway` | `toboe.service`（`toboe` で実行） | `/etc/toboe` と `/var/lib/toboe` の配下がすべて `toboe` の所有で、group/other に権限がない。ソケットのディレクトリが `toboe-agent:toboe` の `0750`、ソケットが `0660` |
-| `herdr` | `toboe-herdr.service`（`toboe-agent` で実行） | ホームが `0700`。ソケットのディレクトリが `0750`。herdr の設定に `pane_history = true` がない |
+| 検査 | どこで | 内容 |
+|------|--------|------|
+| toboe 本体（`src/perms.rs`） | `toboe` の起動時（ソケットや鍵を開く前）と、`--check-config`（`ExecStartPre=` で、起動の前に分かる） | 設定ファイル、TLS の秘密鍵、SQLite（と `-wal` / `-shm` / `-journal`）、監査ログのディレクトリ（配下も）が、`toboe` 自身の所有で、group / other に権限がない。それらを置き換えられる場所も見る：直接の親ディレクトリ（`/etc/toboe`、`/var/lib/toboe`）は、自分の所有なら group / other に権限がなく、より上の祖先は、自分か root の所有で、group / other が書き込めない（スティッキービットのあるものは除く）。証明書と CA は、group / other が書き込めない。herdr のソケットとそのディレクトリは、other に権限がなく、group に権限があるなら、それは toboe の実効グループ。シンボリックリンクは拒否する。存在しないものは、飛ばす（SQLite と監査ログは、起動の途中で、正しい権限で作られる） |
+| `toboe-check-perms herdr` | `toboe-herdr.service` の `ExecStartPre=`（`toboe-agent` で実行） | ホームが `0700`。ソケットのディレクトリが `toboe-agent:toboe` の `0750`。herdr の設定に `pane_history = true` がない |
 
-`TOBOE_PERMS_STRICT=0` を環境変数に指定すると、拒否せずに警告だけ出す（移行時のみ）。
+toboe 本体は、名前を解決しない（ユーザーとグループの ID、モードのビットだけを見る）。ソケットのグループが `toboe` になることは、`tmpfiles.d` と `toboe-herdr-socket-perms` が受け持ち、toboe は、それが自分のグループであることを確かめる（`toboe.service` は `Group=toboe`）。
 
-toboe 本体を実装したら（#1）、同じ検査を起動時にコードで行い、このスクリプトを置き換える。
+`TOBOE_PERMS_STRICT=0` を環境変数に指定すると、どちらも拒否せずに警告だけ出す（移行時のみ）。
 
 ## 端末の追加と失効
 
@@ -139,7 +139,7 @@ systemctl reload toboe.service   # SIGHUP を送る
 
 端末をなくしたら、`[[clients]]` から外して、同じく `systemctl reload toboe.service` を送る。**開いている接続（SSE を含む）も切断される**。
 
-- 設定が不正だと、再読み込みは**失敗し、今の許可リストが残る**（ログに `keeping the current allow list` と出る）。失効のつもりが反映されていないことに注意する。`toboe --config /etc/toboe/config.toml --check-config` で、先に確認できる
+- 設定が不正だと、再読み込みは**失敗し、今の許可リストが残る**（ログに `keeping the current allow list` と出る）。失効のつもりが反映されていないことに注意する。`sudo -u toboe toboe --config /etc/toboe/config.toml --check-config` で、先に確認できる（権限の検査も行う。設定ファイルの所有者以外、たとえば root で実行すると、権限の検査は飛ばして、その旨を表示する）
 - 再読み込みされるのは許可リスト（`[[clients]]`）だけ。`listen` などの変更は、再起動が必要
 
 ## 起動時の bind

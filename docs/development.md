@@ -22,8 +22,10 @@ cargo test
 ## 設定ファイルの確認
 
 ```sh
-cargo run -- --config config.example.toml --check-config
+TOBOE_PERMS_STRICT=0 cargo run -- --config config.example.toml --check-config
 ```
+
+（`config.example.toml` は、リポジトリのファイルなので `0644` で、toboe が拒む権限。ここでは `TOBOE_PERMS_STRICT=0` を付けて、警告だけにする。）
 
 `config.example.toml` は設計 9章の例で、テスト（`tests/config.rs`）が検証に通ることを確認している。設定の項目を変えたら、例とテストも直す。
 

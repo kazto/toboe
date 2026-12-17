@@ -37,6 +37,8 @@ pub enum ServerError {
         addr: SocketAddr,
         source: std::io::Error,
     },
+    #[error("refusing to start: file permissions are too loose:\n  {}", .0.join("\n  "))]
+    Perms(Vec<String>),
     #[error("cannot install a signal handler: {0}")]
     Signal(#[from] std::io::Error),
 }
@@ -65,6 +67,17 @@ impl Shutdown {
 
 /// サーバを起動し、SIGTERM / SIGINT で終了する。`config_path` は、SIGHUP での再読み込みに使う。
 pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError> {
+    // 権限が緩ければ、ソケットや鍵を開く前に、起動を拒否する（設計 5.5）。`TOBOE_PERMS_STRICT=0` なら、警告だけ
+    let problems = crate::perms::check(&config, &config_path);
+    if !problems.is_empty() {
+        if crate::perms::strict() {
+            return Err(ServerError::Perms(problems));
+        }
+        for p in &problems {
+            tracing::warn!("{p} (TOBOE_PERMS_STRICT=0: continuing)");
+        }
+    }
+
     // シグナルは、bind（リトライで時間がかかりうる）より前に登録する
     let mut shutdown = Shutdown::new()?;
 

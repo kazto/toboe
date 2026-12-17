@@ -1,15 +1,12 @@
 #!/bin/sh
 # 起動前に、ファイルの権限が緩すぎないかを確認する。
-#   toboe-check-perms gateway   toboe.service の ExecStartPre= から（toboe ユーザー）
 #   toboe-check-perms herdr     toboe-herdr.service の ExecStartPre= から（toboe-agent ユーザー）
+# toboe 自身（gateway）の検査は、toboe 本体が起動時に行う（`src/perms.rs`）。
 # TOBOE_PERMS_STRICT=0 にすると、拒否せずに警告だけ出す。
 set -u
 mode_arg=${1:-}
-TOBOE_USER=${TOBOE_USER:-toboe}
 TOBOE_GROUP=${TOBOE_GROUP:-toboe}
 AGENT_USER=${AGENT_USER:-toboe-agent}
-ETC_DIR=${TOBOE_ETC:-/etc/toboe}
-STATE_DIR=${TOBOE_STATE:-/var/lib/toboe}
 AGENT_HOME=${AGENT_HOME:-/var/lib/toboe-agent}
 SOCKET=${HERDR_SOCKET_PATH:-/run/toboe-herdr/herdr.sock}
 HERDR_CONFIG=${HERDR_CONFIG:-$AGENT_HOME/.config/herdr/config.toml}
@@ -28,26 +25,7 @@ expect() {
     [ "$g" = "$want_group" ] || problem "$p: group is $g, expected $want_group"
 }
 
-# 配下にある、所有者が違う・group/other に権限があるものを探す
-expect_private_tree() {
-    d=$1; owner=$2
-    [ -d "$d" ] || { problem "$d: not found"; return; }
-    bad=$(find "$d" ! -type l \( ! -user "$owner" -o -perm /077 \) -print 2>/dev/null)
-    if [ -n "$bad" ]; then
-        printf '%s\n' "$bad" | while IFS= read -r f; do
-            echo "toboe-check-perms: $f: must be owned by $owner and have no group/other permissions" >&2
-        done
-        fail=1
-    fi
-}
-
 case "$mode_arg" in
-gateway)
-    expect_private_tree "$ETC_DIR" "$TOBOE_USER"
-    expect_private_tree "$STATE_DIR" "$TOBOE_USER"
-    expect "$(dirname "$SOCKET")" 750 "$AGENT_USER" "$TOBOE_GROUP"
-    expect "$SOCKET" 660 "$AGENT_USER" "$TOBOE_GROUP"
-    ;;
 herdr)
     expect "$AGENT_HOME" 700 "$AGENT_USER" "$AGENT_USER"
     expect "$(dirname "$SOCKET")" 750 "$AGENT_USER" "$TOBOE_GROUP"
@@ -57,7 +35,7 @@ herdr)
     fi
     ;;
 *)
-    echo "usage: $0 gateway|herdr" >&2
+    echo "usage: $0 herdr" >&2
     exit 2
     ;;
 esac

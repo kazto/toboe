@@ -1228,6 +1228,7 @@ dependencies = [
  "hyper-util",
  "rcgen",
  "rusqlite",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
