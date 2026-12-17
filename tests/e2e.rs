@@ -529,6 +529,10 @@ async fn refuses_to_start_when_the_private_key_is_readable_by_others() {
 /// `--check-config` も、権限を確かめる（`ExecStartPre=` で、起動の前に分かる）。
 #[tokio::test]
 async fn check_config_also_checks_permissions() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: running as root");
+        return;
+    }
     let pki = pki();
     let laptop = device(&pki.client_ca, "laptop");
     let port = free_port();
@@ -563,4 +567,37 @@ async fn check_config_also_checks_permissions() {
         "warnings only with TOBOE_PERMS_STRICT=0"
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("config file"));
+}
+
+/// root（euid 0）で `--check-config` を実行したときは、権限の検査を飛ばしてその旨を表示し、終了コード 0 になる。
+#[tokio::test]
+async fn check_config_skips_permission_check_when_running_as_root() {
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: not running as root");
+        return;
+    }
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let port = free_port();
+    let config = config_text(
+        pki.dir.path(),
+        port,
+        "127.0.0.1",
+        &[("laptop", &laptop.cert)],
+        "",
+    );
+    let path = write(pki.dir.path(), "config.toml", &config);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_toboe"))
+        .args(["--config", path.to_str().unwrap(), "--check-config"])
+        .env_remove("TOBOE_PERMS_STRICT")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("skipping the permission check (running as root)"),
+        "{err}"
+    );
 }

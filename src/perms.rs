@@ -23,7 +23,10 @@ use crate::config::Config;
 
 /// 問題の一覧。空なら、問題なし。
 pub fn check(config: &Config, config_path: &Path) -> Vec<String> {
-    let me = Me::current();
+    check_as(config, config_path, &Me::current())
+}
+
+fn check_as(config: &Config, config_path: &Path, me: &Me) -> Vec<String> {
     // 相対パスの親が空にならないように
     let config_path =
         std::path::absolute(config_path).unwrap_or_else(|_| config_path.to_path_buf());
@@ -44,29 +47,29 @@ pub fn check(config: &Config, config_path: &Path) -> Vec<String> {
         private.push(("sessions.db_path", PathBuf::from(side)));
     }
     for (what, path) in &private {
-        check_private(what, path, &me, &mut problems);
+        check_private(what, path, me, &mut problems);
     }
     // それらを置き換えられる場所（親ディレクトリ）。ファイルのモードを守っても、親に書き込めれば、
     // 起動のあとで、別のファイルにすり替えられる（SIGHUP の再読み込みは、所有者を見ない）
     for (what, path) in &private {
-        check_ancestors(what, path, &me, &mut problems);
+        check_ancestors(what, path, me, &mut problems);
     }
     // 公開してよいが、書き換えられてはいけないもの
     for (what, path) in [
         ("server.tls_cert", &config.server.tls_cert),
         ("server.client_ca", &config.server.client_ca),
     ] {
-        check_not_writable(what, path, &me, &mut problems);
-        check_ancestors(what, path, &me, &mut problems);
+        check_not_writable(what, path, me, &mut problems);
+        check_ancestors(what, path, me, &mut problems);
     }
 
     // herdr のソケットは、toboe のグループだけが開けられる。無関係なユーザーが開けてはいけない
     // （所有者が `toboe-agent` であることは、`toboe-check-perms herdr` が確かめる。名前を解決しない
     // ここでは、`toboe-agent` の ID が分からない）
     let socket = &config.runtime.herdr.socket;
-    check_socket("runtime.herdr.socket", socket, &me, &mut problems);
+    check_socket("runtime.herdr.socket", socket, me, &mut problems);
     if let Some(dir) = socket.parent() {
-        check_socket("runtime.herdr.socket (directory)", dir, &me, &mut problems);
+        check_socket("runtime.herdr.socket (directory)", dir, me, &mut problems);
     }
     // 同じ親ディレクトリの指摘は、ファイルの数だけ出るので、重ねない
     let mut seen = std::collections::HashSet::new();
@@ -74,10 +77,27 @@ pub fn check(config: &Config, config_path: &Path) -> Vec<String> {
     problems
 }
 
-/// 設定ファイルの所有者として動いているか。`--check-config` を、別のユーザー（root など）で
-/// 実行したときは、「自分の所有」の検査が、すべて外れてしまうので、飛ばす。
-pub fn runs_as_owner_of(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.uid() == Me::current().uid)
+/// `--check-config` の権限検査の結果。
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckConfigPerms {
+    /// 検査を実行した（空なら問題なし）。
+    Checked(Vec<String>),
+    /// root（実効 UID 0）で実行されたため、検査を飛ばした。
+    SkippedAsRoot,
+}
+
+/// `--check-config` 用の権限検査。root（実効 UID 0）で実行したときは、「自分の所有」の検査が
+/// すべて外れてしまうため、飛ばす。`toboe` ユーザーなど非 root で実行したときは、設定ファイルの
+/// 所有者が違っていても検査する（所有者の誤りを `--check-config` の段階で拒否するため）。
+pub fn check_for_check_config(config: &Config, config_path: &Path) -> CheckConfigPerms {
+    check_for_check_config_as(config, config_path, &Me::current())
+}
+
+fn check_for_check_config_as(config: &Config, config_path: &Path, me: &Me) -> CheckConfigPerms {
+    if me.uid == 0 {
+        return CheckConfigPerms::SkippedAsRoot;
+    }
+    CheckConfigPerms::Checked(check_as(config, config_path, me))
 }
 
 /// 厳格に扱うか。`TOBOE_PERMS_STRICT=0` で、警告だけにする。
@@ -472,5 +492,41 @@ workspace_roots = ["{root}"]
             p.iter().any(|m| m.contains("not owned by the user")),
             "{p:?}"
         );
+    }
+
+    #[test]
+    fn check_config_skips_only_as_root_and_rejects_wrong_owner_as_non_root() {
+        let s = setup();
+        let cur = Me::current();
+
+        // root（euid 0）なら検査を飛ばす（設定ファイルの所有者が違っていても）
+        let root = Me { uid: 0, gid: 0 };
+        assert_eq!(
+            check_for_check_config_as(&s.config, &s.config_path, &root),
+            CheckConfigPerms::SkippedAsRoot
+        );
+
+        // 非 root なら、設定ファイルの所有者が違っていても検査を実行し、所有者の違いを報告する
+        let other = Me {
+            uid: if cur.uid == 1000 { 1001 } else { 1000 },
+            gid: cur.gid,
+        };
+        let CheckConfigPerms::Checked(p) =
+            check_for_check_config_as(&s.config, &s.config_path, &other)
+        else {
+            panic!("non-root must not skip permission check");
+        };
+        assert!(
+            p.iter()
+                .any(|m| m.contains("config file") && m.contains("not owned by the user")),
+            "{p:?}"
+        );
+
+        if cur.uid != 0 {
+            assert_eq!(
+                check_for_check_config(&s.config, &s.config_path),
+                CheckConfigPerms::Checked(Vec::new())
+            );
+        }
     }
 }
