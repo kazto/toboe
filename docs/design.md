@@ -222,7 +222,11 @@ trait Runtime {
 
 - `toboe.service`・`toboe-herdr.service`・`toboe-acp-host.service` は system unit ではなく **systemd の user unit**（`~/.config/systemd/user/`）として配置し、`systemctl --user` で管理する
 - ログアウト後やマシン再起動後も常駐させるため、`loginctl enable-linger <user>` を有効にする
-- 2 ユーザー構成で必要だった `sysusers.d`・`tmpfiles.d`・ソケットの権限を `0660` に付け替える処理（`ExecStartPost=+`）は削除する。user unit で `bwrap` のユーザー名前空間作成と両立する保護オプション（`NoNewPrivileges=yes` など）は実機で確認する
+- 2 ユーザー構成で必要だった `sysusers.d`・`tmpfiles.d`・ソケットの権限を `0660` に付け替える処理（`ExecStartPost=+`）は削除する
+- **user unit で使える制限**（`systemd 262`・`bwrap 0.13.1` の実機で確認済み）：
+  - `ProtectSystem=strict` / `full`、`ProtectHome=`（`yes` / `read-only` / `tmpfs`）、`ReadWritePaths=`、`InaccessiblePaths=`、`PrivateTmp=yes`、`NoNewPrivileges=yes`、`UMask=0077`、`ProtectKernelModules=yes`、`ProtectControlGroups=yes`、`PrivateUsers=yes` はいずれも user unit で有効であり、これらを組み合わせたユニット内でも入れ子の `bwrap --unshare-user` が動作する
+  - **`RestrictSUIDSGID=yes` は使わない**: 単体・併用を問わず入れ子の `bwrap` と衝突し、`bwrap: Can't open source /: Function not implemented` で起動に失敗する
+  - **`PrivateTmp=yes` と `/tmp` 配下の `ReadWritePaths=` を併用しない**: `PrivateTmp=yes` により `/tmp` が差し替えられた後に対象パスを参照できず、`226/NAMESPACE` で起動に失敗する（書込み許可は `$XDG_RUNTIME_DIR` や `$HOME` 配下など `/tmp` 以外のパスに限定する）
 
 #### 失うものと受け入れの理由
 
@@ -712,7 +716,7 @@ workspace_roots = ["/home/toboe/src"]
   - 案 A（逃げ道を残さない）: `bwrap` が使えない環境では一切起動させない（誤って本番で無効化されるリスクをゼロにする）
   - 案 B（環境変数でのみ許可）: `TOBOE_PERMS_STRICT=0` と同様に、実行時の環境変数（例：`TOBOE_SANDBOX_DISABLE=1`）でのみ無効化を許し、設定ファイルでは無効化できないようにする（起動時に強い警告を出す）
   - 案 C（設定ファイル＋明示フラグ）: 信頼できるローカル専用用途向けに `allow_unsafe_no_sandbox = true` 等の明示的なフラグを要求して許可する
-- [ ] **user unit で `bwrap` と両立する systemd の制限オプション（#39）**: `toboe-herdr.service` / `toboe-acp-host.service` で `NoNewPrivileges=yes` や `ProtectSystem=` 等をどこまで有効にできるか実機で確認する
+- [x] **user unit で `bwrap` と両立する systemd の制限オプション（#39）**: `systemd 262`、`bwrap 0.13.1` の実機で確認済み。`RestrictSUIDSGID=yes` は `bwrap` と衝突するため使用しない。`ProtectSystem=strict` / `full`、`ProtectHome=`、`ReadWritePaths=`、`InaccessiblePaths=`、`PrivateTmp=yes`、`NoNewPrivileges=yes`、`UMask=0077`、`ProtectKernelModules=yes`、`ProtectControlGroups=yes`、`PrivateUsers=yes` はすべて有効かつ入れ子の `bwrap --unshare-user` と両立する（`PrivateTmp=yes` と `/tmp` 配下の `ReadWritePaths=` は併用不可。5.5）
 - [ ] **ACP アダプタを `bwrap` で包む方式（#39）**: `toboe acp-host` が `--allow` されたアダプタを起動する際に直接 `bwrap` で包むか、設定の `[sandbox]` を共有するか
 - [ ] スマートフォンでクライアント証明書を運用できるか。難しい場合に Tailscale の `whois` を使うか
 - [ ] 証明書の発行・失効をどこまで toboe のサブコマンドで面倒を見るか
