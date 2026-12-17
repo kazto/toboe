@@ -732,3 +732,25 @@ fn the_config_file_itself_is_hidden_so_it_cannot_sit_inside_a_workspace_or_share
     std::fs::write(&outside, &text).unwrap();
     assert!(Config::load(&outside).is_ok());
 }
+
+#[test]
+fn acp_host_checks_only_the_sandbox_section() {
+    let p = std::path::Path::new("/etc/toboe/config.toml");
+    // ほかの項目の誤り（空のプロファイル名など）は、見ない
+    let broken = format!("{MINIMAL}\n[profiles.x]\nagent = \"\"\nworkspace_roots = []\n");
+    assert!(Config::parse(&broken).is_err());
+    let c = Config::parse_for_acp_host(&broken, p).unwrap();
+    assert_eq!(c.path.as_deref(), Some(p));
+    // `[sandbox]` がなければ、使えない
+    let no_sandbox = MINIMAL.replace("[sandbox]\n", "");
+    let e = Config::parse_for_acp_host(&no_sandbox, p)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("[sandbox] section is required"), "{e}");
+    // `home` が、実際のホームでなければ、使えない
+    let wrong = MINIMAL.replace("[sandbox]\n", "[sandbox]\nhome = \"/nonexistent-home\"\n");
+    let e = Config::parse_for_acp_host(&wrong, p)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("real home"), "{e}");
+}

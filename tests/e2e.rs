@@ -701,3 +701,55 @@ async fn toboe_refuses_to_start_where_bwrap_does_not_work() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// `toboe acp-host` は、`--config` が要る。`[sandbox]` がなくても、`bwrap` が動かなくても、起動しない。
+#[test]
+fn acp_host_refuses_to_start_without_a_working_sandbox() {
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let config = config_text(
+        pki.dir.path(),
+        free_port(),
+        "127.0.0.1",
+        &[("laptop", &laptop.cert)],
+        "",
+    );
+    let path = write(pki.dir.path(), "config.toml", &config);
+    let bare = write(
+        pki.dir.path(),
+        "bare.toml",
+        &config.replace("[sandbox]\n", ""),
+    );
+    let sock = pki.dir.path().join("acp.sock");
+    let run = |config: Option<&Path>, path_env: Option<&str>| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_toboe"));
+        c.args([
+            "acp-host",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--allow",
+            "/bin/sh",
+        ]);
+        if let Some(p) = config {
+            c.args(["--config", p.to_str().unwrap()]);
+        }
+        if let Some(p) = path_env {
+            c.env("PATH", p);
+        }
+        let out = c.output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, err) = run(None, None);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("--config is required"), "{err}");
+    let (code, err) = run(Some(&bare), None);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("[sandbox] section is required"), "{err}");
+    let (code, err) = run(Some(&path), Some("/nonexistent"));
+    assert_eq!(code, Some(1));
+    assert!(err.contains("sandbox does not work here"), "{err}");
+    assert!(!sock.exists());
+}

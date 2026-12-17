@@ -123,7 +123,8 @@ impl Runtime for AcpRuntime {
         self.call(
             "session.start",
             json!({"session_id": spec.session_id.as_str(), "command": spec.agent,
-                   "args": spec.args, "cwd": spec.cwd, "env": env}),
+                   "args": spec.args, "cwd": spec.cwd, "env": env,
+                   "roots": spec.roots}),
             START_TIMEOUT,
         )
         .await?;

@@ -203,6 +203,38 @@ pub struct Wrapped {
     pub pane_env: std::collections::BTreeMap<String, String>,
 }
 
+impl Wrapped {
+    /// シェルを通さずに `bwrap` を起動するときのために、`--setenv NAME <参照>` を、実際の値に置き換える。
+    /// 値がなければ（`TERM` など、pane の端末のもの）、その `--setenv` を、取り除く。
+    pub fn resolve_env_refs(&mut self, values: &std::collections::BTreeMap<String, String>) {
+        use crate::runtime::shell::ENV_REF;
+        let mut out = Vec::with_capacity(self.args.len());
+        let mut i = 0;
+        while i < self.args.len() {
+            // `--` から後ろは、エージェントの引数。触らない
+            if self.args[i] == "--" {
+                out.extend(self.args[i..].iter().cloned());
+                break;
+            }
+            let is_ref = self.args[i] == "--setenv"
+                && i + 2 < self.args.len()
+                && self.args[i + 2].starts_with(ENV_REF);
+            if is_ref {
+                if let Some(v) = values.get(&self.args[i + 1]) {
+                    out.push("--setenv".to_string());
+                    out.push(self.args[i + 1].clone());
+                    out.push(v.clone());
+                }
+                i += 3;
+            } else {
+                out.push(self.args[i].clone());
+                i += 1;
+            }
+        }
+        self.args = out;
+    }
+}
+
 /// 環境変数の許可リスト。`bwrap --clearenv` のあとに、これだけを `--setenv` する。
 /// 返すのは、`(名前, 値)`。値が `env_ref` なら、pane の環境の参照。
 ///
@@ -1271,6 +1303,51 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(external.is_ok());
         assert_eq!(own.unwrap_err().kind, std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn env_references_are_resolved_or_dropped_but_agent_arguments_are_left_alone() {
+        let mut w = Wrapped {
+            command: "bwrap".into(),
+            args: [
+                "--setenv",
+                "TERM",
+                "\u{1}TERM",
+                "--setenv",
+                "K",
+                "\u{1}K",
+                "--setenv",
+                "A",
+                "1",
+                "--",
+                "x",
+                "--setenv",
+                "TERM",
+                "\u{1}TERM",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            pane_env: Default::default(),
+        };
+        let values = [("K".to_string(), "v".to_string())].into_iter().collect();
+        w.resolve_env_refs(&values);
+        assert_eq!(
+            w.args,
+            [
+                "--setenv",
+                "K",
+                "v",
+                "--setenv",
+                "A",
+                "1",
+                "--",
+                "x",
+                "--setenv",
+                "TERM",
+                "\u{1}TERM"
+            ]
+        );
     }
 
     #[test]

@@ -35,6 +35,10 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct HostConfig {
     /// 起動してよい実行ファイル（絶対パス）。
     pub allow: Vec<PathBuf>,
+    /// アダプタを包む `bwrap` の設定（設定ファイルの `[sandbox]`）。逃げ道はない。
+    pub sandbox: crate::config::Sandbox,
+    /// 自動で隠すもの（設定ファイルから。ホスト自身のソケットのディレクトリを含む）。
+    pub auto: crate::runtime::sandbox::AutoHidden,
 }
 
 #[derive(Clone, Debug)]
@@ -220,20 +224,59 @@ impl Host {
                 "cwd must be an existing absolute directory",
             ));
         }
-        let mut cmd = Command::new(&command);
-        cmd.args(&args)
+        // 環境変数：名前と値を検査する（`bwrap` の `--setenv` に渡す。`HOME` は、固定）
+        let mut env = std::collections::BTreeMap::new();
+        if let Some(o) = p["env"].as_object() {
+            for (k, v) in o {
+                let v = v.as_str().unwrap_or_default();
+                if !crate::runtime::shell::is_env_name(k)
+                    || k == "HOME"
+                    || v.len() > 4096
+                    || v.chars().any(char::is_control)
+                {
+                    return Err(fail(
+                        "bad_request",
+                        "an environment variable is not allowed",
+                    ));
+                }
+                env.insert(k.clone(), v.to_string());
+            }
+        }
+        let roots: Vec<PathBuf> = p["roots"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(PathBuf::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // 必ず `bwrap` で包む。隠せないまま起動しない（パスは、ログに出さない）
+        let mut wrapped = crate::runtime::sandbox::wrap(
+            &self.cfg.sandbox,
+            &cwd,
+            &roots,
+            &command.to_string_lossy(),
+            &args,
+            &crate::runtime::sandbox::EnvSpec {
+                explicit: &env,
+                pass: &[],
+            },
+            self.cfg.auto.clone(),
+        )
+        .map_err(|e| {
+            tracing::error!(session = %id, error = %e, "the sandbox could not be set up");
+            fail("start_failed", "the agent could not be started")
+        })?;
+        // 端末はない（`TERM` は、設定しない）
+
+        wrapped.resolve_env_refs(&std::collections::BTreeMap::new());
+        let mut cmd = Command::new(&wrapped.command);
+        cmd.args(&wrapped.args)
             .current_dir(&cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        if let Some(env) = p["env"].as_object() {
-            for (k, v) in env {
-                if let Some(v) = v.as_str() {
-                    cmd.env(k, v);
-                }
-            }
-        }
         let mut child = cmd
             .spawn()
             .map_err(|e| fail("start_failed", format!("cannot start the agent: {e}")))?;

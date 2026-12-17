@@ -47,7 +47,9 @@ fn parse_args() -> Result<Args, String> {
 }
 
 const ACP_HOST_USAGE: &str = "\
-usage: toboe acp-host --socket <path> --allow <adapter> [--allow <adapter>]... [--mode <octal>]
+usage: toboe acp-host --config <path> --socket <path> --allow <adapter> [--allow <adapter>]... [--mode <octal>]
+
+  --config <path>   toboe's config file. Only [sandbox] is checked; the adapters always run inside bwrap
 
   --socket <path>   Unix socket to listen on (an existing socket file is replaced)
   --allow <path>    absolute path of an adapter that may be started (required, repeatable)
@@ -56,12 +58,13 @@ usage: toboe acp-host --socket <path> --allow <adapter> [--allow <adapter>]... [
 
 /// `toboe acp-host`: ACP のアダプタを持つ常駐プロセス（設計 7 章）。
 async fn acp_host(args: &[String]) -> Result<(), String> {
-    let (mut socket, mut allow, mut mode) = (None, Vec::new(), 0o660u32);
+    let (mut socket, mut allow, mut mode, mut config) = (None, Vec::new(), 0o660u32, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("{a} needs a value"));
         match a.as_str() {
             "--socket" => socket = Some(PathBuf::from(value()?)),
+            "--config" => config = Some(PathBuf::from(value()?)),
             "--allow" => {
                 let p = PathBuf::from(value()?);
                 if !p.is_absolute() {
@@ -82,11 +85,32 @@ async fn acp_host(args: &[String]) -> Result<(), String> {
     if allow.is_empty() {
         return Err("at least one --allow is required".into());
     }
+    let config_path = config.ok_or("--config is required")?;
+    let text = std::fs::read_to_string(&config_path)
+        .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
+    let config = toboe::config::Config::parse_for_acp_host(&text, &config_path)
+        .map_err(|e| format!("{}: {e}", config_path.display()))?;
+    // 隠せない・包めない環境では、起動しない
+
+    // 隠せない・包めない環境では、起動しない
+    toboe::runtime::sandbox::self_test()
+        .map_err(|e| format!("refusing to start: the sandbox does not work here: {e}"))?;
+    let mut auto = toboe::runtime::sandbox::auto_hidden(&config);
+    // このホスト自身のソケットのディレクトリも、隠す（設定の `runtime.acp` と違っていても）
+    if let Some(d) = socket.parent() {
+        auto.dirs
+            .push(("acp host socket directory", d.to_path_buf()));
+    }
+    let sandbox = config.sandbox.ok_or("the [sandbox] section is required")?;
     toboe::logging::init();
     let listener = toboe::acp::host::bind(&socket, mode)
         .map_err(|e| format!("cannot listen on {}: {e}", socket.display()))?;
     tracing::info!(socket = %socket.display(), adapters = allow.len(), "acp host listening");
-    let host = toboe::acp::host::Host::new(toboe::acp::host::HostConfig { allow });
+    let host = toboe::acp::host::Host::new(toboe::acp::host::HostConfig {
+        allow,
+        sandbox,
+        auto,
+    });
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
     host.serve(listener, async move {

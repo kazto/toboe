@@ -64,7 +64,7 @@ pub struct Config {
 }
 
 /// エージェントを `bwrap` で包むときの設定（`src/runtime/sandbox.rs`）。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sandbox {
     /// 見えなくするディレクトリ（herdr のソケット、toboe の設定とデータなど）。
@@ -445,11 +445,9 @@ impl Config {
         }
     }
 
-    /// 検証の誤りをすべて返す。空なら問題なし。
-    pub fn validate(&self) -> Vec<String> {
+    /// `[sandbox]` の、必須かどうかと、`home` が実際のホームかどうか。`toboe acp-host` も、これだけを検査する。
+    pub fn sandbox_basics(&self) -> Vec<String> {
         let mut p = Vec::new();
-
-        // sandbox（必須）
         let real_home = crate::runtime::sandbox::real_home();
         if self.sandbox.is_none() {
             p.push(
@@ -473,6 +471,29 @@ impl Config {
                     );
                 }
             }
+        }
+        p
+    }
+
+    /// `toboe acp-host` 用：設定全体の検証はせず、`[sandbox]` の基本（必須・`home`）だけを検査する。
+    /// 自動で隠すもの（TLS 鍵、DB など）を知るために、ほかの項目は、読むだけ（誤りは、見ない）。
+    pub fn parse_for_acp_host(text: &str, path: &Path) -> Result<Self, ConfigError> {
+        let mut config: Config = toml::from_str(text)?;
+        let problems = config.sandbox_basics();
+        if !problems.is_empty() {
+            return Err(ConfigError::Invalid(problems));
+        }
+        config.path = Some(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+        Ok(config)
+    }
+
+    /// 検証の誤りをすべて返す。空なら問題なし。
+    pub fn validate(&self) -> Vec<String> {
+        let mut p = Vec::new();
+
+        // sandbox（必須）
+        p.extend(self.sandbox_basics());
+        if let Some(sb) = &self.sandbox {
             let all = sb
                 .hide
                 .iter()

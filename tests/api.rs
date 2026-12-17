@@ -2770,6 +2770,9 @@ async fn an_acp_profile_starts_the_adapter_from_its_command_through_the_acp_back
     assert_eq!(spec.backend, toboe::runtime::Backend::Acp);
     assert_eq!(spec.agent, "/usr/bin/gemini");
     assert_eq!(spec.args, ["--acp"]);
+    // ホストが `bwrap` で包むための材料：ワークスペースのルート。サーバ側のプロファイルから渡す
+    assert_eq!(spec.roots.len(), 1);
+    assert!(spec.cwd.starts_with(&spec.roots[0]), "{spec:?}");
     // herdr のプロファイルは、`bwrap` で包まれる
     a.create().await;
     let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
@@ -3010,4 +3013,35 @@ async fn files_listed_in_the_config_are_hidden_from_every_agent_automatically() 
         "{:?}",
         spec.args
     );
+}
+
+#[tokio::test]
+async fn an_acp_profile_passes_its_variables_to_the_host_in_the_clear_only_for_that_profile() {
+    let secret = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let a = app(r#"
+[runtime.acp]
+socket = "/run/toboe-acp/acp.sock"
+[profiles.gemini]
+agent = "gemini"
+backend = "acp"
+acp_command = ["/usr/bin/gemini", "--acp"]
+acp_verified = true
+workspace_roots = ["/tmp"]
+env = { GEMINI_HOME = "/data/g" }
+env_pass = ["CARGO_PKG_VERSION"]
+"#);
+    let (st, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"gemini","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        spec.env.get("GEMINI_HOME").map(String::as_str),
+        Some("/data/g")
+    );
+    assert_eq!(spec.env.get("CARGO_PKG_VERSION"), Some(&secret));
 }
