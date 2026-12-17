@@ -601,3 +601,44 @@ async fn check_config_skips_permission_check_when_running_as_root() {
         "{err}"
     );
 }
+
+/// 相対パスの `--config` でも、その親ディレクトリの権限を確かめる。
+#[test]
+fn check_config_checks_parent_directory_of_relative_config_path() {
+    if rustix::process::geteuid().as_raw() == 0 {
+        eprintln!("skipped: running as root");
+        return;
+    }
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let port = free_port();
+    let config = config_text(
+        pki.dir.path(),
+        port,
+        "127.0.0.1",
+        &[("laptop", &laptop.cert)],
+        "",
+    );
+    let conf_dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(conf_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    write(conf_dir.path(), "c.toml", &config);
+
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_toboe"))
+            .current_dir(conf_dir.path())
+            .args(["--config", "c.toml", "--check-config"])
+            .env_remove("TOBOE_PERMS_STRICT")
+            .output()
+            .unwrap()
+    };
+    assert!(run().status.success());
+
+    std::fs::set_permissions(conf_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = run();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("config file") && err.contains("its directory") && err.contains("755"),
+        "{err}"
+    );
+}
