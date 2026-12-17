@@ -6,6 +6,7 @@
 
 pub mod herdr;
 pub mod router;
+pub mod sandbox;
 pub mod shell;
 
 use std::collections::BTreeMap;

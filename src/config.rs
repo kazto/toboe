@@ -49,12 +49,33 @@ pub struct Config {
     #[serde(default)]
     pub clients: Vec<Client>,
     pub runtime: Runtime,
+    /// エージェントを包むサンドボックス。ないときは、包まない（設計 5.5）。
+    #[serde(default)]
+    pub sandbox: Option<Sandbox>,
     #[serde(default)]
     pub audit: Audit,
     #[serde(default)]
     pub sessions: Sessions,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
+}
+
+/// エージェントを `bwrap` で包むときの設定（`src/runtime/sandbox.rs`）。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sandbox {
+    /// 見えなくするディレクトリ（herdr のソケット、toboe の設定とデータなど）。
+    #[serde(default)]
+    pub hide: Vec<PathBuf>,
+    /// エージェントのホーム。空の tmpfs で覆う。
+    #[serde(default)]
+    pub home: Option<PathBuf>,
+    /// 覆ったあとに、書き込める形で戻すもの（`~/.claude` などの認証情報）。ないものは、飛ばす。
+    #[serde(default)]
+    pub share: Vec<PathBuf>,
+    /// 読み取り専用で戻すもの。
+    #[serde(default)]
+    pub share_ro: Vec<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,9 +292,16 @@ pub struct Profile {
     /// ACP の問い合わせで、回答に使える選択肢の種類。`allow_always` は権限を永続的に広げる。
     #[serde(default = "default_answer_kinds")]
     pub answer_kinds: Vec<String>,
+    /// `[sandbox]` があるとき、このプロファイルのエージェントを包む（既定は包む）。`false` は、包まない。
+    #[serde(default = "default_true")]
+    pub sandbox: bool,
     /// このプロファイルで同時に動かせるセッション数。省略すると、全体の上限だけ。
     #[serde(default)]
     pub max_sessions: Option<u32>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_bind_timeout_secs() -> u32 {
@@ -332,6 +360,37 @@ impl Config {
     /// 検証の誤りをすべて返す。空なら問題なし。
     pub fn validate(&self) -> Vec<String> {
         let mut p = Vec::new();
+
+        // sandbox
+        if let Some(sb) = &self.sandbox {
+            let all = sb
+                .hide
+                .iter()
+                .map(|x| ("sandbox.hide", x))
+                .chain(sb.home.iter().map(|x| ("sandbox.home", x)))
+                .chain(sb.share.iter().map(|x| ("sandbox.share", x)))
+                .chain(sb.share_ro.iter().map(|x| ("sandbox.share_ro", x)));
+            for (field, path) in all {
+                check_path(field, path, &mut p);
+                if path == Path::new("/") {
+                    p.push(format!("{field}: the filesystem root is not allowed"));
+                }
+            }
+            // 隠す場所を、共有で戻してはいけない（ソケットが見えてしまう）
+            for s in sb.share.iter().chain(&sb.share_ro) {
+                if let Some(h) = sb
+                    .hide
+                    .iter()
+                    .find(|h| s.starts_with(h) || h.starts_with(s))
+                {
+                    p.push(format!(
+                        "sandbox.share: {} overlaps sandbox.hide ({})",
+                        s.display(),
+                        h.display()
+                    ));
+                }
+            }
+        }
 
         // server
         let s = &self.server;
@@ -507,6 +566,17 @@ impl Config {
             }
             if !(1..=300).contains(&prof.stop_grace_secs) {
                 p.push(format!("{at}.stop_grace_secs: must be between 1 and 300"));
+            }
+            // サンドボックスが隠す場所に、ワークスペースは置けない（置くと、エージェントが使えない）
+            if let Some(sb) = &self.sandbox {
+                for (i, root) in prof.workspace_roots.iter().enumerate() {
+                    if let Some(h) = sb.hide.iter().find(|h| root.starts_with(h)) {
+                        p.push(format!(
+                            "{at}.workspace_roots[{i}]: is inside sandbox.hide ({})",
+                            h.display()
+                        ));
+                    }
+                }
             }
             for k in &prof.answer_kinds {
                 if !crate::acp::OPTION_KINDS.contains(&k.as_str()) {

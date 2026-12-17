@@ -2861,3 +2861,37 @@ async fn an_option_answer_to_a_screen_runtime_has_no_such_option() {
     let (st, v) = answer(&a, &id, &q, r#"{"option_id":"allow"}"#).await;
     assert_eq!((st, code(&v)), (StatusCode::BAD_REQUEST, "invalid_option"));
 }
+
+#[tokio::test]
+async fn a_sandbox_wraps_the_agent_unless_the_profile_opts_out() {
+    let sb = "\n[sandbox]\nhide = [\"/run/toboe-herdr\"]\nhome = \"/var/lib/toboe-agent\"\n";
+    let a = app_with(sb, "");
+    a.create().await;
+    let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(spec.agent, "bwrap");
+    let i = spec.args.iter().position(|x| x == "--").unwrap();
+    assert_eq!(spec.args[i + 1], "claude");
+    assert!(
+        spec.args
+            .windows(2)
+            .any(|w| w == ["--tmpfs", "/run/toboe-herdr"])
+    );
+    // ワークスペースは、判定ずみのパスを bind mount する
+    let ws = spec.cwd.to_string_lossy().into_owned();
+    assert!(
+        spec.args
+            .windows(3)
+            .any(|w| w == ["--bind", ws.as_str(), ws.as_str()]),
+        "{:?}",
+        spec.args
+    );
+
+    let a = app_with(sb, "sandbox = false");
+    a.create().await;
+    let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(spec.agent, "claude");
+    // [sandbox] がなければ、包まない
+    let a = app("");
+    a.create().await;
+    assert_eq!(a.fake.specs.lock().unwrap().last().unwrap().agent, "claude");
+}

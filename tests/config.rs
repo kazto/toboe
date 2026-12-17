@@ -486,3 +486,32 @@ fn answer_kinds_are_validated() {
         "answer_kinds",
     );
 }
+
+#[test]
+fn sandbox_paths_are_validated() {
+    let ok = format!(
+        "{MINIMAL}\n[sandbox]\nhide = [\"/run/toboe-herdr\"]\nhome = \"/var/lib/toboe-agent\"\nshare = [\"/var/lib/toboe-agent/.claude\"]\n"
+    );
+    let c = Config::parse(&ok).unwrap();
+    assert!(c.sandbox.is_some() && c.profiles["claude"].sandbox);
+    assert!(Config::parse(MINIMAL).unwrap().sandbox.is_none());
+    assert_rejected(
+        &ok.replace("\"/run/toboe-herdr\"", "\"run\""),
+        "sandbox.hide",
+    );
+    assert_rejected(
+        &ok.replace("\"/run/toboe-herdr\"", "\"/\""),
+        "filesystem root",
+    );
+    assert_rejected(
+        &ok.replace("/var/lib/toboe-agent/.claude", "/run/toboe-herdr/x"),
+        "overlaps sandbox.hide",
+    );
+    assert_rejected(
+        &ok.replace(
+            "hide = [\"/run/toboe-herdr\"]",
+            "hide = [\"/var/lib/toboe-agent/src\"]",
+        ),
+        "inside sandbox.hide",
+    );
+}

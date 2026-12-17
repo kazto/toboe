@@ -154,12 +154,31 @@ toboe を再起動しても、herdr 側のエージェントは動き続け、AP
 
 ## 既知の制限（重要）
 
-**サンドボックスができるまで、エージェントは herdr のソケットに接続できる。**
+**`[sandbox]` を設定しないと、エージェントは herdr のソケットに接続できる。ACP のアダプタは、設定しても包まれない。**
 
 エージェントは herdr と同じユーザー（`toboe-agent`）で動く。そのため、エージェントが `/run/toboe-herdr/herdr.sock` に直接接続すると、任意のコマンドで pane を作れて、プロファイルによる起動の制限を回避できる（プロンプトインジェクションからの権限昇格につながる）。
 
 - 防げるのは、`toboe-agent` 以外のユーザーが toboe のファイル・鍵・監査ログに触れること
-- 防げないのは、エージェント自身がソケットを使うこと。対策は #12（サンドボックス化）で行う。`bwrap --tmpfs /run/toboe-herdr` でソケットのディレクトリを覆うと、接続できなくなることは確認している（`docs/herdr-api-notes.md` の 12.8）
+- 防げないのは、エージェント自身がソケットを使うこと。対策が、次の「サンドボックス」
+
+## サンドボックス（bubblewrap）
+
+`config.toml` に `[sandbox]` を書くと、herdr で動くエージェントを `bwrap` で包んで起動する（`apt`/`pacman` などで `bubblewrap` を入れておく。PATH から探す）。
+
+```toml
+[sandbox]
+hide  = ["/run/toboe-herdr", "/run/toboe-acp", "/etc/toboe", "/var/lib/toboe"]   # 見えなくする
+home  = "/var/lib/toboe-agent"                                                    # 空の tmpfs で覆う
+share = ["/var/lib/toboe-agent/.claude", "/var/lib/toboe-agent/.claude.json"]   # 覆ったあとに戻す（認証情報）
+```
+
+- 全体は読み取り専用。`/tmp` は空の tmpfs。PID と IPC の名前空間は分ける（herdr や toboe のプロセスが見えない）
+- `hide`、`home`、プロファイルの `workspace_roots` は、空の tmpfs で覆う。そのうえで、`share` と、**起動するワークスペースだけ**（書き込める）を bind mount で戻す。ほかのワークスペースは見えない
+- `hide` の中にワークスペースは置けない。`share` は `hide` と重ならない（設定の検査で拒否）
+- プロファイルに `sandbox = false` と書くと、そのプロファイルだけ包まない
+- 起動できない環境（ユーザー名前空間が使えない）では、エージェントは起動せず、セッションは失敗する（包まずに動かすことはしない）
+- `toboe-herdr.service` の `NoNewPrivileges=yes` でも動く。実際の systemd での確認は #4
+- **制限**: ネットワークは分けない（エージェントは外に通信できる）。ワークスペースの判定から `bwrap` が bind するまでの短い間は、パスの差し替えを防げない。ACP のアダプタは包まない（`toboe acp-host` の `--allow` で、`bwrap` 経由のコマンドにすることはできるが、未検証）
 
 ## 検証の範囲
 

@@ -54,6 +54,13 @@ retention_days = 30
 
 # agent と permission_mode は、`exec <agent> ...` としてシェルに入力されるため、
 # [A-Za-z0-9_-] の 1〜32 文字に限る。
+# エージェントのサンドボックス（bubblewrap）。ないと、エージェントは herdr のソケットに接続できる。docs/deployment.md
+# [sandbox]
+# hide  = ["/run/toboe-herdr", "/run/toboe-acp", "/etc/toboe", "/var/lib/toboe"]
+# home  = "/var/lib/toboe-agent"
+# share = ["/var/lib/toboe-agent/.claude", "/var/lib/toboe-agent/.claude.json"]
+# プロファイルに sandbox = false と書くと、そのプロファイルだけ包まない
+
 [profiles.claude]
 agent = "claude"
 workspace_roots = ["/var/lib/toboe-agent/src"]
