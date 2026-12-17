@@ -736,11 +736,27 @@ fn acp_host_refuses_to_start_without_a_working_sandbox() {
         if let Some(p) = path_env {
             c.env("PATH", p);
         }
-        let out = c.output().unwrap();
-        (
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
+        // 起動してしまうと、止まらない。時間で見切る
+        let mut child = c
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break Some(s);
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut err = String::new();
+        std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
+        (status.map_or(Some(-1), |s| s.code()), err)
     };
     let (code, err) = run(None, None);
     assert_eq!(code, Some(1));

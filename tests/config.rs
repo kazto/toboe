@@ -754,3 +754,23 @@ fn acp_host_checks_only_the_sandbox_section() {
         .to_string();
     assert!(e.contains("real home"), "{e}");
 }
+
+#[test]
+fn the_acp_host_also_hides_the_directory_of_its_own_socket() {
+    let c = Config::parse(FULL).unwrap();
+    let a = toboe::runtime::sandbox::auto_hidden_for_acp_host(
+        &c,
+        std::path::Path::new("/run/user/9/other/acp.sock"),
+    );
+    assert!(
+        a.dirs
+            .iter()
+            .any(|(_, d)| d == std::path::Path::new("/run/user/9/other"))
+    );
+    // 設定から決まるものも、そのまま入る
+    assert!(
+        a.dirs
+            .iter()
+            .any(|(_, d)| d == std::path::Path::new("/var/lib/toboe"))
+    );
+}

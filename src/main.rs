@@ -95,12 +95,7 @@ async fn acp_host(args: &[String]) -> Result<(), String> {
     // 隠せない・包めない環境では、起動しない
     toboe::runtime::sandbox::self_test()
         .map_err(|e| format!("refusing to start: the sandbox does not work here: {e}"))?;
-    let mut auto = toboe::runtime::sandbox::auto_hidden(&config);
-    // このホスト自身のソケットのディレクトリも、隠す（設定の `runtime.acp` と違っていても）
-    if let Some(d) = socket.parent() {
-        auto.dirs
-            .push(("acp host socket directory", d.to_path_buf()));
-    }
+    let auto = toboe::runtime::sandbox::auto_hidden_for_acp_host(&config, &socket);
     let sandbox = config.sandbox.ok_or("the [sandbox] section is required")?;
     toboe::logging::init();
     let listener = toboe::acp::host::bind(&socket, mode)
