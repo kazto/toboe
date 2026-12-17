@@ -496,6 +496,12 @@ async fn the_adapter_runs_inside_bwrap_and_sees_only_its_workspace() {
     let herdr = hrun.join("herdr.sock");
     let _l = UnixListener::bind(&herdr).unwrap();
     let socket = run.join("acp.sock");
+    // ホームの外にあるワークスペースのルート：`roots` で渡すと、中が見えなくなる
+    let rootdir = tempfile::Builder::new()
+        .prefix("toboe-acp-root")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    std::fs::write(rootdir.path().join("other-workspace"), "x").unwrap();
     let sh = Path::new("/bin/sh");
     let host = Host::new(HostConfig {
         allow: vec![sh.to_path_buf()],
@@ -518,6 +524,8 @@ echo "config=$(cat {config} 2>/dev/null)" >> $r
 echo "herdr=$(ls -A {hrun} 2>/dev/null | wc -l)" >> $r
 echo "other=$(ls -A {other} 2>/dev/null | wc -l)" >> $r
 echo "run=$(ls -A {run} 2>/dev/null | wc -l)" >> $r
+echo "root=$(ls -A {rootdir} 2>/dev/null | wc -l)" >> $r
+if printf %s "$TERM" | grep -q "[^[:print:]]"; then echo term-ref=yes >> $r; else echo term-ref=no >> $r; fi
 echo "xdg=$(ls -A ${{XDG_RUNTIME_DIR:-/nonexistent}} 2>/dev/null | wc -l)" >> $r
 if touch {other}/x 2>/dev/null; then echo other-write=yes >> $r; else echo other-write=no >> $r; fi
 if touch /usr/x 2>/dev/null; then echo usr-write=yes >> $r; else echo usr-write=no >> $r; fi
@@ -529,6 +537,7 @@ echo "env=$HOME|$FOO|${{CARGO_PKG_NAME-unset}}" >> $r
         hrun = hrun.display(),
         other = other.display(),
         run = run.display(),
+        rootdir = rootdir.path().display(),
     );
     let mut env = std::collections::BTreeMap::new();
     env.insert("FOO".to_string(), "bar".to_string());
@@ -539,7 +548,7 @@ echo "env=$HOME|$FOO|${{CARGO_PKG_NAME-unset}}" >> $r
         cwd: ws.clone(),
         env,
         backend: Backend::Acp,
-        roots: vec![ws.clone(), other.clone()],
+        roots: vec![ws.clone(), other.clone(), rootdir.path().to_path_buf()],
     };
     let _ = AcpRuntime::new(&socket).start(&spec).await;
     let mut out = String::new();
@@ -557,6 +566,8 @@ echo "env=$HOME|$FOO|${{CARGO_PKG_NAME-unset}}" >> $r
         "herdr=0\n",
         "other=0\n",
         "run=0\n",
+        "root=0\n",
+        "term-ref=no\n",
         "usr-write=no\n",
         "ws-write=yes\n",
     ] {
@@ -613,6 +624,45 @@ async fn an_adapter_that_cannot_be_hidden_for_is_not_started() {
     let e = AcpRuntime::new(&socket).start(&spec).await.unwrap_err();
     assert!(matches!(e, RuntimeError::StartFailed(_)), "{e:?}");
     tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!ws.join("ran").exists());
+    task.abort();
+}
+
+#[tokio::test]
+async fn the_host_refuses_environment_variables_that_bwrap_must_not_get() {
+    if toboe::runtime::sandbox::self_test().is_err() {
+        return;
+    }
+    let dir = base_dir();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let socket = base.join("run.sock");
+    let host = Host::new(HostConfig {
+        allow: vec![PathBuf::from("/bin/sh")],
+        sandbox: sandbox_for(&ws),
+        auto: AutoHidden::default(),
+    });
+    let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
+    for (k, v) in [
+        ("HOME", "/x"),
+        ("A-B", "1"),
+        ("A", "line\nbreak"),
+        ("A B", "1"),
+    ] {
+        let spec = AgentSpec {
+            session_id: SessionId::generate(),
+            agent: "/bin/sh".into(),
+            args: vec!["-c".into(), format!("touch {}/ran", ws.display())],
+            cwd: ws.clone(),
+            env: [(k.to_string(), v.to_string())].into_iter().collect(),
+            backend: Backend::Acp,
+            roots: vec![],
+        };
+        let e = AcpRuntime::new(&socket).start(&spec).await.unwrap_err();
+        assert!(format!("{e:?}").contains("not allowed"), "{k}: {e:?}");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!ws.join("ran").exists());
     task.abort();
 }
