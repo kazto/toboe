@@ -63,7 +63,14 @@ async fn acp_host(args: &[String]) -> Result<(), String> {
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("{a} needs a value"));
         match a.as_str() {
-            "--socket" => socket = Some(PathBuf::from(value()?)),
+            "--socket" => {
+                let p = PathBuf::from(value()?);
+                // 親のディレクトリを隠すので、相対パスでは、親が決まらない（`--allow` と同じ）
+                if !p.is_absolute() {
+                    return Err("--socket needs an absolute path".into());
+                }
+                socket = Some(p);
+            }
             "--config" => config = Some(PathBuf::from(value()?)),
             "--allow" => {
                 let p = PathBuf::from(value()?);
@@ -90,8 +97,6 @@ async fn acp_host(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
     let config = toboe::config::Config::parse_for_acp_host(&text, &config_path)
         .map_err(|e| format!("{}: {e}", config_path.display()))?;
-    // 隠せない・包めない環境では、起動しない
-
     // 隠せない・包めない環境では、起動しない
     toboe::runtime::sandbox::self_test()
         .map_err(|e| format!("refusing to start: the sandbox does not work here: {e}"))?;

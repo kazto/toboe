@@ -115,6 +115,19 @@ fn map_status(s: &str) -> Status {
 #[async_trait]
 impl Runtime for AcpRuntime {
     async fn start(&self, spec: &AgentSpec) -> Result<RuntimeHandle, RuntimeError> {
+        // 古い host（包まずに起動する）や、新しすぎる host には、つながない（fail-closed）
+        let hello = self.call("hello", json!({}), REQUEST_TIMEOUT).await;
+        let ok = matches!(&hello, Ok(h) if h["protocol"] == json!(super::host::PROTOCOL) && h["sandbox"] == json!(true));
+        match hello {
+            Ok(_) if ok => {}
+            Err(e @ RuntimeError::Unavailable(_)) => return Err(e),
+            _ => {
+                return Err(RuntimeError::StartFailed(
+                    "the acp host does not match this toboe (restart toboe-acp-host.service after an update)"
+                        .into(),
+                ));
+            }
+        }
         let env: serde_json::Map<String, Value> = spec
             .env
             .iter()

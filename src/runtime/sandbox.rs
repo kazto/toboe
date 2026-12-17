@@ -211,38 +211,18 @@ pub struct Wrapped {
     pub args: Vec<String>,
     /// pane の環境に足す変数（`pass` の値）。`args` の中から、`$NAME` で参照される。
     pub pane_env: std::collections::BTreeMap<String, String>,
+    /// `bwrap` のプロセス自身の環境にする変数（`wrap_host` のとき。`Command::env_clear().envs(..)` で渡す）。
+    /// 値を `bwrap` の引数（`/proc/<pid>/cmdline`、`ps` で、見える）に載せないため。空なら、`bwrap` の環境は、そのまま。
+    pub process_env: std::collections::BTreeMap<String, String>,
 }
 
-impl Wrapped {
-    /// シェルを通さずに `bwrap` を起動するときのために、`--setenv NAME <参照>` を、実際の値に置き換える。
-    /// 値がなければ（`TERM` など、pane の端末のもの）、その `--setenv` を、取り除く。
-    pub fn resolve_env_refs(&mut self, values: &std::collections::BTreeMap<String, String>) {
-        use crate::runtime::shell::ENV_REF;
-        let mut out = Vec::with_capacity(self.args.len());
-        let mut i = 0;
-        while i < self.args.len() {
-            // `--` から後ろは、エージェントの引数。触らない
-            if self.args[i] == "--" {
-                out.extend(self.args[i..].iter().cloned());
-                break;
-            }
-            let is_ref = self.args[i] == "--setenv"
-                && i + 2 < self.args.len()
-                && self.args[i + 2].starts_with(ENV_REF);
-            if is_ref {
-                if let Some(v) = values.get(&self.args[i + 1]) {
-                    out.push("--setenv".to_string());
-                    out.push(self.args[i + 1].clone());
-                    out.push(v.clone());
-                }
-                i += 3;
-            } else {
-                out.push(self.args[i].clone());
-                i += 1;
-            }
-        }
-        self.args = out;
-    }
+/// 環境変数の渡し方。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnvMode {
+    /// herdr の pane：`--clearenv` と `--setenv`。`TERM` は pane の端末の参照。値は、pane の環境から。
+    Pane,
+    /// `toboe acp-host`：`bwrap` のプロセスの環境で渡す（`--clearenv` は付けない。引数に値を載せない）。端末はない。
+    Process,
 }
 
 /// 環境変数の許可リスト。`bwrap --clearenv` のあとに、これだけを `--setenv` する。
@@ -253,6 +233,7 @@ impl Wrapped {
 fn allowed_env(
     ctx: &Ctx,
     env: &EnvSpec,
+    term: bool,
 ) -> (
     Vec<(String, String)>,
     std::collections::BTreeMap<String, String>,
@@ -263,7 +244,9 @@ fn allowed_env(
     let mut pane = std::collections::BTreeMap::new();
     out.insert("HOME".into(), ctx.home.to_string_lossy().into_owned());
     // 端末の種類は、pane（herdr が作る端末）のもの。サーバ（systemd）の環境には、ない
-    out.insert("TERM".into(), env_ref("TERM"));
+    if term {
+        out.insert("TERM".into(), env_ref("TERM"));
+    }
     for (k, v) in &ctx.server_env {
         let wanted = k == "PATH" || k == "LANG" || (k.starts_with("LC_") && k.len() > 3);
         let plain = k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
@@ -319,6 +302,68 @@ pub fn wrap_with(
     env: &EnvSpec,
     ctx: &Ctx,
 ) -> Result<Wrapped, SandboxError> {
+    wrap_mode(cfg, workspace, roots, agent, args, env, ctx, EnvMode::Pane)
+}
+
+/// `toboe acp-host` 用の `wrap`。環境変数は、`bwrap` の引数ではなく、`Wrapped::process_env`（`bwrap` のプロセスの環境）で返す。
+/// 値（`env_pass` の API トークンなど）が、`/proc/<pid>/cmdline` や `ps` に出ないようにするため。端末はないので、`TERM` は設定しない。
+pub fn wrap_host(
+    cfg: &Sandbox,
+    workspace: &Path,
+    roots: &[PathBuf],
+    agent: &str,
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+    auto: AutoHidden,
+) -> Result<Wrapped, SandboxError> {
+    wrap_host_with(
+        cfg,
+        workspace,
+        roots,
+        agent,
+        args,
+        env,
+        &Ctx::current(auto)?,
+    )
+}
+
+/// `wrap_host`。サーバ側の状況を、引数で渡す（テスト用）。
+pub fn wrap_host_with(
+    cfg: &Sandbox,
+    workspace: &Path,
+    roots: &[PathBuf],
+    agent: &str,
+    args: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+    ctx: &Ctx,
+) -> Result<Wrapped, SandboxError> {
+    let spec = EnvSpec {
+        explicit: env,
+        pass: &[],
+    };
+    wrap_mode(
+        cfg,
+        workspace,
+        roots,
+        agent,
+        args,
+        &spec,
+        ctx,
+        EnvMode::Process,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_mode(
+    cfg: &Sandbox,
+    workspace: &Path,
+    roots: &[PathBuf],
+    agent: &str,
+    args: &[String],
+    env: &EnvSpec,
+    ctx: &Ctx,
+    mode: EnvMode,
+) -> Result<Wrapped, SandboxError> {
     let mut hide = Vec::new();
     // 設定の `hide` と、常に隠すランタイムディレクトリ。どちらも、解決できなければ失敗
     for h in cfg
@@ -358,7 +403,11 @@ pub fn wrap_with(
     hide_files.retain(|f| !hide.iter().any(|d| f.starts_with(d)));
     // ホームは、設定ではなく、実際のものを、常に覆う（解決できなければ失敗）
     let home = resolve_hide(&ctx.home, "home")?;
-    let (setenv, pane_env) = allowed_env(ctx, env);
+    let (allowed, pane_env) = allowed_env(ctx, env, mode == EnvMode::Pane);
+    let (setenv, process_env) = match mode {
+        EnvMode::Pane => (allowed, Default::default()),
+        EnvMode::Process => (Vec::new(), allowed.into_iter().collect()),
+    };
     let resolved = Resolved {
         hide,
         home,
@@ -380,6 +429,7 @@ pub fn wrap_with(
         workspace: resolve_lenient(workspace, "workspace", false)
             .unwrap_or_else(|| workspace.to_path_buf()),
         env: setenv,
+        clearenv: mode == EnvMode::Pane,
         hide_files,
     };
     // 隠すものの上に、ワークスペースや共有を戻せない（隠すものは、最後に mount する）。黙って隠れるより、失敗にする
@@ -403,6 +453,7 @@ pub fn wrap_with(
         command: "bwrap".into(),
         args: bwrap_args(&resolved, agent, args),
         pane_env,
+        process_env,
     })
 }
 
@@ -418,6 +469,8 @@ pub struct Resolved {
     pub workspace: PathBuf,
     /// `--setenv` する変数（`--clearenv` のあと）。
     pub env: Vec<(String, String)>,
+    /// `--clearenv` を付けるか（付けないときは、`bwrap` のプロセスの環境が、そのままエージェントに渡る）。
+    pub clearenv: bool,
 }
 
 /// 起動時の自己テスト：`bwrap` が、この環境で動くか。動かなければ、エージェントを包めないので、
@@ -489,7 +542,9 @@ pub fn bwrap_args(r: &Resolved, agent: &str, args: &[String]) -> Vec<String> {
     // ほかのプロセス（herdr、toboe）が見えない・触れない
     push(&["--unshare-pid", "--unshare-ipc"]);
     // 環境変数は、許可したものだけ（`SSH_AUTH_SOCK` や、API トークンを、引き継がない）
-    push(&["--clearenv"]);
+    if r.clearenv {
+        push(&["--clearenv"]);
+    }
     for (k, v) in &r.env {
         push(&["--setenv", k, v]);
     }
@@ -576,6 +631,7 @@ mod tests {
             share_ro: vec!["/etc/ssl/x".into()],
             workspace: "/var/lib/toboe-agent/src/proj".into(),
             env: vec![("A".into(), "1".into())],
+            clearenv: true,
             hide_files: vec![],
         };
         let a = bwrap_args(&r, "claude", &["--x".into(), "a b".into()]);
@@ -1027,6 +1083,7 @@ mod tests {
                 explicit: &none,
                 pass: &[],
             },
+            true,
         );
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, ["HOME", "LANG", "LC_ALL", "PATH", "TERM"]);
@@ -1062,6 +1119,7 @@ mod tests {
                 explicit: &explicit,
                 pass: &pass,
             },
+            true,
         );
         let get = |n: &str| env.iter().find(|(k, _)| k == n).map(|x| x.1.clone());
         assert_eq!(get("CLAUDE_CONFIG_DIR").as_deref(), Some("/data/claude"));
@@ -1316,48 +1374,69 @@ mod tests {
     }
 
     #[test]
-    fn env_references_are_resolved_or_dropped_but_agent_arguments_are_left_alone() {
-        let mut w = Wrapped {
-            command: "bwrap".into(),
-            args: [
-                "--setenv",
-                "TERM",
-                "\u{1}TERM",
-                "--setenv",
-                "K",
-                "\u{1}K",
-                "--setenv",
-                "A",
-                "1",
-                "--",
-                "x",
-                "--setenv",
-                "TERM",
-                "\u{1}TERM",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-            pane_env: Default::default(),
+    fn the_host_mode_puts_no_value_on_the_command_line_and_no_terminal_in_the_environment() {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let ctx = Ctx {
+            runtime_dir: base.join("no-runtime"),
+            home: base.join("no-home"),
+            server_env: vec![("PATH".into(), "/usr/bin".into())],
+            auto: AutoHidden::default(),
         };
-        let values = [("K".to_string(), "v".to_string())].into_iter().collect();
-        w.resolve_env_refs(&values);
-        assert_eq!(
-            w.args,
-            [
-                "--setenv",
-                "K",
-                "v",
-                "--setenv",
-                "A",
-                "1",
-                "--",
-                "x",
-                "--setenv",
-                "TERM",
-                "\u{1}TERM"
-            ]
+        let c = Sandbox {
+            hide: vec![],
+            home: None,
+            share: vec![],
+            share_ro: vec![],
+        };
+        let env: std::collections::BTreeMap<String, String> = [
+            ("API_TOKEN".to_string(), "s3cret-value".to_string()),
+            ("A".to_string(), "--".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let w = wrap_host_with(&c, &base, &[], "agent", &["x".into()], &env, &ctx).unwrap();
+        assert!(
+            !w.args
+                .iter()
+                .any(|a| a.contains("s3cret-value") || a == "--setenv"),
+            "{:?}",
+            w.args
         );
+        assert!(!w.args.contains(&"--clearenv".to_string()));
+        assert_eq!(
+            w.process_env.get("API_TOKEN").map(String::as_str),
+            Some("s3cret-value")
+        );
+        assert_eq!(w.process_env.get("A").map(String::as_str), Some("--"));
+        assert_eq!(
+            w.process_env.get("HOME").map(String::as_str),
+            Some(base.join("no-home").to_str().unwrap())
+        );
+        assert_eq!(
+            w.process_env.get("PATH").map(String::as_str),
+            Some("/usr/bin")
+        );
+        // 端末は、ない。参照の印（`\u{1}`）も、残らない
+        assert!(!w.process_env.contains_key("TERM"));
+        assert!(w.process_env.values().all(|v| !v.contains('\u{1}')));
+        // herdr の pane のほうは、これまでどおり
+        let none = std::collections::BTreeMap::new();
+        let p = wrap_with(
+            &c,
+            &base,
+            &[],
+            "agent",
+            &[],
+            &EnvSpec {
+                explicit: &none,
+                pass: &[],
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert!(p.args.contains(&"--clearenv".to_string()));
+        assert!(p.process_env.is_empty());
     }
 
     #[test]

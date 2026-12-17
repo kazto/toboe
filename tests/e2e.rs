@@ -758,6 +758,16 @@ fn acp_host_refuses_to_start_without_a_working_sandbox() {
         std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
         (status.map_or(Some(-1), |s| s.code()), err)
     };
+    // `--socket` は、絶対パス（親のディレクトリを隠すため）
+    let out = Command::new(env!("CARGO_BIN_EXE_toboe"))
+        .args([
+            "acp-host", "--socket", "acp.sock", "--allow", "/bin/sh", "--config",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--socket needs an absolute path"));
     let (code, err) = run(None, None);
     assert_eq!(code, Some(1));
     assert!(err.contains("--config is required"), "{err}");
