@@ -154,12 +154,37 @@ toboe を再起動しても、herdr 側のエージェントは動き続け、AP
 
 ## 既知の制限（重要）
 
-**サンドボックスができるまで、エージェントは herdr のソケットに接続できる。**
+**`[sandbox]` を設定しないと、エージェントは herdr のソケットに接続できる。ACP のアダプタは、設定しても包まれない。**
 
 エージェントは herdr と同じユーザー（`toboe-agent`）で動く。そのため、エージェントが `/run/toboe-herdr/herdr.sock` に直接接続すると、任意のコマンドで pane を作れて、プロファイルによる起動の制限を回避できる（プロンプトインジェクションからの権限昇格につながる）。
 
 - 防げるのは、`toboe-agent` 以外のユーザーが toboe のファイル・鍵・監査ログに触れること
-- 防げないのは、エージェント自身がソケットを使うこと。対策は #12（サンドボックス化）で行う。`bwrap --tmpfs /run/toboe-herdr` でソケットのディレクトリを覆うと、接続できなくなることは確認している（`docs/herdr-api-notes.md` の 12.8）
+- 防げないのは、エージェント自身がソケットを使うこと。対策が、次の「サンドボックス」
+
+## サンドボックス（bubblewrap）
+
+`config.toml` に `[sandbox]` を書くと、herdr で動くエージェントを `bwrap` で包んで起動する（`apt`/`pacman` などで `bubblewrap` を入れておく。PATH から探す）。
+
+```toml
+[sandbox]
+hide  = ["/run/toboe-herdr", "/run/toboe-acp", "/etc/toboe", "/var/lib/toboe"]   # 見えなくする
+home  = "/var/lib/toboe-agent"                                                    # 空の tmpfs で覆う
+share = ["/var/lib/toboe-agent/.claude", "/var/lib/toboe-agent/.claude.json"]   # 覆ったあとに戻す（認証情報）
+```
+
+- 全体は読み取り専用。`/tmp` は空の tmpfs。PID と IPC の名前空間は分ける（herdr や toboe のプロセスが見えない）
+- `hide`、`home`、プロファイルの `workspace_roots` は、空の tmpfs で覆う。そのうえで、`share` と、**起動するワークスペースだけ**（書き込める）を bind mount で戻す。ほかのワークスペースは見えない
+- **ユーザーのランタイムディレクトリ（`$XDG_RUNTIME_DIR`、なければ `/run/user/<uid>`）は、設定によらず、常に隠す。** セッションバス（`bus`）から systemd のユーザーマネージャを操作でき、サンドボックスの外で任意のコマンドを起動できてしまう（`--ro-bind / /` は、読み取り専用でも、ソケットへの接続は防がない）。gpg-agent などのソケットも同じ
+- claude の本体が `home` の中にあるなら（`mise`、`~/.local/bin` など）、その置き場所を `share_ro` に足す（`home` を空にすると、本体も見えなくなる）。本物の claude で、`~/.claude` と `~/.claude.json` を `share`、本体のディレクトリを `share_ro` にして、認証済みで応答することを確認した
+- パスは、起動のたびに解決する：**存在しないものは飛ばし**、シンボリックリンクは解決先を使う（`workspace_roots` と同じ扱い）。`hide` はディレクトリだけ（ファイルは飛ばす）。`share` のリンクは、解決先のパスで戻る
+- **存在しない `hide` は飛ばすので、あとからできたディレクトリは、見える**。起動のときに存在するものだけが隠れる（`/run/toboe-acp` は、ACP を使うなら、ホストを先に起動する）
+- **`hide` と `home` が解決できないとき（「ない」以外のエラー：権限、リンクの輪など）は、エージェントを起動しない**（`502 start_failed`。隠せないまま動かさない）。`share` と `workspace_roots` は、警告を出して飛ばす（ログに、パスは書かない）
+- 隠すものは、最後に mount する（ワークスペースの bind に、上書きされない）
+- `workspace_roots` と `hide` は、重ならない。`share` は `hide` と重ならない（設定の検査で拒否）
+- プロファイルに `sandbox = false` と書くと、そのプロファイルだけ包まない
+- 起動できない環境（ユーザー名前空間が使えない）では、エージェントは起動せず、セッションは失敗する（包まずに動かすことはしない）
+- `toboe-herdr.service` の `NoNewPrivileges=yes` でも動く。実際の systemd での確認は #4
+- **制限**: ネットワークは分けない（エージェントは外に通信できる。abstract なソケットも、同じ理由で使える）。2 ユーザー構成（`toboe` と `toboe-agent`）では、`toboe` が `toboe-agent` の `0700` のホームの中を解決できず、`share` が黙って飛ばされる（#39 で 1 ユーザー構成にまとめる）。ワークスペースの判定から `bwrap` が bind するまでの短い間は、パスの差し替えを防げない。**パスを持たない（abstract namespace の）Unix ソケットは、隠せない**。ネットワークの名前空間を分けないと防げない。ACP のアダプタは包まない（`toboe acp-host` の `--allow` で、`bwrap` 経由のコマンドにすることはできるが、未検証）
 
 ## 検証の範囲
 

@@ -28,7 +28,11 @@ pub fn quote(arg: &str) -> String {
     out
 }
 
-/// `exec claude '--permission-mode' 'default'` のような行を作る（改行は含まない）。
+/// `exec claude '--permission-mode' 'default' || exit 1` のような行を作る（改行は含まない）。
+///
+/// **`|| exit 1` が要る**：`exec` が失敗（コマンドがない、など）したとき、対話シェルは終了せず、
+/// プロンプトに戻る。そのまま `/keys` やプロンプトを送ると、**サンドボックスの外のシェル**への入力になる。
+/// 失敗したら、シェルごと終わり、pane を閉じる（fail-closed）。
 pub fn exec_line(agent: &str, args: &[String]) -> Result<String, ExecLineError> {
     let plain = !agent.is_empty()
         && agent.len() <= 32
@@ -47,6 +51,7 @@ pub fn exec_line(agent: &str, args: &[String]) -> Result<String, ExecLineError> 
         line.push(' ');
         line.push_str(&quote(a));
     }
+    line.push_str(" || exit 1");
     Ok(line)
 }
 
@@ -62,9 +67,9 @@ mod tests {
     fn builds_a_plain_line() {
         assert_eq!(
             exec_line("claude", &s(&["--permission-mode", "default"])).unwrap(),
-            "exec claude '--permission-mode' 'default'"
+            "exec claude '--permission-mode' 'default' || exit 1"
         );
-        assert_eq!(exec_line("codex", &[]).unwrap(), "exec codex");
+        assert_eq!(exec_line("codex", &[]).unwrap(), "exec codex || exit 1");
     }
 
     #[test]

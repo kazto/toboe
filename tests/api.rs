@@ -2861,3 +2861,67 @@ async fn an_option_answer_to_a_screen_runtime_has_no_such_option() {
     let (st, v) = answer(&a, &id, &q, r#"{"option_id":"allow"}"#).await;
     assert_eq!((st, code(&v)), (StatusCode::BAD_REQUEST, "invalid_option"));
 }
+
+#[tokio::test]
+async fn a_sandbox_wraps_the_agent_unless_the_profile_opts_out() {
+    let sb = "\n[sandbox]\nhide = [\"/usr\"]\nhome = \"/var/lib/toboe-agent\"\n";
+    let a = app_with(sb, "");
+    a.create().await;
+    let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(spec.agent, "bwrap");
+    let i = spec.args.iter().position(|x| x == "--").unwrap();
+    assert_eq!(spec.args[i + 1], "claude");
+    assert!(spec.args.windows(2).any(|w| w == ["--tmpfs", "/usr"]));
+    // ワークスペースは、判定ずみのパスを bind mount する
+    let ws = spec.cwd.to_string_lossy().into_owned();
+    assert!(
+        spec.args
+            .windows(3)
+            .any(|w| w == ["--bind", ws.as_str(), ws.as_str()]),
+        "{:?}",
+        spec.args
+    );
+
+    let a = app_with(sb, "sandbox = false");
+    a.create().await;
+    let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(spec.agent, "claude");
+    // [sandbox] がなければ、包まない
+    let a = app("");
+    a.create().await;
+    assert_eq!(a.fake.specs.lock().unwrap().last().unwrap().agent, "claude");
+}
+
+#[tokio::test]
+async fn a_sandbox_that_cannot_hide_a_path_does_not_start_the_agent() {
+    // 設定の検査用のルート（/tmp）と重ならない場所に作る
+    let dir = tempfile::Builder::new()
+        .prefix("sb")
+        .tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+        .unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    std::os::unix::fs::symlink(&b, &a).unwrap();
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+    let sb = format!("\n[sandbox]\nhide = [\"{}\"]\n", a.display());
+    let app = app_with(&sb, "");
+    let (st, v) = app
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::BAD_GATEWAY, "start_failed"),
+        "{v}"
+    );
+    assert!(
+        !v.to_string().contains(a.to_str().unwrap()),
+        "no path in the response: {v}"
+    );
+    assert!(
+        app.fake.specs.lock().unwrap().is_empty(),
+        "nothing was started"
+    );
+}

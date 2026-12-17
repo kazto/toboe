@@ -367,7 +367,29 @@ async fn create_session(
             "agent_not_supported",
             "this agent is not supported yet",
         ))?;
-        (profile.agent.clone(), args, Backend::Herdr)
+        // サンドボックスがあれば、`bwrap` で包む。ワークスペースは、判定ずみのパスを bind mount する
+        match state.config.sandbox.as_ref().filter(|_| profile.sandbox) {
+            Some(sb) => {
+                let (cmd, wrapped) = crate::runtime::sandbox::wrap(
+                    sb,
+                    &resolved.path,
+                    &profile.workspace_roots,
+                    &profile.agent,
+                    &args,
+                )
+                .map_err(|e| {
+                    // 隠せないまま起動しない（パスは、ログに出さない）
+                    tracing::error!(error = %e, "the sandbox could not be set up");
+                    ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "start_failed",
+                        "the agent could not be started",
+                    )
+                })?;
+                (cmd, wrapped, Backend::Herdr)
+            }
+            None => (profile.agent.clone(), args, Backend::Herdr),
+        }
     };
 
     // 終わったセッションが、枠を占めたままにならないよう、先に状態を更新する
