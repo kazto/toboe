@@ -212,7 +212,7 @@ client_ca = "/etc/toboe/ca.crt"
 [[clients]]
 name = "phone"
 spki_sha256 = "00000000000000000000000000000000000000000000000000000000000000aa"
-[runtime.herdr]
+{sandbox}[runtime.herdr]
 socket = "/run/toboe-herdr/herdr.sock"
 [profiles.claude]
 agent = "claude"
@@ -225,7 +225,13 @@ workspace_roots = ["{}"]
 "#,
         ws.display(),
         ws.display(),
-        claude_extra = claude_extra
+        claude_extra = claude_extra,
+        // 既定は、空の [sandbox]（実際のホームを覆う）。テストが、自分の [sandbox] を足したときは、それを使う
+        sandbox = if extra.contains("[sandbox]") {
+            ""
+        } else {
+            "[sandbox]\n"
+        }
     ))
     .unwrap()
 }
@@ -369,9 +375,12 @@ async fn starting_a_session_uses_the_server_side_profile_only() {
     let a = app("");
     let id = a.create().await;
     let spec = a.fake.specs.lock().unwrap()[0].clone();
-    assert_eq!(spec.agent, "claude");
+    // いつも、`bwrap` で包まれる。エージェントと引数は、`--` のあと
+    assert_eq!(spec.agent, "bwrap");
+    let (agent, args) = inner_command(&spec);
+    assert_eq!(agent, "claude");
     // 権限モードは、プロファイルから、起動引数で明示される
-    assert_eq!(spec.args, ["--permission-mode", "default"]);
+    assert_eq!(args, ["--permission-mode", "default"]);
     assert_eq!(spec.cwd, a.root.join("proj"));
     assert_eq!(spec.session_id.as_str(), id);
 
@@ -2742,11 +2751,12 @@ async fn an_acp_profile_starts_the_adapter_from_its_command_through_the_acp_back
     assert_eq!(spec.backend, toboe::runtime::Backend::Acp);
     assert_eq!(spec.agent, "/usr/bin/gemini");
     assert_eq!(spec.args, ["--acp"]);
-    // herdr のプロファイルは、これまでどおり
+    // herdr のプロファイルは、`bwrap` で包まれる
     a.create().await;
     let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
     assert_eq!(spec.backend, toboe::runtime::Backend::Herdr);
-    assert_eq!(spec.agent, "claude");
+    assert_eq!(spec.agent, "bwrap");
+    assert_eq!(inner_command(&spec).0, "claude");
 }
 
 #[tokio::test]
@@ -2864,7 +2874,7 @@ async fn an_option_answer_to_a_screen_runtime_has_no_such_option() {
 
 #[tokio::test]
 async fn a_sandbox_wraps_the_agent_unless_the_profile_opts_out() {
-    let sb = "\n[sandbox]\nhide = [\"/usr\"]\nhome = \"/var/lib/toboe-agent\"\n";
+    let sb = "\n[sandbox]\nhide = [\"/usr\"]\n";
     let a = app_with(sb, "");
     a.create().await;
     let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
@@ -2882,14 +2892,22 @@ async fn a_sandbox_wraps_the_agent_unless_the_profile_opts_out() {
         spec.args
     );
 
-    let a = app_with(sb, "sandbox = false");
-    a.create().await;
-    let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(spec.agent, "claude");
-    // [sandbox] がなければ、包まない
-    let a = app("");
-    a.create().await;
-    assert_eq!(a.fake.specs.lock().unwrap().last().unwrap().agent, "claude");
+    // 環境変数は、`--clearenv` のあと、許可したものだけ
+    assert!(spec.args.iter().any(|x| x == "--clearenv"));
+    for k in ["HOME", "TERM"] {
+        assert!(
+            spec.args
+                .windows(2)
+                .any(|w| w[0] == "--setenv" && w[1] == k),
+            "{k}"
+        );
+    }
+}
+
+/// 包んだ起動の、エージェントと引数（`bwrap ... -- <agent> <args>` の、`--` のあと）。
+fn inner_command(spec: &AgentSpec) -> (String, Vec<String>) {
+    let i = spec.args.iter().position(|x| x == "--").unwrap();
+    (spec.args[i + 1].clone(), spec.args[i + 2..].to_vec())
 }
 
 #[tokio::test]
@@ -2924,4 +2942,37 @@ async fn a_sandbox_that_cannot_hide_a_path_does_not_start_the_agent() {
         app.fake.specs.lock().unwrap().is_empty(),
         "nothing was started"
     );
+}
+
+#[tokio::test]
+async fn profile_variables_reach_the_agent_and_secrets_stay_off_the_typed_line() {
+    // テストの実行中は、`CARGO_MANIFEST_DIR` が、環境にある（値は、秘密として扱う）
+    let secret = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let a = app_with(
+        "",
+        "env = { CLAUDE_CONFIG_DIR = \"/data/claude\" }\nenv_pass = [\"CARGO_MANIFEST_DIR\"]",
+    );
+    a.create().await;
+    let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
+    // 値まで書いたものは、`--setenv` で渡る
+    assert!(
+        spec.args
+            .windows(3)
+            .any(|w| w == ["--setenv", "CLAUDE_CONFIG_DIR", "/data/claude"]),
+        "{:?}",
+        spec.args
+    );
+    // `env_pass` の値は、pane の環境で渡り、入力する行には、名前の参照だけが出る
+    assert_eq!(
+        spec.env.get("CARGO_MANIFEST_DIR").map(String::as_str),
+        Some(secret.as_str())
+    );
+    assert!(
+        spec.args.iter().all(|x| !x.contains(&secret)),
+        "{:?}",
+        spec.args
+    );
+    assert!(spec.args.windows(3).any(|w| w[0] == "--setenv"
+        && w[1] == "CARGO_MANIFEST_DIR"
+        && w[2] == "\u{1}CARGO_MANIFEST_DIR"));
 }

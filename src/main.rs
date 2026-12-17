@@ -177,6 +177,11 @@ async fn main() -> ExitCode {
             eprintln!("toboe: refusing to start: file permissions are too loose");
             return ExitCode::FAILURE;
         }
+        // エージェントを包めるか（`ExecStartPre=` で、起動の前に分かる）
+        if let Err(e) = toboe::runtime::sandbox::self_test() {
+            eprintln!("toboe: refusing to start: the sandbox does not work here: {e}");
+            return ExitCode::FAILURE;
+        }
         // コマンドラインツールとしての出力
         println!(
             "ok: {} clients, {} profiles",

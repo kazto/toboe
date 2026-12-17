@@ -22,7 +22,11 @@ $XDG_RUNTIME_DIR/toboe-acp  0700   ACP ホストのソケットのディレク�
 
 - herdr は `UMask=0077` で起動し、保存ファイル（`session.json`、スナップショット、ログ）は `0600`、ディレクトリは `0700` になる
 - 画面の履歴の保存（`[experimental] pane_history = true`）は画面の秘密情報がディスクに残るため有効にしない。`toboe` が起動時に `herdr` の設定を確認し、`pane_history = true` や解析できない設定があれば起動を拒否する
-- **サンドボックス（`[sandbox]`）**: 1 ユーザー構成では `bwrap` が唯一の防御線となるため、必ず `[sandbox]` を設定する（`[sandbox]` の必須化は #39 で対応予定）。`$XDG_RUNTIME_DIR` や `toboe` の設定・状態ディレクトリ・ソケットの親ディレクトリは、`[sandbox]` の `hide` に含めて隠す（`$XDG_RUNTIME_DIR` は `bwrap` 起動時に自動でも隠される）
+- **サンドボックス（`[sandbox]`）は必須**: 1 ユーザー構成では `bwrap` が唯一の防御線なので、`[sandbox]` のない設定と、プロファイルの `sandbox = false` は、設定を読み込めない（外す方法はない）。また、起動時に `bwrap --ro-bind / / true` を実行し、失敗したら起動しない（`--check-config` でも分かる）。Ubuntu 24.04 などで失敗するときは、AppArmor による非特権ユーザー名前空間の制限（`kernel.apparmor_restrict_unprivileged_userns`、または `bwrap` 用のプロファイル）を見直す
+- **ホーム**: 実際のホーム（`getpwuid` の値）は、書かなくても、必ず空の tmpfs で覆われる。`[sandbox].home` に別の値を書くと、設定を読み込めない
+- **環境変数**: `bwrap --clearenv` で、`PATH`・`LANG`・`LC_*`・`HOME`（実際のホーム）・`TERM`（pane の端末のもの）と、プロファイルの `env`（値まで書く。秘密は書かない）・`env_pass`（名前だけ書き、値は toboe の環境から取る。入力する行にも画面にも出ない）だけを渡す。`SSH_AUTH_SOCK` や API トークンは、書かない限り渡らない
+- **エージェント専用の設定ディレクトリ**: 運用者の `~/.claude` と `~/.claude.json` は渡さない（書き込み可能な `share` から、運用者側の設定に hook を仕込めてしまうため）。専用の場所（例：`~/.local/share/toboe/agents/claude`）を `share` にし、プロファイルの `env` に `CLAUDE_CONFIG_DIR` を書く。`CLAUDE_CONFIG_DIR` で、`.claude.json` の置き場所も、その中に切り替わる（確認済み）。初回に、その環境でログインする（`CLAUDE_CONFIG_DIR=... claude`）
+- `$XDG_RUNTIME_DIR` や、`toboe` の設定・状態ディレクトリ・ソケットの親ディレクトリは、隠す（`$XDG_RUNTIME_DIR` は常に隠される。ほかは `hide` に書く）
 
 ## インストール
 

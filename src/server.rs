@@ -39,6 +39,8 @@ pub enum ServerError {
     },
     #[error("refusing to start: file permissions are too loose:\n  {}", .0.join("\n  "))]
     Perms(Vec<String>),
+    #[error("refusing to start: the sandbox does not work here: {0}")]
+    Sandbox(String),
     #[error("cannot install a signal handler: {0}")]
     Signal(#[from] std::io::Error),
 }
@@ -77,6 +79,12 @@ pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError
             tracing::warn!("{p} (TOBOE_PERMS_STRICT=0: continuing)");
         }
     }
+
+    // エージェントを包めない環境では、起動しない（逃げ道はない。設計 5.5）
+    let test = tokio::task::spawn_blocking(crate::runtime::sandbox::self_test)
+        .await
+        .map_err(|e| ServerError::Sandbox(e.to_string()))?;
+    test.map_err(ServerError::Sandbox)?;
 
     // シグナルは、bind（リトライで時間がかかりうる）より前に登録する
     let mut shutdown = Shutdown::new()?;

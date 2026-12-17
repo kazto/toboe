@@ -23,6 +23,14 @@ jobs:
           rustup default stable
           rustup component add clippy rustfmt
           rustc --version
+      # エージェントを包む bwrap が要る（toboe は、bwrap が動かないと起動しない）。
+      # ubuntu-latest は、AppArmor が、非特権のユーザー名前空間を制限しているので、許可する
+      - name: Install bubblewrap and allow user namespaces
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / true
       - name: Format
         run: cargo fmt --check
       - name: Clippy

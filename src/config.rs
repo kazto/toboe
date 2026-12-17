@@ -49,7 +49,7 @@ pub struct Config {
     #[serde(default)]
     pub clients: Vec<Client>,
     pub runtime: Runtime,
-    /// エージェントを包むサンドボックス。ないときは、包まない（設計 5.5）。
+    /// エージェントを包むサンドボックス。**必須**（1 ユーザー構成では、唯一の防御線。設計 5.5）。
     #[serde(default)]
     pub sandbox: Option<Sandbox>,
     #[serde(default)]
@@ -67,7 +67,8 @@ pub struct Sandbox {
     /// 見えなくするディレクトリ（herdr のソケット、toboe の設定とデータなど）。
     #[serde(default)]
     pub hide: Vec<PathBuf>,
-    /// エージェントのホーム。空の tmpfs で覆う。
+    /// ホーム。**常に、実際のホーム（`getpwuid`）を、空の tmpfs で覆う**。省略すると、それを使う。
+    /// 書くなら、実際のホームと同じでなければならない（違うと、本物のホームが見える）。
     #[serde(default)]
     pub home: Option<PathBuf>,
     /// 覆ったあとに、書き込める形で戻すもの（`~/.claude` などの認証情報）。ないものは、飛ばす。
@@ -308,9 +309,16 @@ pub struct Profile {
     /// ACP の問い合わせで、回答に使える選択肢の種類。`allow_always` は権限を永続的に広げる。
     #[serde(default = "default_answer_kinds")]
     pub answer_kinds: Vec<String>,
-    /// `[sandbox]` があるとき、このプロファイルのエージェントを包む（既定は包む）。`false` は、包まない。
+    /// 包まない、という指定は、**受け付けない**（`false` は、設定の検査で拒否する）。逃げ道は作らない。
     #[serde(default = "default_true")]
     pub sandbox: bool,
+    /// エージェントに渡す環境変数（名前と値）。`bwrap --clearenv` のあと、これと許可リストだけが渡る。
+    /// 値が秘密のもの（API トークン）は、ここに書かず、`env_pass` を使う。
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// エージェントに渡す環境変数の名前。値は、toboe の環境から取る（設定にも、ログにも、画面にも、出ない）。
+    #[serde(default)]
+    pub env_pass: Vec<String>,
     /// このプロファイルで同時に動かせるセッション数。省略すると、全体の上限だけ。
     #[serde(default)]
     pub max_sessions: Option<u32>,
@@ -377,8 +385,30 @@ impl Config {
     pub fn validate(&self) -> Vec<String> {
         let mut p = Vec::new();
 
-        // sandbox
+        // sandbox（必須）
+        let real_home = crate::runtime::sandbox::real_home();
+        if self.sandbox.is_none() {
+            p.push(
+                "sandbox: the [sandbox] section is required (the sandbox cannot be turned off)"
+                    .into(),
+            );
+        }
+        if real_home.is_none() {
+            p.push("sandbox: cannot determine the home directory of the current user".into());
+        }
         if let Some(sb) = &self.sandbox {
+            if let (Some(h), Some(real)) = (&sb.home, &real_home) {
+                let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+                    (Ok(x), Ok(y)) => x == y,
+                    _ => a == b,
+                };
+                if !same(h, real) {
+                    p.push(
+                        "sandbox.home: must be the real home directory of the current user (it is covered with an empty tmpfs); omit it to use that"
+                            .into(),
+                    );
+                }
+            }
             let all = sb
                 .hide
                 .iter()
@@ -583,6 +613,32 @@ impl Config {
             if !(1..=300).contains(&prof.stop_grace_secs) {
                 p.push(format!("{at}.stop_grace_secs: must be between 1 and 300"));
             }
+            if !prof.sandbox {
+                p.push(format!(
+                    "{at}.sandbox: false is not allowed (the sandbox is required)"
+                ));
+            }
+            for (name, value) in &prof.env {
+                check_env_name(&format!("{at}.env"), name, &mut p);
+                if name == "HOME" {
+                    p.push(format!(
+                        "{at}.env: HOME is fixed to the real home directory"
+                    ));
+                }
+                if value.chars().any(char::is_control) || value.len() > 4096 {
+                    p.push(format!(
+                        "{at}.env.{name}: the value must be at most 4096 characters, without control characters"
+                    ));
+                }
+            }
+            for name in &prof.env_pass {
+                check_env_name(&format!("{at}.env_pass"), name, &mut p);
+                if name == "HOME" || prof.env.contains_key(name) {
+                    p.push(format!(
+                        "{at}.env_pass: {name} is already set (HOME, or in env)"
+                    ));
+                }
+            }
             // サンドボックスが隠す場所に、ワークスペースは置けない（置くと、エージェントが使えない）
             if let Some(sb) = &self.sandbox {
                 for (i, root) in prof.workspace_roots.iter().enumerate() {
@@ -666,6 +722,16 @@ fn check_range(field: &str, v: u64, min: u64, max: u64, p: &mut Vec<String>) {
 }
 
 /// 絶対パスだけを受け付ける。`~` と `..` は拒否する。
+fn check_env_name(field: &str, name: &str, p: &mut Vec<String>) {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !ok {
+        p.push(format!("{field}: {name:?} is not a valid variable name"));
+    }
+}
+
 fn check_path(field: &str, path: &Path, p: &mut Vec<String>) {
     let Some(s) = path.to_str() else {
         p.push(format!("{field}: path must be valid UTF-8"));
