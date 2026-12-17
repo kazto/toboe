@@ -81,9 +81,9 @@ agent-gateway のコードを読んで見つかった問題です。toboe では
 ```
  ┌──────────┐   HTTPS + mTLS    ┌──────────────┐   Unix socket   ┌─────────┐    ┌──────────────┐
  │ client   │ ───────────────▶ │ toboe        │ ─────────────▶ │ herdr   │──▶ │ agents       │
- │ (CLI/UI) │   (tailnet only)  │ (gateway)    │   (NDJSON)      │ server  │    │ (sandboxed)  │
+ │ (CLI/UI) │   (tailnet only)  │ (gateway)    │   (NDJSON)      │ server  │    │ (bwrap)      │
  └──────────┘                   └──────────────┘                 └─────────┘    └──────────────┘
-   user: -                        user: toboe                      user: toboe-agent
+   user: -                        user: 同一の一般ユーザー           user: 同一の一般ユーザー
                                    │  認証・認可
                                    │  監査ログ
                                    │  イベント中継
@@ -181,7 +181,7 @@ trait Runtime {
 
 実装の取り決め（`src/audit.rs`、`src/api.rs` の `audit`）：
 
-- 1 行 1 件の JSON（JSON Lines）を、日ごと（UTC）のファイル `<audit.dir>/audit-YYYY-MM-DD.jsonl` に追記する。ディレクトリは `0700`、ファイルは `0600`。既定の `/var/lib/toboe/audit` は、`toboe` だけが通れる `/var/lib/toboe` の下にあるので、エージェントからは見えない。ディレクトリを用意できなければ、起動しない
+- 1 行 1 件の JSON（JSON Lines）を、日ごと（UTC）のファイル `<audit.dir>/audit-YYYY-MM-DD.jsonl` に追記する。ディレクトリは `0700`、ファイルは `0600`。コードの既定値は `$XDG_STATE_HOME/toboe/audit`（未設定時は `~/.local/state/toboe/audit`、`sessions.db_path` も同様に `$XDG_STATE_HOME/toboe/toboe.db` に改める）。エージェントからは `bwrap` で隠す（5.5）。ディレクトリを用意できなければ、起動しない
 - 項目：`time`（RFC 3339）、`client`（許可リストの端末名）、`op`（`session.create` など）、`session`（形が正しい ID だけ）、`status`（HTTP のステータス）、`result`（`ok` / `denied`（401・403・429）/ `error`）、`detail`（プロファイル名、本文の長さ、キーの個数など。本文は含まない）、`payload`
 - `payload`（プロンプトの本文、回答のキー）は、`audit.log_payloads = true` のときだけ書く。画面の内容は、どの場合も書かない
 - 処理と記録は、別のタスクで最後まで行う。クライアントが切断しても、起きた操作は、必ず 1 行残る（処理が panic したときは、`status` 500 で残る）
@@ -193,23 +193,62 @@ trait Runtime {
 
 ### 5.5 プロセス・ファイルの権限
 
-ユーザーを 2 つに分ける。
+一般ユーザー 1 つ（運用するユーザー自身）で `toboe`・`herdr`・`toboe acp-host`・エージェントを動かす（#39。従来の `toboe` / `toboe-agent` の 2 ユーザー構成は廃止する。運用に root は不要。ただし、`bwrap` のインストールとユーザー名前空間の有効化は、初回だけ root が要る）。
 
-| ユーザー | 動かすもの | 持つもの |
-|----------|------------|----------|
-| `toboe` | toboe | 設定、サーバ鍵、SQLite、監査ログ |
-| `toboe-agent` | herdr サーバ、エージェント | ワークスペース、エージェントの認証情報 |
+| プロセス | 役割 | 持つもの（すべて同一ユーザーの所有、`0700` / `0600`） |
+|----------|------|--------------------------------------------------|
+| `toboe` | API サーバ（mTLS・認可・監査・状態） | 設定ファイル、TLS サーバ鍵・証明書・CA、SQLite、監査ログ |
+| `herdr` | pane とセッションの管理（`UMask=0077`） | herdr の状態・ログ、herdr の Unix ソケット |
+| `toboe acp-host` | ACP アダプタのホスト | ACP ホストの Unix ソケット |
+| エージェント（`bwrap` 内） | コーディング作業 | 起動されたワークスペースと、明示的に共有された認証情報・ツールのみ |
 
-- toboe の設定・鍵・SQLite は `toboe` だけが読み書きできるようにする（`0700` / `0600`）
-- herdr のソケットには認証の仕組みがない。しかも herdr はソケットを `0600` で作るため、そのままでは別ユーザーの toboe が接続できない。ソケットは `toboe-agent` のホーム（`0700`）の外の `/run/toboe-herdr/`（`toboe-agent:toboe`、`0750`）に置き、herdr の起動後（systemd の `ExecStartPost=` など。herdr を再起動するたびに必要）にソケットを `0660`（グループ `toboe`）に変えて、`toboe` グループ以外から接続できないようにする。この方式で、別ユーザーの `toboe` が接続でき、無関係なユーザーは接続できないこと、再起動で `0600` に戻ることを確認した（`docs/herdr-api-notes.md` の 12.7、12.8）。エージェントからソケットを隠すには、`bwrap` の `--tmpfs` でソケットのディレクトリを覆う方法が使える（接続できなくなることを確認済み）
-- herdr は systemd の `UMask=0077` で起動し、保存ファイル（`session.json`、スナップショット、ログ）を `0600` / `0700` にする。herdr の設定ディレクトリは `toboe-agent` だけが使える `0700` で、ソケットのディレクトリとは別にする。構成と手順は `docs/deployment.md` を参照
-- **エージェントは herdr と同じユーザーで動くため、そのままではソケットに接続できてしまう**。エージェントがソケットから pane を作れば、プロファイルの制限を回避して任意のコマンドを起動できる。そのため、エージェントは必ずサンドボックスの中で起動し、ソケットのディレクトリ・toboe のファイル・ワークスペース外のホームを見えなくする。方法は bubblewrap、または systemd の `ProtectHome=` / `InaccessiblePaths=` などを想定する（11章）
-- `[sandbox]` を設定するまで、この経路は残る（README に明記）。実装（#12）：エージェントの起動行を `exec bwrap ... -- <agent> ...` にする（`src/runtime/sandbox.rs`）。方法は bubblewrap（systemd の機能は、herdr 全体にしか効かず、エージェントごとに分けられないため採らなかった）。herdr は `bwrap` 越しでも、エージェントを検出する（実際の herdr でテスト）。ワークスペースは、判定ずみのパスを bind mount で渡す。未対応：ACP のアダプタ、ネットワークの分離、判定から bind までの短い間の差し替え。設定は `docs/deployment.md`
-- toboe は、起動時に権限を確認し、緩ければ**起動を拒否する**（`TOBOE_PERMS_STRICT=0` なら警告のみ）。設定ファイル、TLS の秘密鍵、SQLite、監査ログが `toboe` 自身の所有で group / other に権限がないこと、それらを置き換えられる場所（親ディレクトリ、祖先）に group / other が書き込めないこと、証明書と CA を group / other が書き換えられないこと、herdr のソケットとそのディレクトリに other の権限がなく、group の権限は toboe のグループにだけあることを見る。シンボリックリンクは拒否する。名前の解決はしない（`docs/deployment.md`）
+#### `bwrap` による保護と既定で隠すパス
+
+- サンドボックスの実装（#12、PR #36）を前提とし、エージェントの起動行を `exec bwrap ... -- <agent> ... || exit 1` に置き換える（`src/runtime/sandbox.rs`）。方法は bubblewrap（systemd の機能は herdr 全体にしか効かず、エージェントごとに分けられないため採らなかった）。全体を読み取り専用（`--ro-bind / /`）にし、`--unshare-pid --unshare-ipc` で他のプロセスを隔離したうえで、隠すべきディレクトリ・ホーム・`workspace_roots` を `--tmpfs` で覆い、必要な認証情報やツール（`share` / `share_ro`）と**起動するワークスペースだけ**を判定済みのパスとして bind mount で戻す（判定から bind までの短い間の差し替えは防げない）。herdr は `bwrap` 越しでもエージェントを検出する（実際の herdr でテスト済み）
+- **環境変数の隔離（`--clearenv`）**: `bwrap` には `--clearenv` を付け、許可リスト（`HOME`、`PATH`、`TERM`、`LANG`、`LC_*`、およびプロファイルで明示した変数名）だけを渡す。そのまま引き継ぐと、`SSH_AUTH_SOCK`（SSH エージェントのソケット）や各種 API トークン・認証情報が環境変数の値としてエージェントに渡ってしまうためである
+- **`home` は必須**: `home` は必須とし、常に実際の `$HOME`（`getpwuid` で取得したホームディレクトリ）を覆う。設定で省略した場合は `$HOME` を使い、`$HOME` と異なる値が書かれていれば起動を拒否する
+- **fail-closed**: `hide` と `home` の解決で、対象が「存在しない（`NotFound`）」以外のエラー（権限不足・ループ等）になった場合は起動を拒否する（#36）
+- 1 ユーザー構成では OS のユーザー分離がないため、**toboe の秘密や実行基盤のソケットをエージェントから守る役割は `bwrap` が担う**。設定の書き漏れで露出しないよう、以下は `[sandbox]` の `hide` に書かなくても**既定で隠すパス**に含める：
+  - `toboe` の設定ファイル、`server.tls_key`、`server.tls_cert`、`server.client_ca`：**ファイルごとに隠す**（親ディレクトリに頼らない。なお、CA の秘密鍵は toboe の設定に出てこないため、`$HOME` の外に置かないか、明示的に `hide` に書くこと）
+  - `sessions.db_path`（SQLite と `-wal` / `-shm` / `-journal`）の親ディレクトリ
+  - `audit.dir`（監査ログ）のディレクトリ
+  - `runtime.herdr.socket`（herdr のソケット）の親ディレクトリ
+  - `runtime.acp.socket`（ACP ホストのソケット）の親ディレクトリ
+  - `$XDG_RUNTIME_DIR`（`/run/user/<uid>`）：`--ro-bind / /` は読み取り専用でも Unix ドメインソケットへの `connect()` を防げない。1 ユーザー構成では `$XDG_RUNTIME_DIR/bus`（ユーザーのセッションバス）経由で `toboe`・`herdr` と同じ systemd のユーザーマネージャを操作し、サンドボックス外で任意のコマンドを起動できてしまうため、常に `--tmpfs` で覆って隠す
+  - **ホームの外にある既知のソケット**: `/run/docker.sock`、`/var/run/docker.sock`、podman のソケット（`/run/podman/podman.sock` 等）、`/run/tailscale/tailscaled.sock`、`/run/dbus/system_bus_socket` も既定で隠す（システムバスを隠して困るエージェントは想定しない）
+- **自動で隠すパスも重なり検査の対象にする**: 上記の自動で隠すパスも `share` / `share_ro` / `workspace_roots` との重なり検査の対象とし、重なる場合は起動を拒否する
+- 起動時の権限検査（`src/perms.rs`）は、他のユーザー（同じマシン上の別アカウント等）から読み書きされないこと（自分自身の所有で `0600` / `0700`、祖先ディレクトリに group / other の書き込み権がないこと、シンボリックリンクの拒否、herdr の `pane_history = true` 拒否）の確認を維持する。2 ユーザー構成で必要だった「herdr ソケットのグループが `toboe` のグループであること」等の検査は不要になる
+
+#### サンドボックスの必須化と ACP アダプタの保護
+
+- **サンドボックスの必須化**: 1 ユーザー構成では `bwrap` が唯一の防御線となるため、開発・CI 環境向けの逃げ道は残さない。`[sandbox]` のない設定およびプロファイルの `sandbox = false` は例外なく拒否する。また、`toboe` は起動時に `bwrap --ro-bind / / true` の自己テストを行い、失敗したら起動を拒否する（Ubuntu 24.04 などの AppArmor による非特権ユーザー名前空間の制限で動かない環境を早期に検出するため）。移行に伴い、既存のテスト用設定にも `[sandbox]` を足す必要がある
+- **エージェント専用の設定ディレクトリ（信頼境界の分離）**: 運用者の `~/.claude` と `~/.claude.json` はエージェントに渡さない。toboe 専用の場所（例：`$XDG_DATA_HOME/toboe/agents/claude`）を `share` にして、`CLAUDE_CONFIG_DIR` などの環境変数（`--clearenv` の許可リストに、プロファイルで明示した環境変数として含める）で切り替える（エージェント用には初回に 1 回ログインが必要）。Claude Code の公式ドキュメントで `CLAUDE_CONFIG_DIR` により設定・認証・`.claude.json` を含むデータ保存先が既定の `~/.claude`・`~/.claude.json` から指定先へ切り替わることを確認済み。`gemini`・`codex` など他のエージェントにも同様に専用の設定ディレクトリを適用する（各エージェントでの切り替え方法は実装時に確認する）
+- **ACP のアダプタも包む**: `toboe acp-host` は設定ファイルから `[sandbox]` セクションだけを読み（全体の検証や SIGHUP の対象範囲は広げない）、`--allow` の許可リストをアダプタの実行ファイルパスに適用したうえで、`bwrap` の引数を host 自身が組み立ててアダプタ（stdio 子プロセス）を起動する（#12 の残課題）。包まなければ同一ユーザーで動くアダプタが toboe の鍵や herdr のソケットに直接触れるためである
+
+#### systemd の user unit と linger
+
+- `toboe.service`・`toboe-herdr.service`・`toboe-acp-host.service` は system unit ではなく **systemd の user unit**（`~/.config/systemd/user/`）として配置し、`systemctl --user` で管理する
+- ログアウト後やマシン再起動後も常駐させるため、`loginctl enable-linger <user>` を有効にする
+- 2 ユーザー構成で必要だった `sysusers.d`・`tmpfiles.d`・ソケットの権限を `0660` に付け替える処理（`ExecStartPost=+`）は削除する
+- **unit ごとの制限方針**:
+  - `toboe.service` には `ProtectSystem=strict` や `ProtectHome=` などの強い制限を付ける
+  - `toboe-herdr.service` にはエージェントの作業を壊す強い制限（`ProtectSystem=strict`、`ProtectHome=`）を付けない。エージェントの隔離は `bwrap` に任せる
+  - 参考（`systemd 262`・`bwrap 0.13.1` の実機確認結果）：user unit 内で入れ子の `bwrap` を動かす場合、`RestrictSUIDSGID=yes` は衝突して失敗するため使えない。また `PrivateTmp=yes` と `/tmp` 配下の `ReadWritePaths=` も併用できない
+
+#### 失うものと受け入れの理由
+
+- **失うもの**: 2 ユーザー構成では「OS のファイル権限（`toboe` ユーザーのみ `0600`）」と「`bwrap`」の二重の防御だったが、1 ユーザー構成では toboe の鍵・設定・監査ログの保護が `bwrap`（マウント名前空間）だけになる。万一 `bwrap` の抜け道やカーネルのユーザー名前空間の脆弱性が突かれた場合、エージェントから同一ユーザーのファイルに触れられる（なお、エージェントの設定は専用ディレクトリに分離するため、書き込み可能な `share` 経由で運用者側の `~/.claude` 等を書き換えられる経路は生じない）
+- **受け入れの理由**:
+  1. 2 ユーザー構成は設置・確認に root が必須であり、ソケット権限の付け替えや setgid ディレクトリなど運用が複雑になりすぎる
+  2. ここまでを守り（`bwrap` の必須化・既定パスの自動隠蔽・`--clearenv`・専用設定ディレクトリ・起動時自己テスト）、これらが残る（abstract namespace の Unix ソケットやネットワーク通信：#43 で扱う）という境界を明確にできる
+  3. 運用に root が不要で `systemctl --user` だけで完結する利点が大きい
+
+#### 起動・入力の基本ルール
+
 - 外部への窓口は toboe だけにする
-- herdr の pane は素のシェルで、`agent.start` で起動したエージェントが終了すると、pane はシェルのプロンプトに戻る。そのまま `/keys` や問い合わせへの回答を送るとシェルへの入力になる。そのため、**エージェントは pane のシェルに `exec <agent> <args>` と入力して起動する**。シェルがエージェントに置き換わるので、終了すると pane ごと閉じ、入力を受けるシェルが残らない（動作確認済み。`docs/herdr-api-notes.md` の 12 章）
+- herdr の pane は素のシェルで、`agent.start` で起動したエージェントが終了すると、pane はシェルのプロンプトに戻る。そのまま `/keys` や問い合わせへの回答を送るとシェルへの入力になる。そのため、**エージェントは pane のシェルに `exec bwrap ... -- <agent> <args> || exit 1` と入力して起動する**。シェルが `bwrap` に置き換わるので、終了すると pane ごと閉じ、入力を受けるシェルが残らない（動作確認済み。`docs/herdr-api-notes.md` の 12 章）
   - 行の最後に `|| exit 1` を付ける。`exec` が失敗（`bwrap` が PATH にない、など）しても、対話シェルは終了せずにプロンプトへ戻り、以後の `/keys` やプロンプトが、サンドボックスの外のシェルへの入力になってしまうため。失敗したら、シェルごと終わって pane が閉じ、起動は `start_failed` になる（実際の herdr でテスト）
-  - `exec` に続けるコマンドラインは、サーバ側のプロファイルから決めた値だけで組み立て、シェルの引用規則に従ってエスケープする。クライアントの入力は混ぜない
+  - コマンドラインはサーバ側のプロファイルから決めた値だけで組み立て、シェルの引用規則に従ってエスケープする。クライアントの入力は混ぜない
   - pane が消えたら `exited` にする（6.2）。`exited` / `lost` のセッションには入力を送らない
 
 ### 5.6 リソースの制限
@@ -395,7 +434,7 @@ ACP（Agent Client Protocol）は、エディタとコーディングエージ�
 **ホスト**:
 
 - 起動してよい実行ファイルは、`--allow`（絶対パス）で列挙したものだけ。それ以外は、toboe の設定が誤っていても起動しない（`not_allowed`）
-- ソケットは `0660`（`--mode`。others に権限を与える値は拒否）。デプロイでは、setgid の `/run/toboe-acp` に作り、グループが `toboe` になる（`docs/deployment.md`）
+- ソケットは `0600`（`--mode` の既定値も `0600` に改め、group / others に権限を与える値は拒否）。デプロイでは `$XDG_RUNTIME_DIR/toboe-acp/acp.sock`（ディレクトリは `0700`）に作る（`docs/deployment.md`）
 - `start`：子を起動 → `initialize`（`protocolVersion: 1`） → `session/new`（`cwd` は絶対パス、`mcpServers: []`）。各 30 秒で諦め、失敗したら子を殺して何も残さない
 - 状態は、プロトコルから正確に決まる：`working`（`session/prompt` の応答待ち）、`blocked`（許可要求が保留中）、`idle`
 - `blocked` のあいだの `prompt` は、`409 agent_blocked`
@@ -598,9 +637,9 @@ ACP のセッションは、`{ "option_id": "allow" }` のように、問い合�
 ```toml
 [server]
 listen = "100.64.0.10:8443"   # tailnet のアドレス
-tls_cert = "/etc/toboe/server.crt"
-tls_key = "/etc/toboe/server.key"
-client_ca = "/etc/toboe/ca.crt"
+tls_cert = "/home/toboe/.config/toboe/server.crt"
+tls_key = "/home/toboe/.config/toboe/server.key"
+client_ca = "/home/toboe/.config/toboe/ca.crt"
 
 [limits]
 max_sessions = 8
@@ -616,26 +655,43 @@ name = "kazto-phone"
 spki_sha256 = "..."
 
 [runtime.herdr]
-socket = "/run/toboe-herdr/herdr.sock"   # toboe-agent のホーム（0700）の外。toboe が通れる
+socket = "/run/user/1000/toboe-herdr/herdr.sock"
+
+# [runtime.acp]
+# socket = "/run/user/1000/toboe-acp/acp.sock"
+
+[sandbox]
+# 設定・鍵・DB・監査ログ・ソケット・$XDG_RUNTIME_DIR・既知のソケットは既定で隠される
+home = "/home/toboe"   # 省略時は $HOME。$HOME（getpwuid）と異なる値は拒否
+# エージェント専用の設定ディレクトリ（運用者の ~/.claude 等は渡さず、CLAUDE_CONFIG_DIR 等で切り替える）
+share = ["/home/toboe/.local/share/toboe/agents/claude"]
+# ツールチェーン（PATH に載る mise 等と、git 設定・認証ヘルパー）は読み取り専用で戻す
+share_ro = [
+  "/home/toboe/.local/share/mise",
+  "/home/toboe/.gitconfig",
+  "/home/toboe/.config/git",
+  "/home/toboe/.git-credentials",
+]
 
 [audit]
 log_payloads = false
 retention_days = 365
-# dir = "/var/lib/toboe/audit"
+# dir = "/home/toboe/.local/state/toboe/audit"   # 既定は $XDG_STATE_HOME/toboe/audit
 
 [sessions]
 retention_days = 30
+# db_path = "/home/toboe/.local/state/toboe/toboe.db"   # 既定は $XDG_STATE_HOME/toboe/toboe.db
 
 [profiles.claude]
 agent = "claude"
-workspace_roots = ["/var/lib/toboe-agent/src"]
+workspace_roots = ["/home/toboe/src"]
 permission_mode = "default"   # 許可要求を省略するモードは allow_unsafe = true のときだけ
 stop_keys = ["ctrl+c", "ctrl+c"]
 stop_grace_secs = 10            # 正常終了を求めてから pane を閉じるまで（既定 10、1〜300）
 
 [profiles.codex]
 agent = "codex"
-workspace_roots = ["/var/lib/toboe-agent/src"]
+workspace_roots = ["/home/toboe/src"]
 ```
 
 パスはすべて絶対パスで書く。`~` はどのユーザーのホームか紛らわしいため使わない。
@@ -670,11 +726,16 @@ workspace_roots = ["/var/lib/toboe-agent/src"]
 - [x] herdr の成熟度、ライセンス、バージョンを固定する方針 → Apache-2.0、1.0 未満。`protocol` で確認する（6章）
 - [x] エージェントを `exec` で起動して、終了後にシェルを残さない方法が使えるか → 使える。終了すると pane ごと閉じる（5.5）
 - [x] herdr のログに、入力や画面の内容が出るか → 出ない。ただし `pane_history = true` にすると、画面の内容が `session-history.json`（`0644`）に残る。有効にしない（N3）
-- [x] 別ユーザーの toboe が、`0660` に変えた herdr のソケットに接続できるか → できる（5.5、`docs/herdr-api-notes.md` の 12.8）
+- [x] 別ユーザーの toboe が、`0660` に変えた herdr のソケットに接続できるか → 2 ユーザー構成では確認済み（`docs/herdr-api-notes.md` の 12.8）。#39 で 1 ユーザー構成に一本化したため `0600` に変更（5.5）
 - [x] 認証済みの claude で、`blocked` への遷移と画面の内容 → 確認した。選択肢 2 と 3 は権限を永続的に広げる（6.4、12.10）
 - [ ] 実機の再起動後に、`label` と会話が復元されるか（強制終了での代用は 12.9。#25）
 - [x] 問い合わせへの回答で、送れるキーを制限する方法（`answer_keys`。6.4、5.3）
-- [ ] エージェントのサンドボックス化の方法（bubblewrap か systemd か。herdr の子プロセスにどう適用するか）
+- [ ] エージェントのサンドボックス化（#12、PR #36 で herdr 側は `bwrap` を実装。残り：ACP アダプタの `bwrap` 包み込み、1 ユーザー構成での必須化）
+- [x] **サンドボックス無効化の開発用逃げ道を残すか（#39）**: 逃げ道を残さない方針に決定。`[sandbox]` のない設定およびプロファイルの `sandbox = false` は例外なく拒否し、起動時自己テスト（`bwrap --ro-bind / / true`）に失敗したら起動しない（5.5）
+- [x] **user unit で `bwrap` と両立する systemd の制限オプション（#39）**: `toboe.service` には `ProtectSystem=strict` / `ProtectHome=` 等の強い制限を付け、`toboe-herdr.service` にはエージェントの作業を壊す強い制限を付けず隔離は `bwrap` に任せる（5.5）
+- [x] **ACP アダプタを `bwrap` で包む方式（#39）**: `toboe acp-host` が設定ファイルの `[sandbox]` だけを読み、`--allow` の許可リストはアダプタのパスに適用したうえで host 自身が `bwrap` の引数を組んで起動する（5.5）
+- [x] **書き込み可能な `share`（`~/.claude`、`~/.claude.json`）が信頼境界を越える問題（#39）**: 案 (a)（エージェント専用の設定ディレクトリを使う）に決定。運用者の `~/.claude` と `~/.claude.json` は渡さず、`$XDG_DATA_HOME/toboe/agents/claude` 等を `share` にして `CLAUDE_CONFIG_DIR`（`--clearenv` の許可リストにプロファイルで明示した環境変数として含める）で切り替える（`gemini`・`codex` も同方針、切り替え方法は実装時に確認。5.5）
+- [x] **ネットワークの名前空間を分離（`--unshare-net`）するか**: 別 Issue #43 で扱う（5.5）
 - [ ] スマートフォンでクライアント証明書を運用できるか。難しい場合に Tailscale の `whois` を使うか
 - [ ] 証明書の発行・失効をどこまで toboe のサブコマンドで面倒を見るか
 - [ ] クライアント（CLI、スマートフォン向け UI）の形。`blocked` になったときのプッシュ通知の要否
