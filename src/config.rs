@@ -265,10 +265,10 @@ fn default_state_path(name: &str) -> PathBuf {
 }
 
 fn state_home_from(xdg_state_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
-    if let Some(p) = xdg_state_home.filter(|s| !s.is_empty()) {
+    if let Some(p) = xdg_state_home.filter(|s| !s.is_empty() && Path::new(s).is_absolute()) {
         return Some(PathBuf::from(p));
     }
-    home.filter(|s| !s.is_empty())
+    home.filter(|s| !s.is_empty() && Path::new(s).is_absolute())
         .map(|h| PathBuf::from(h).join(".local/state"))
 }
 
@@ -704,5 +704,16 @@ mod tests {
         );
         assert_eq!(state_home_from(None, Some("")), None);
         assert_eq!(state_home_from(None, None), None);
+        // 相対パスの XDG_STATE_HOME は無視して HOME にフォールバックする
+        assert_eq!(
+            state_home_from(Some("relative/state"), Some("/home/u")),
+            Some(PathBuf::from("/home/u/.local/state"))
+        );
+        // HOME も絶対パスでなければ None
+        assert_eq!(
+            state_home_from(Some("relative/state"), Some("relative/home")),
+            None
+        );
+        assert_eq!(state_home_from(None, Some("relative/home")), None);
     }
 }

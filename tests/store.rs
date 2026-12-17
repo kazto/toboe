@@ -262,3 +262,43 @@ fn a_failed_migration_leaves_the_file_as_it_was() {
     drop(c);
     Store::open(&path).unwrap();
 }
+
+#[test]
+fn creates_missing_parent_directories_with_mode_0700() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = tempfile::tempdir().unwrap();
+    let ancestor = d.path().join("state");
+    let parent = ancestor.join("toboe");
+    let db = parent.join("toboe.db");
+
+    Store::open(&db).unwrap();
+    assert!(db.exists());
+    assert_eq!(
+        std::fs::metadata(&ancestor).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn an_existing_parent_directory_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = tempfile::tempdir().unwrap();
+    let parent = d.path().join("shared");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o750)).unwrap();
+    Store::open(&parent.join("toboe.db")).unwrap();
+    assert_eq!(
+        std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+}
