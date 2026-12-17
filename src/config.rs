@@ -458,18 +458,18 @@ impl Config {
         if real_home.is_none() {
             p.push("sandbox: cannot determine the home directory of the current user".into());
         }
-        if let Some(sb) = &self.sandbox {
-            if let (Some(h), Some(real)) = (&sb.home, &real_home) {
-                let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
-                    (Ok(x), Ok(y)) => x == y,
-                    _ => a == b,
-                };
-                if !same(h, real) {
-                    p.push(
-                        "sandbox.home: must be the real home directory of the current user (it is covered with an empty tmpfs); omit it to use that"
-                            .into(),
-                    );
-                }
+        if let Some(sb) = &self.sandbox
+            && let (Some(h), Some(real)) = (&sb.home, &real_home)
+        {
+            let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+                (Ok(x), Ok(y)) => x == y,
+                _ => a == b,
+            };
+            if !same(h, real) {
+                p.push(
+                    "sandbox.home: must be the real home directory of the current user (it is covered with an empty tmpfs); omit it to use that"
+                        .into(),
+                );
             }
         }
         p
