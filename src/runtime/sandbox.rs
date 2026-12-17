@@ -160,6 +160,16 @@ pub fn auto_hidden(cfg: &crate::config::Config) -> AutoHidden {
     a
 }
 
+/// `toboe acp-host` 用：`auto_hidden` に、このホスト自身のソケットのディレクトリを足す
+/// （設定の `runtime.acp` と、`--socket` が違っていても、隠れるように）。
+pub fn auto_hidden_for_acp_host(cfg: &crate::config::Config, socket: &Path) -> AutoHidden {
+    let mut a = auto_hidden(cfg);
+    if let Some(d) = socket.parent() {
+        a.dirs.push(("acp host socket directory", d.to_path_buf()));
+    }
+    a
+}
+
 /// 起動のときの、サーバ側の状況。テストで差し替えられるよう、分けてある。
 pub struct Ctx {
     pub runtime_dir: PathBuf,
