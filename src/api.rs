@@ -408,8 +408,10 @@ async fn create_session(
                 "the agent could not be started",
             )
         })?;
-        pane_env = w.pane_env;
-        (w.command, w.args, Backend::Herdr)
+        // `wrap` の結果は、必ず pane 用
+        let pane = w.into_pane().ok_or_else(internal)?;
+        pane_env = pane.env;
+        (pane.command, pane.args, Backend::Herdr)
     };
 
     // 終わったセッションが、枠を占めたままにならないよう、先に状態を更新する
