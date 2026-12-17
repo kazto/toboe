@@ -160,19 +160,55 @@ pub fn strict() -> bool {
 /// toboe を動かしているユーザー（実効）。
 struct Me {
     uid: u32,
+    /// ユーザー名前空間の中で `uid 0` がマップされていないときの `overflowuid`。
+    /// 名前空間の中では root 以外の他人の所有物（マップ外のすべての UID）も `overflowuid` に
+    /// 見えるため、ここでの緩和は最小限の妥協（正確な検査は名前空間の外で動く
+    /// `ExecStartPre=+` の `--check-config` が担う）。
+    overflow_uid: Option<u32>,
 }
 
 impl Me {
     fn current() -> Self {
         Self {
             uid: rustix::process::geteuid().as_raw(),
+            overflow_uid: current_overflow_uid(),
         }
     }
 
-    /// 自分か root の所有。
+    /// 自分か root の所有（`uid 0` がマップされていない名前空間内では `overflowuid` も含む）。
     fn trusts(&self, uid: u32) -> bool {
-        uid == self.uid || uid == 0
+        uid == self.uid || uid == 0 || self.overflow_uid == Some(uid)
     }
+}
+
+fn current_overflow_uid() -> Option<u32> {
+    let uid_map = std::fs::read_to_string("/proc/self/uid_map").ok()?;
+    let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    unmapped_root_overflow_uid(&uid_map, overflow)
+}
+
+/// ユーザー名前空間の中で `uid 0` がマップされていないときだけ `overflow_uid` を返す。
+/// 通常のホスト環境（`0 0 4294967295`）や `0` を含むマップ、解釈できない入力では `None`。
+fn unmapped_root_overflow_uid(uid_map: &str, overflow_uid: u32) -> Option<u32> {
+    let mut has_entry = false;
+    for line in uid_map.lines() {
+        let mut cols = line.split_whitespace();
+        let inside: u64 = cols.next()?.parse().ok()?;
+        let _outside: u64 = cols.next()?.parse().ok()?;
+        let len: u64 = cols.next()?.parse().ok()?;
+        if cols.next().is_some() {
+            return None;
+        }
+        has_entry = true;
+        if inside == 0 && len > 0 {
+            return None;
+        }
+    }
+    has_entry.then_some(overflow_uid)
 }
 
 /// 自分の所有で、group / other に権限がないこと。ディレクトリは、配下も見る。
@@ -530,7 +566,10 @@ workspace_roots = ["{root}"]
         let cur = Me::current();
 
         // root（euid 0）なら検査を飛ばす（設定ファイルの所有者が違っていても）
-        let root = Me { uid: 0 };
+        let root = Me {
+            uid: 0,
+            overflow_uid: None,
+        };
         assert_eq!(
             check_for_check_config_as(&s.config, &s.config_path, &root, None),
             CheckConfigPerms::SkippedAsRoot
@@ -539,6 +578,7 @@ workspace_roots = ["{root}"]
         // 非 root なら、設定ファイルの所有者が違っていても検査を実行し、所有者の違いを報告する
         let other = Me {
             uid: if cur.uid == 1000 { 1001 } else { 1000 },
+            overflow_uid: None,
         };
         let CheckConfigPerms::Checked(p) =
             check_for_check_config_as(&s.config, &s.config_path, &other, None)
@@ -586,5 +626,49 @@ workspace_roots = ["{root}"]
         let p = check_as(&s.config, &s.config_path, &Me::current(), Some(&hc));
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].contains("pane_history = true"), "{p:?}");
+    }
+
+    #[test]
+    fn overflow_uid_is_trusted_only_when_uid_zero_is_unmapped() {
+        // マップなし（名前空間の外＝全 UID マップ）や、解釈できない入力は None
+        assert_eq!(
+            unmapped_root_overflow_uid("         0          0 4294967295\n", 65534),
+            None
+        );
+        assert_eq!(unmapped_root_overflow_uid("", 65534), None);
+        assert_eq!(unmapped_root_overflow_uid("invalid\n", 65534), None);
+
+        // 自分だけのマップ（uid 0 がない）なら overflowuid を返す
+        assert_eq!(
+            unmapped_root_overflow_uid("      1000       1000          1\n", 65534),
+            Some(65534)
+        );
+
+        // 0 を含むマップなら None
+        assert_eq!(
+            unmapped_root_overflow_uid("         0       1000          1\n", 65534),
+            None
+        );
+        assert_eq!(
+            unmapped_root_overflow_uid(
+                "      1000       1000          1\n         0       1000          1\n",
+                65534
+            ),
+            None
+        );
+
+        let outside = Me {
+            uid: 1000,
+            overflow_uid: None,
+        };
+        assert!(outside.trusts(1000));
+        assert!(outside.trusts(0));
+        assert!(!outside.trusts(65534));
+
+        let in_ns = Me {
+            uid: 1000,
+            overflow_uid: Some(65534),
+        };
+        assert!(in_ns.trusts(65534));
     }
 }
