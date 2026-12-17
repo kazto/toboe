@@ -125,8 +125,11 @@ pub const EXTERNAL_SOCKETS: [&str; 5] = [
 /// 設定から、自動で隠すものを集める。
 ///
 /// - ファイルごと：設定ファイル、TLS の鍵・証明書、`client_ca`（親ディレクトリに頼らない）
-/// - ディレクトリ：SQLite（`-wal` / `-shm` / `-journal` を含む）の親、監査ログ、herdr と ACP のソケットの親
+/// - ディレクトリ：SQLite（`-wal` / `-shm` / `-journal` を含む）の親、監査ログ、herdr と ACP のソケットの親、`$XDG_RUNTIME_DIR`
 /// - ファイルとして：既知の外部ソケット
+///
+/// 制限：パス単位で隠す（`--tmpfs` / `--ro-bind /dev/null`）ため、隠したファイルへのハードリンクや、
+/// ホスト側の別の bind mount の先がワークスペースや `share` から見える場合は、その別パスから読めてしまう。
 pub fn auto_hidden(cfg: &crate::config::Config) -> AutoHidden {
     let mut a = AutoHidden::default();
     if let Some(p) = &cfg.path {
@@ -149,6 +152,7 @@ pub fn auto_hidden(cfg: &crate::config::Config) -> AutoHidden {
         a.dirs
             .push(("runtime.acp.socket directory", d.to_path_buf()));
     }
+    a.dirs.push(("runtime_dir", current_runtime_dir()));
     for s in EXTERNAL_SOCKETS {
         a.files
             .push(("a well-known external socket", PathBuf::from(s)));
@@ -704,6 +708,73 @@ mod tests {
         let hide = pos(&a, &["--tmpfs", &s(&run)]);
         let bind = pos(&a, &["--bind", &s(&ws), &s(&ws)]);
         assert!(hide > bind, "mounted last: {a:?}");
+    }
+
+    /// 実際の `bwrap` で、`--ro-bind /dev/null <file>` によりファイルが空に見え、
+    /// Unix ソケットへの `connect()` が失敗することを確かめる。
+    #[test]
+    fn real_bwrap_hides_files_and_sockets_with_dev_null() {
+        if !bwrap_usable() {
+            eprintln!("skipped: bwrap cannot run here");
+            return;
+        }
+        let d = tempfile::Builder::new()
+            .prefix("sb")
+            .tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+            .unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let (outside, ws) = (base.join("outside"), base.join("ws"));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+        let sock = outside.join("ext.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+
+        let c = Sandbox {
+            hide: vec![],
+            home: None,
+            share: vec![],
+            share_ro: vec![],
+        };
+        let none = std::collections::BTreeMap::new();
+        let ctx = Ctx {
+            runtime_dir: base.join("no-runtime"),
+            home: base.join("no-home"),
+            server_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            auto: AutoHidden {
+                dirs: vec![],
+                files: vec![("secret", secret.clone()), ("ext_sock", sock.clone())],
+            },
+        };
+        let probe = format!(
+            "test -e '{0}' && test ! -s '{0}' && python3 -c \"import errno,socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(sys.argv[1])\n sys.exit(1)\nexcept OSError as e:\n sys.exit(0 if e.errno==errno.ECONNREFUSED else 1)\n\" '{1}'",
+            secret.display(),
+            sock.display()
+        );
+        let w = wrap_with(
+            &c,
+            &ws,
+            &[],
+            "bash",
+            &["-c".into(), probe],
+            &EnvSpec {
+                explicit: &none,
+                pass: &[],
+            },
+            &ctx,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&w.command)
+            .args(&w.args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "hidden file or socket was still accessible: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// 実際の `bwrap` の中で、ランタイムディレクトリのソケットに、接続できない。

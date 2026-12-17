@@ -615,6 +615,17 @@ fn what_is_hidden_automatically_comes_from_the_config() {
     std::fs::write(&path, FULL).unwrap();
     let c = Config::load(&path).unwrap();
     let a = toboe::runtime::sandbox::auto_hidden(&c);
+    let rt = toboe::runtime::sandbox::runtime_dir(
+        std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        // euid
+        {
+            let out = std::process::Command::new("id").arg("-u").output().unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u32>()
+                .unwrap()
+        },
+    );
     let dirs: Vec<_> = a.dirs.iter().map(|(_, p)| p.to_str().unwrap()).collect();
     assert_eq!(
         dirs,
@@ -622,7 +633,8 @@ fn what_is_hidden_automatically_comes_from_the_config() {
             "/var/lib/toboe",
             "/var/lib/toboe/audit",
             "/run/user/1000/toboe",
-            "/run/user/1000/toboe-acp"
+            "/run/user/1000/toboe-acp",
+            rt.to_str().unwrap(),
         ]
     );
     let files: Vec<_> = a.files.iter().map(|(_, p)| p.to_str().unwrap()).collect();
@@ -645,12 +657,21 @@ fn what_is_hidden_automatically_comes_from_the_config() {
         "",
     );
     let c = Config::parse(&no_acp).unwrap();
-    assert_eq!(toboe::runtime::sandbox::auto_hidden(&c).dirs.len(), 3);
+    assert_eq!(toboe::runtime::sandbox::auto_hidden(&c).dirs.len(), 4);
 }
 
 #[test]
 fn what_is_hidden_automatically_must_not_overlap_shares_or_workspaces() {
     assert!(Config::parse(FULL).is_ok());
+    let rt =
+        toboe::runtime::sandbox::runtime_dir(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), {
+            let out = std::process::Command::new("id").arg("-u").output().unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u32>()
+                .unwrap()
+        });
+    let rt_sub = rt.join("sub").to_string_lossy().into_owned();
     let with = |from: &str, to: &str| FULL.replace(from, to);
     // ワークスペースのルートが、隠すディレクトリと同じ・中・外にある
     for root in [
@@ -658,6 +679,7 @@ fn what_is_hidden_automatically_must_not_overlap_shares_or_workspaces() {
         "/var/lib/toboe/audit/x",
         "/var/lib",
         "/run/user/1000/toboe-acp",
+        &rt_sub,
     ] {
         assert_rejected(
             &with("[\"/srv/src\"]", &format!("[\"{root}\"]")),
@@ -670,6 +692,7 @@ fn what_is_hidden_automatically_must_not_overlap_shares_or_workspaces() {
         "/etc/toboe/server.key",
         "/etc/toboe",
         "/run/docker.sock",
+        &rt_sub,
     ] {
         assert_rejected(
             &with(
