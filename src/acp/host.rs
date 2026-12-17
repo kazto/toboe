@@ -275,7 +275,7 @@ impl Host {
             fail("start_failed", "the agent could not be started")
         })?;
         // 値は、`bwrap` の引数ではなく、プロセスの環境で渡す（`/proc/<pid>/cmdline`・`ps` に出さない）
-        // 環境は、`Wrapped::command` が、空にしてから許可した変数だけを入れる
+        // 環境は、`HostLaunch::command` が、空にしてから許可した変数だけを入れる
         let mut cmd = Command::from(wrapped.command());
         cmd.current_dir(&cwd)
             .stdin(Stdio::piped())

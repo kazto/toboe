@@ -508,7 +508,6 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
         &ctx,
     )
     .unwrap();
-    let w = w.into_pane().unwrap();
     assert!(
         !w.args.iter().any(|a| a.contains("s3cret-value")),
         "the value never appears in the typed line"
