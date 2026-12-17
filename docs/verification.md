@@ -600,26 +600,23 @@ find "${HOME}/.config/herdr" \( -name session.json -o -name herdr-server.log -o 
 
 ## 10. 自動起動（linger）
 
-確認前の値だけを変える。`prior.env` の `linger` が `yes` なら `enable-linger` しない。unit の `enabled_*` が `enabled` なら `enable` しない。
+確認前の値だけを変える。`prior.env` の `linger` が `yes` なら `enable-linger` しない。`is-enabled` が `disabled` か `not-found` のときだけ `enable` する。それ以外（`enabled`、`enabled-runtime`、`linked`、`alias` など）は `enable` せず、手で確かめるよう出す。手順 14 の `disable` と同じ条件である。
 
 ```sh
 STATE="${HOME}/.local/state/toboe-verify-run"
 . "${STATE}/prior.env"
-if [ "${enabled_toboe}" != enabled ]; then
-  systemctl --user enable toboe.service
-else
-  echo "toboe.service は確認前から enabled。enable しない"
-fi
-if [ "${enabled_herdr}" != enabled ]; then
-  systemctl --user enable toboe-herdr.service
-else
-  echo "toboe-herdr.service は確認前から enabled。enable しない"
-fi
-if [ "${enabled_acp}" != enabled ]; then
-  systemctl --user enable toboe-acp-host.service
-else
-  echo "toboe-acp-host.service は確認前から enabled。enable しない"
-fi
+case "${enabled_toboe}" in
+  disabled|not-found) systemctl --user enable toboe.service ;;
+  *) echo "toboe の is-enabled は確認前が ${enabled_toboe}。enable しない。手で確かめる" ;;
+esac
+case "${enabled_herdr}" in
+  disabled|not-found) systemctl --user enable toboe-herdr.service ;;
+  *) echo "herdr の is-enabled は確認前が ${enabled_herdr}。enable しない。手で確かめる" ;;
+esac
+case "${enabled_acp}" in
+  disabled|not-found) systemctl --user enable toboe-acp-host.service ;;
+  *) echo "acp の is-enabled は確認前が ${enabled_acp}。enable しない。手で確かめる" ;;
+esac
 if [ "${linger}" != yes ]; then
   loginctl enable-linger "$USER"
 else
@@ -629,10 +626,10 @@ loginctl show-user "$USER" -p Linger
 systemctl --user is-enabled toboe.service toboe-herdr.service toboe-acp-host.service || true
 ```
 
-成功は、`Linger=yes` と、3 つの unit が `enabled` であることである。確認前から `yes` だった場合も、結果は `yes` のままである。
+成功は、`Linger=yes` であることと、`enable` した unit が `enabled` であることである。確認前から `yes` だった場合も、結果は `yes` のままである。`enable` しなかった unit は、確認前の値のままかを手で確かめる。
 
 - [ ] `Linger=yes`（確認前が yes なら、enable-linger は実行していない）
-- [ ] 3 つの unit が enabled（確認前から enabled のものは、enable していない）
+- [ ] `enable` は確認前が `disabled` か `not-found` の unit だけ。それ以外は手で確かめた
 - 確認前の linger と、いまの `show-user`:
 
 ## 11. マシンを再起動する
