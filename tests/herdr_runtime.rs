@@ -320,6 +320,43 @@ async fn an_agent_that_never_appears_fails_and_leaves_no_pane() {
     );
 }
 
+/// `exec` が失敗したとき（`bwrap` が PATH にない、など）、pane は素のシェルに戻らず、すぐ閉じる。
+/// 戻ると、`/keys` やプロンプトが、サンドボックスの外のシェルに入力される。
+#[tokio::test]
+async fn a_failed_exec_closes_the_pane_instead_of_leaving_a_shell() {
+    if !herdr_available() {
+        return;
+    }
+    let h = Herdr::start().await;
+    // 検出の待ち時間を長くする：閉じたことで失敗した（時間切れではない）ことを、見分けるため
+    let rt = HerdrRuntime::connect_with(h.socket(), Duration::from_secs(30))
+        .await
+        .unwrap();
+    // サンドボックスと同じ形：実行ファイルが PATH にない `bwrap`（herdr の PATH から外す）
+    let id = SessionId::generate();
+    let mut spec = h.spec(&id, &[]);
+    spec.agent = "bwrap-not-installed".into();
+    spec.args = vec![
+        "--ro-bind".into(),
+        "/".into(),
+        "/".into(),
+        "--".into(),
+        "claude".into(),
+    ];
+    let started = std::time::Instant::now();
+    let err = rt.start(&spec).await.unwrap_err();
+    assert!(
+        matches!(&err, RuntimeError::StartFailed(m) if m.contains("the pane closed")),
+        "{err}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "failed by the pane closing, not by the timeout: {:?}",
+        started.elapsed()
+    );
+    assert!(rt.list().await.unwrap().iter().all(|a| a.session_id != id));
+}
+
 #[tokio::test]
 async fn refuses_an_unsupported_protocol_and_reports_an_unavailable_socket() {
     // 存在しないソケット
