@@ -162,14 +162,13 @@ async fn main() -> ExitCode {
 
     if args.check_only {
         // 権限の確認も行う（`ExecStartPre=` で、起動の前に分かる）。`TOBOE_PERMS_STRICT=0` なら、警告だけ
-        // 設定ファイルの所有者以外（root の `sudo` など）で動かしたときは、飛ばす
-        let problems = if toboe::perms::runs_as_owner_of(&args.config) {
-            toboe::perms::check(&config, &args.config)
-        } else {
-            eprintln!(
-                "toboe: skipping the permission check (not running as the owner of the config file)"
-            );
-            Vec::new()
+        // root（euid 0）で動かしたときは、「自分の所有」の検査がすべて外れるため、飛ばす
+        let problems = match toboe::perms::check_for_check_config(&config, &args.config) {
+            toboe::perms::CheckConfigPerms::Checked(problems) => problems,
+            toboe::perms::CheckConfigPerms::SkippedAsRoot => {
+                eprintln!("toboe: skipping the permission check (running as root)");
+                Vec::new()
+            }
         };
         for p in &problems {
             eprintln!("toboe: {p}");
