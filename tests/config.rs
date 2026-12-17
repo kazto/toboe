@@ -89,10 +89,18 @@ fn profile_session_limit_has_a_range() {
 #[test]
 fn db_path_must_be_absolute_and_has_a_default() {
     let c = Config::parse(MINIMAL).unwrap();
-    assert_eq!(
-        c.sessions.db_path,
-        std::path::Path::new("/var/lib/toboe/toboe.db")
-    );
+    let state_base = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var("HOME").expect("HOME must be set in test env"))
+                .join(".local/state")
+        });
+    assert_eq!(c.sessions.db_path, state_base.join("toboe/toboe.db"));
+    assert_eq!(c.audit.dir, state_base.join("toboe/audit"));
+    assert!(c.sessions.db_path.is_absolute());
+    assert!(c.audit.dir.is_absolute());
     for bad in ["toboe.db", "~/toboe.db", "/var/lib/../toboe.db"] {
         assert_rejected(
             &format!("{MINIMAL}[sessions]\ndb_path = {bad:?}\n"),

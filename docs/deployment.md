@@ -29,7 +29,7 @@ $XDG_RUNTIME_DIR/toboe-acp  0700   ACP ホストのソケットのディレク�
 一般ユーザーで実行する（root は不要）。バイナリ（`toboe`、`herdr`）は `~/.local/bin/` に置く前提（別の場所に置く場合は各 unit の `ExecStart=` / `ExecStartPre=` を書き換える）。
 
 ```sh
-mkdir -p -m 700 ~/.config/toboe ~/.local/state/toboe
+mkdir -p -m 700 ~/.config/toboe
 install -Dm644 deploy/systemd/toboe.service          ~/.config/systemd/user/toboe.service
 install -Dm644 deploy/systemd/toboe-herdr.service    ~/.config/systemd/user/toboe-herdr.service
 install -Dm644 deploy/systemd/toboe-acp-host.service ~/.config/systemd/user/toboe-acp-host.service   # ACP を使うときだけ

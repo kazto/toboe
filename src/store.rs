@@ -78,9 +78,16 @@ pub struct Store {
 }
 
 impl Store {
-    /// ファイルを開く（なければ作る）。ファイルは、所有者だけが読み書きできる（0600）。
+    /// ファイルを開く（なければ作る）。親ディレクトリがなければ 0700 で作り、
+    /// ファイルは所有者だけが読み書きできる（0600）。
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
         // 先に、権限を絞って作る。SQLite が既定の権限で作ってしまわないように
         std::fs::OpenOptions::new()
             .create(true)
