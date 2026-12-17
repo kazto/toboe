@@ -216,6 +216,17 @@ pub struct Wrapped {
     pub process_env: std::collections::BTreeMap<String, String>,
 }
 
+impl Wrapped {
+    /// `bwrap` を起動する `Command`（`process_env` の `wrap_host` の結果用）。**環境を空にしてから、許可した変数だけを入れる**。
+    /// 呼び出し側が環境の扱いを忘れても、サーバの環境（API トークンなど）が、エージェントへ漏れない形にするため、
+    /// `bwrap` の起動は、これを通す。
+    pub fn command(&self) -> std::process::Command {
+        let mut c = std::process::Command::new(&self.command);
+        c.args(&self.args).env_clear().envs(&self.process_env);
+        c
+    }
+}
+
 /// 環境変数の渡し方。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EnvMode {
@@ -1437,6 +1448,23 @@ mod tests {
         .unwrap();
         assert!(p.args.contains(&"--clearenv".to_string()));
         assert!(p.process_env.is_empty());
+    }
+
+    /// `Wrapped::command` は、呼び出し側が何もしなくても、環境を空にして、許可した変数だけを渡す。
+    #[test]
+    fn the_command_of_a_wrapped_agent_starts_with_only_the_allowed_environment() {
+        let w = Wrapped {
+            command: "/usr/bin/env".into(),
+            args: vec![],
+            pane_env: Default::default(),
+            process_env: [("ONLY".to_string(), "1".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        // このテストのプロセスには、`PATH` などがある（`CARGO_PKG_NAME` も）
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        let out = w.command().output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ONLY=1\n");
     }
 
     #[test]
