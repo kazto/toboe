@@ -721,15 +721,9 @@ fn acp_host_refuses_to_start_without_a_working_sandbox() {
         &config.replace("[sandbox]\n", ""),
     );
     let sock = pki.dir.path().join("acp.sock");
-    let run = |config: Option<&Path>, path_env: Option<&str>| {
+    let run = |config: Option<&Path>, path_env: Option<&str>, socket: &str| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_toboe"));
-        c.args([
-            "acp-host",
-            "--socket",
-            sock.to_str().unwrap(),
-            "--allow",
-            "/bin/sh",
-        ]);
+        c.args(["acp-host", "--socket", socket, "--allow", "/bin/sh"]);
         if let Some(p) = config {
             c.args(["--config", p.to_str().unwrap()]);
         }
@@ -758,24 +752,18 @@ fn acp_host_refuses_to_start_without_a_working_sandbox() {
         std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
         (status.map_or(Some(-1), |s| s.code()), err)
     };
-    // `--socket` は、絶対パス（親のディレクトリを隠すため）
-    let out = Command::new(env!("CARGO_BIN_EXE_toboe"))
-        .args([
-            "acp-host", "--socket", "acp.sock", "--allow", "/bin/sh", "--config",
-        ])
-        .arg(&path)
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--socket needs an absolute path"));
-    let (code, err) = run(None, None);
+    let (code, err) = run(None, None, sock.to_str().unwrap());
     assert_eq!(code, Some(1));
     assert!(err.contains("--config is required"), "{err}");
-    let (code, err) = run(Some(&bare), None);
+    let (code, err) = run(Some(&bare), None, sock.to_str().unwrap());
     assert_eq!(code, Some(1));
     assert!(err.contains("[sandbox] section is required"), "{err}");
-    let (code, err) = run(Some(&path), Some("/nonexistent"));
+    let (code, err) = run(Some(&path), Some("/nonexistent"), sock.to_str().unwrap());
     assert_eq!(code, Some(1));
     assert!(err.contains("sandbox does not work here"), "{err}");
+    // `--socket` は、絶対パス（親のディレクトリを隠すため）
+    let (code, err) = run(Some(&path), None, "acp.sock");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("--socket needs an absolute path"), "{err}");
     assert!(!sock.exists());
 }
