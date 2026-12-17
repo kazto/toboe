@@ -584,3 +584,151 @@ fn profile_environment_variables_are_validated() {
         assert_rejected(&format!("{MINIMAL}{bad}"), what);
     }
 }
+
+const FULL: &str = r#"
+[server]
+listen = "100.64.0.10:8443"
+tls_cert = "/etc/toboe/server.crt"
+tls_key = "/etc/toboe/server.key"
+client_ca = "/etc/toboe/ca.crt"
+[[clients]]
+name = "laptop"
+spki_sha256 = "00000000000000000000000000000000000000000000000000000000000000aa"
+[sandbox]
+[runtime.herdr]
+socket = "/run/user/1000/toboe/herdr.sock"
+[runtime.acp]
+socket = "/run/user/1000/toboe-acp/acp.sock"
+[sessions]
+db_path = "/var/lib/toboe/toboe.db"
+[audit]
+dir = "/var/lib/toboe/audit"
+[profiles.claude]
+agent = "claude"
+workspace_roots = ["/srv/src"]
+"#;
+
+#[test]
+fn what_is_hidden_automatically_comes_from_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, FULL).unwrap();
+    let c = Config::load(&path).unwrap();
+    let a = toboe::runtime::sandbox::auto_hidden(&c);
+    let rt = toboe::runtime::sandbox::runtime_dir(
+        std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+        // euid
+        {
+            let out = std::process::Command::new("id").arg("-u").output().unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u32>()
+                .unwrap()
+        },
+    );
+    let dirs: Vec<_> = a.dirs.iter().map(|(_, p)| p.to_str().unwrap()).collect();
+    assert_eq!(
+        dirs,
+        [
+            "/var/lib/toboe",
+            "/var/lib/toboe/audit",
+            "/run/user/1000/toboe",
+            "/run/user/1000/toboe-acp",
+            rt.to_str().unwrap(),
+        ]
+    );
+    let files: Vec<_> = a.files.iter().map(|(_, p)| p.to_str().unwrap()).collect();
+    for f in [
+        path.to_str().unwrap(),
+        "/etc/toboe/server.key",
+        "/etc/toboe/server.crt",
+        "/etc/toboe/ca.crt",
+        "/run/docker.sock",
+        "/var/run/docker.sock",
+        "/run/podman/podman.sock",
+        "/run/tailscale/tailscaled.sock",
+        "/run/dbus/system_bus_socket",
+    ] {
+        assert!(files.contains(&f), "{f} is hidden: {files:?}");
+    }
+    // ACP を使わなければ、そのソケットの親は、ない
+    let no_acp = FULL.replace(
+        "[runtime.acp]\nsocket = \"/run/user/1000/toboe-acp/acp.sock\"\n",
+        "",
+    );
+    let c = Config::parse(&no_acp).unwrap();
+    assert_eq!(toboe::runtime::sandbox::auto_hidden(&c).dirs.len(), 4);
+}
+
+#[test]
+fn what_is_hidden_automatically_must_not_overlap_shares_or_workspaces() {
+    assert!(Config::parse(FULL).is_ok());
+    let rt =
+        toboe::runtime::sandbox::runtime_dir(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), {
+            let out = std::process::Command::new("id").arg("-u").output().unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u32>()
+                .unwrap()
+        });
+    let rt_sub = rt.join("sub").to_string_lossy().into_owned();
+    let with = |from: &str, to: &str| FULL.replace(from, to);
+    // ワークスペースのルートが、隠すディレクトリと同じ・中・外にある
+    for root in [
+        "/var/lib/toboe",
+        "/var/lib/toboe/audit/x",
+        "/var/lib",
+        "/run/user/1000/toboe-acp",
+        &rt_sub,
+    ] {
+        assert_rejected(
+            &with("[\"/srv/src\"]", &format!("[\"{root}\"]")),
+            "overlaps automatic hide",
+        );
+    }
+    // 共有が、隠すディレクトリ・ファイルと重なる
+    for share in [
+        "/var/lib/toboe/agents",
+        "/etc/toboe/server.key",
+        "/etc/toboe",
+        "/run/docker.sock",
+        &rt_sub,
+    ] {
+        assert_rejected(
+            &with(
+                "[sandbox]\n",
+                &format!("[sandbox]\nshare = [\"{share}\"]\n"),
+            ),
+            "overlaps automatic hide",
+        );
+        assert_rejected(
+            &with(
+                "[sandbox]\n",
+                &format!("[sandbox]\nshare_ro = [\"{share}\"]\n"),
+            ),
+            "overlaps automatic hide",
+        );
+    }
+    // 親が「/」になる設定
+    assert_rejected(
+        &with("/run/user/1000/toboe/herdr.sock", "/herdr.sock"),
+        "filesystem root",
+    );
+}
+
+#[test]
+fn the_config_file_itself_is_hidden_so_it_cannot_sit_inside_a_workspace_or_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("work");
+    std::fs::create_dir_all(&root).unwrap();
+    let text = FULL.replace("[\"/srv/src\"]", &format!("[\"{}\"]", root.display()));
+    // 設定ファイルが、ワークスペースの中にある
+    let inside = root.join("config.toml");
+    std::fs::write(&inside, &text).unwrap();
+    let e = Config::load(&inside).unwrap_err().to_string();
+    assert!(e.contains("overlaps automatic hide (config file)"), "{e}");
+    // 外にあれば、通る
+    let outside = dir.path().join("config.toml");
+    std::fs::write(&outside, &text).unwrap();
+    assert!(Config::load(&outside).is_ok());
+}

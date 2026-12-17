@@ -378,7 +378,7 @@ db_path = "{root}/toboe.db"
 dir = "{root}/audit"
 [profiles.claude]
 agent = "claude"
-workspace_roots = ["{root}"]
+workspace_roots = ["/srv/perms-test-workspace"]
 "#,
             root = root.display()
         ))

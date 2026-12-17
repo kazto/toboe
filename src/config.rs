@@ -49,6 +49,9 @@ pub struct Config {
     #[serde(default)]
     pub clients: Vec<Client>,
     pub runtime: Runtime,
+    /// 読み込んだ設定ファイルのパス（`load` が入れる。エージェントから隠すため）。
+    #[serde(skip)]
+    pub path: Option<PathBuf>,
     /// エージェントを包むサンドボックス。**必須**（1 ユーザー構成では、唯一の防御線。設計 5.5）。
     #[serde(default)]
     pub sandbox: Option<Sandbox>,
@@ -367,7 +370,68 @@ impl Config {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::parse(&text)
+        let mut config = Self::parse(&text)?;
+        // 設定ファイル自身も、エージェントから隠す。パスが分かってから、重なりを検査する
+        config.path = Some(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+        let problems = config.hidden_overlap_problems();
+        if problems.is_empty() {
+            Ok(config)
+        } else {
+            Err(ConfigError::Invalid(problems))
+        }
+    }
+
+    /// 自動で隠すもの（`hide` に書かなくても、隠れる）と、`share`・`share_ro`・`workspace_roots` が、重なっていないか。
+    /// 重なると、隠したものの上にワークスペースなどを戻せない（隠すものは、最後に mount する）ので、拒否する。
+    pub fn hidden_overlap_problems(&self) -> Vec<String> {
+        let mut p = Vec::new();
+        let Some(sb) = &self.sandbox else {
+            return p;
+        };
+        let auto = crate::runtime::sandbox::auto_hidden(self);
+        // 手書きの `hide` との重なりは、別に検査している（`validate`）
+        let hidden: Vec<(String, &PathBuf)> = auto
+            .dirs
+            .iter()
+            .map(|(w, d)| (format!("automatic hide ({w})"), d))
+            .chain(
+                auto.files
+                    .iter()
+                    .map(|(w, f)| (format!("automatic hide ({w})"), f)),
+            )
+            .collect();
+        for (what, h) in &hidden {
+            if h.as_path() == Path::new("/") {
+                p.push(format!("{what}: {} is the filesystem root", h.display()));
+            }
+        }
+        let kept = sb
+            .share
+            .iter()
+            .map(|s| ("sandbox.share".to_string(), s))
+            .chain(
+                sb.share_ro
+                    .iter()
+                    .map(|s| ("sandbox.share_ro".to_string(), s)),
+            )
+            .chain(self.profiles.iter().flat_map(|(n, pr)| {
+                pr.workspace_roots
+                    .iter()
+                    .map(move |r| (format!("profiles.{n}.workspace_roots"), r))
+            }));
+        for (field, k) in kept {
+            if let Some((what, h)) = hidden
+                .iter()
+                .find(|(_, h)| k.starts_with(h) || h.starts_with(k))
+            {
+                p.push(format!(
+                    "{field}: {} overlaps {what} ({})",
+                    k.display(),
+                    h.display()
+                ));
+            }
+        }
+        p
     }
 
     /// 文字列から読み込み、検証する。
@@ -437,6 +501,8 @@ impl Config {
                 }
             }
         }
+
+        p.extend(self.hidden_overlap_problems());
 
         // server
         let s = &self.server;

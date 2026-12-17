@@ -388,6 +388,7 @@ async fn create_session(
                 explicit: &profile.env,
                 pass: &profile.env_pass,
             },
+            crate::runtime::sandbox::auto_hidden(&state.config),
         )
         .map_err(|e| {
             // 隠せないまま起動しない（パスは、ログに出さない）

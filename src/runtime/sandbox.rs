@@ -99,6 +99,67 @@ pub fn real_home() -> Option<PathBuf> {
     }
 }
 
+/// 設定の書き漏れで露出しないよう、`hide` に書かなくても、自動で隠すもの（設計 5.5）。
+/// 要素は `(何か, パス)`。何か、は、メッセージ用（パスは含めない）。
+#[derive(Debug, Default, Clone)]
+pub struct AutoHidden {
+    /// 空の tmpfs で覆うディレクトリ。
+    pub dirs: Vec<(&'static str, PathBuf)>,
+    /// ファイルごと隠すもの（`/dev/null` を、上に bind する）。ソケットも、ここ。
+    pub files: Vec<(&'static str, PathBuf)>,
+}
+
+/// ホームの外にある、既知の外部ソケット。つながると、サンドボックスの外で、何かができてしまう
+/// （Docker・podman は root 相当、tailscaled は tailnet の操作、システムバスは polkit 経由の操作）。
+/// `AutoHidden` で、既知の外部ソケットに付ける名前。
+pub const EXTERNAL_SOCKET: &str = "a well-known external socket";
+
+pub const EXTERNAL_SOCKETS: [&str; 5] = [
+    "/run/docker.sock",
+    "/var/run/docker.sock",
+    "/run/podman/podman.sock",
+    "/run/tailscale/tailscaled.sock",
+    "/run/dbus/system_bus_socket",
+];
+
+/// 設定から、自動で隠すものを集める。
+///
+/// - ファイルごと：設定ファイル、TLS の鍵・証明書、`client_ca`（親ディレクトリに頼らない）
+/// - ディレクトリ：SQLite（`-wal` / `-shm` / `-journal` を含む）の親、監査ログ、herdr と ACP のソケットの親、`$XDG_RUNTIME_DIR`
+/// - ファイルとして：既知の外部ソケット
+///
+/// 制限：パス単位で隠す（`--tmpfs` / `--ro-bind /dev/null`）ため、隠したファイルへのハードリンクや、
+/// ホスト側の別の bind mount の先がワークスペースや `share` から見える場合は、その別パスから読めてしまう。
+pub fn auto_hidden(cfg: &crate::config::Config) -> AutoHidden {
+    let mut a = AutoHidden::default();
+    if let Some(p) = &cfg.path {
+        a.files.push(("config file", p.clone()));
+    }
+    a.files.push(("server.tls_key", cfg.server.tls_key.clone()));
+    a.files
+        .push(("server.tls_cert", cfg.server.tls_cert.clone()));
+    a.files
+        .push(("server.client_ca", cfg.server.client_ca.clone()));
+    if let Some(d) = cfg.sessions.db_path.parent() {
+        a.dirs.push(("sessions.db_path directory", d.to_path_buf()));
+    }
+    a.dirs.push(("audit.dir", cfg.audit.dir.clone()));
+    if let Some(d) = cfg.runtime.herdr.socket.parent() {
+        a.dirs
+            .push(("runtime.herdr.socket directory", d.to_path_buf()));
+    }
+    if let Some(d) = cfg.runtime.acp.as_ref().and_then(|x| x.socket.parent()) {
+        a.dirs
+            .push(("runtime.acp.socket directory", d.to_path_buf()));
+    }
+    a.dirs.push(("runtime_dir", current_runtime_dir()));
+    for s in EXTERNAL_SOCKETS {
+        a.files
+            .push(("a well-known external socket", PathBuf::from(s)));
+    }
+    a
+}
+
 /// 起動のときの、サーバ側の状況。テストで差し替えられるよう、分けてある。
 pub struct Ctx {
     pub runtime_dir: PathBuf,
@@ -106,11 +167,14 @@ pub struct Ctx {
     pub home: PathBuf,
     /// サーバ（toboe）の環境変数。エージェントに渡すものの、値の取得元。
     pub server_env: Vec<(String, String)>,
+    /// 自動で隠すもの（設定から）。
+    pub auto: AutoHidden,
 }
 
 impl Ctx {
-    pub fn current() -> Result<Self, SandboxError> {
+    pub fn current(auto: AutoHidden) -> Result<Self, SandboxError> {
         Ok(Self {
+            auto,
             runtime_dir: current_runtime_dir(),
             home: real_home().ok_or(SandboxError {
                 what: "home",
@@ -190,8 +254,17 @@ pub fn wrap(
     agent: &str,
     args: &[String],
     env: &EnvSpec,
+    auto: AutoHidden,
 ) -> Result<Wrapped, SandboxError> {
-    wrap_with(cfg, workspace, roots, agent, args, env, &Ctx::current()?)
+    wrap_with(
+        cfg,
+        workspace,
+        roots,
+        agent,
+        args,
+        env,
+        &Ctx::current(auto)?,
+    )
 }
 
 /// `wrap`。サーバ側の状況を、引数で渡す（テスト用）。
@@ -216,6 +289,31 @@ pub fn wrap_with(
             hide.push(r);
         }
     }
+    // 自動で隠すもの。**どれも、解決できなければ失敗**（隠せないまま起動しない）。ないものは、飛ばす
+    let mut hide_files: Vec<PathBuf> = Vec::new();
+    for (what, d) in &ctx.auto.dirs {
+        if let Some(r) = resolve_hide(d, what)? {
+            hide.push(r);
+        }
+    }
+    for (what, f) in &ctx.auto.files {
+        let found = match resolve(f) {
+            Ok(r) => r,
+            // 他人の（root の）ディレクトリの奥にある外部ソケット：自分も入れないので、エージェントも、つなげない
+            Err(std::io::ErrorKind::PermissionDenied) if *what == EXTERNAL_SOCKET => None,
+            Err(kind) => return Err(SandboxError { what, kind }),
+        };
+        match found {
+            Some(r) if !r.is_dir() => hide_files.push(r),
+            _ => {}
+        }
+    }
+    hide.sort();
+    hide.dedup();
+    hide_files.sort();
+    hide_files.dedup();
+    // 隠すディレクトリの中にあるファイルは、すでに隠れている（空の tmpfs の中に、mount 先がない）
+    hide_files.retain(|f| !hide.iter().any(|d| f.starts_with(d)));
     // ホームは、設定ではなく、実際のものを、常に覆う（解決できなければ失敗）
     let home = resolve_hide(&ctx.home, "home")?;
     let (setenv, pane_env) = allowed_env(ctx, env);
@@ -240,7 +338,25 @@ pub fn wrap_with(
         workspace: resolve_lenient(workspace, "workspace", false)
             .unwrap_or_else(|| workspace.to_path_buf()),
         env: setenv,
+        hide_files,
     };
+    // 隠すものの上に、ワークスペースや共有を戻せない（隠すものは、最後に mount する）。黙って隠れるより、失敗にする
+    let kept = std::iter::once(&resolved.workspace)
+        .chain(&resolved.share)
+        .chain(&resolved.share_ro);
+    for k in kept {
+        if resolved
+            .hide
+            .iter()
+            .chain(&resolved.hide_files)
+            .any(|h| k.starts_with(h) || h.starts_with(k))
+        {
+            return Err(SandboxError {
+                what: "overlap of a hidden path with the workspace or a share",
+                kind: std::io::ErrorKind::InvalidInput,
+            });
+        }
+    }
     Ok(Wrapped {
         command: "bwrap".into(),
         args: bwrap_args(&resolved, agent, args),
@@ -255,6 +371,8 @@ pub struct Resolved {
     pub roots: Vec<PathBuf>,
     pub share: Vec<PathBuf>,
     pub share_ro: Vec<PathBuf>,
+    /// ファイルごと隠すもの（`/dev/null` を上に bind する）。
+    pub hide_files: Vec<PathBuf>,
     pub workspace: PathBuf,
     /// `--setenv` する変数（`--clearenv` のあと）。
     pub env: Vec<(String, String)>,
@@ -352,6 +470,9 @@ pub fn bwrap_args(r: &Resolved, agent: &str, args: &[String]) -> Vec<String> {
     for h in &r.hide {
         push(&["--tmpfs", &p(h)]);
     }
+    for f in &r.hide_files {
+        push(&["--ro-bind", "/dev/null", &p(f)]);
+    }
     push(&["--chdir", &p(&r.workspace)]);
     push(&["--", agent]);
     a.extend(args.iter().cloned());
@@ -381,6 +502,7 @@ mod tests {
             runtime_dir: run.to_path_buf(),
             home: c.home.clone().unwrap_or_else(|| run.join("no-home")),
             server_env: vec![],
+            auto: AutoHidden::default(),
         };
         let none = std::collections::BTreeMap::new();
         let env = EnvSpec {
@@ -412,6 +534,7 @@ mod tests {
             share_ro: vec!["/etc/ssl/x".into()],
             workspace: "/var/lib/toboe-agent/src/proj".into(),
             env: vec![("A".into(), "1".into())],
+            hide_files: vec![],
         };
         let a = bwrap_args(&r, "claude", &["--x".into(), "a b".into()]);
         assert_eq!(&a[..3], ["--ro-bind", "/", "/"]);
@@ -585,6 +708,73 @@ mod tests {
         let hide = pos(&a, &["--tmpfs", &s(&run)]);
         let bind = pos(&a, &["--bind", &s(&ws), &s(&ws)]);
         assert!(hide > bind, "mounted last: {a:?}");
+    }
+
+    /// 実際の `bwrap` で、`--ro-bind /dev/null <file>` によりファイルが空に見え、
+    /// Unix ソケットへの `connect()` が失敗することを確かめる。
+    #[test]
+    fn real_bwrap_hides_files_and_sockets_with_dev_null() {
+        if !bwrap_usable() {
+            eprintln!("skipped: bwrap cannot run here");
+            return;
+        }
+        let d = tempfile::Builder::new()
+            .prefix("sb")
+            .tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+            .unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let (outside, ws) = (base.join("outside"), base.join("ws"));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+        let sock = outside.join("ext.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+
+        let c = Sandbox {
+            hide: vec![],
+            home: None,
+            share: vec![],
+            share_ro: vec![],
+        };
+        let none = std::collections::BTreeMap::new();
+        let ctx = Ctx {
+            runtime_dir: base.join("no-runtime"),
+            home: base.join("no-home"),
+            server_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            auto: AutoHidden {
+                dirs: vec![],
+                files: vec![("secret", secret.clone()), ("ext_sock", sock.clone())],
+            },
+        };
+        let probe = format!(
+            "test -e '{0}' && test ! -s '{0}' && python3 -c \"import errno,socket,sys\ns=socket.socket(socket.AF_UNIX)\ntry:\n s.connect(sys.argv[1])\n sys.exit(1)\nexcept OSError as e:\n sys.exit(0 if e.errno==errno.ECONNREFUSED else 1)\n\" '{1}'",
+            secret.display(),
+            sock.display()
+        );
+        let w = wrap_with(
+            &c,
+            &ws,
+            &[],
+            "bash",
+            &["-c".into(), probe],
+            &EnvSpec {
+                explicit: &none,
+                pass: &[],
+            },
+            &ctx,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&w.command)
+            .args(&w.args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "hidden file or socket was still accessible: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// 実際の `bwrap` の中で、ランタイムディレクトリのソケットに、接続できない。
@@ -767,6 +957,7 @@ mod tests {
         Ctx {
             runtime_dir: "/nonexistent-runtime".into(),
             home: "/home/agent".into(),
+            auto: AutoHidden::default(),
             server_env: env
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -892,6 +1083,7 @@ mod tests {
             share_ro: vec![],
         };
         let server = Ctx {
+            auto: AutoHidden::default(),
             runtime_dir: base.join("none"),
             home: base.join("home-none"),
             server_env: vec![
@@ -932,6 +1124,257 @@ mod tests {
         assert!(
             text.contains("PATH=/usr/bin:/bin") && text.contains("HOME="),
             "{text}"
+        );
+    }
+
+    /// 実際の `bwrap` で、自動で隠すファイル・ソケット・ディレクトリが、中から使えない。
+    #[test]
+    fn real_bwrap_hides_automatic_files_sockets_and_directories() {
+        if !bwrap_usable() {
+            eprintln!("skipped: bwrap cannot run here");
+            return;
+        }
+        let d = tempfile::Builder::new()
+            .prefix("sb")
+            .tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+            .unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let (dir, ws) = (base.join("state"), base.join("ws"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(dir.join("toboe.db"), "db").unwrap();
+        let (key, sock, inside) = (
+            base.join("server.key"),
+            base.join("ext.sock"),
+            dir.join("in.crt"),
+        );
+        std::fs::write(&key, "PRIVATE KEY").unwrap();
+        std::fs::write(&inside, "cert").unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let c = Sandbox {
+            hide: vec![],
+            home: None,
+            share: vec![],
+            share_ro: vec![],
+        };
+        let ctx = Ctx {
+            runtime_dir: base.join("no-runtime"),
+            home: base.join("no-home"),
+            server_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            auto: AutoHidden {
+                dirs: vec![("state", dir.clone()), ("missing dir", base.join("nope"))],
+                files: vec![
+                    ("key", key.clone()),
+                    ("socket", sock.clone()),
+                    // 隠すディレクトリの中：mount 先がないので、飛ばす（すでに隠れている）
+                    ("inside", inside.clone()),
+                    ("missing file", base.join("nope.key")),
+                ],
+            },
+        };
+        let none = std::collections::BTreeMap::new();
+        let script = format!(
+            "test -z \"$(cat {key} 2>/dev/null)\" && ! grep -q PRIVATE {key} 2>/dev/null \
+             && test -z \"$(ls -A {dir})\" \
+             && ! python3 -c \"import socket;c=socket.socket(socket.AF_UNIX);c.connect('{sock}')\" 2>/dev/null",
+            key = key.display(),
+            dir = dir.display(),
+            sock = sock.display()
+        );
+        let w = wrap_with(
+            &c,
+            &ws,
+            &[],
+            "bash",
+            &["-c".into(), script],
+            &EnvSpec {
+                explicit: &none,
+                pass: &[],
+            },
+            &ctx,
+        )
+        .unwrap();
+        // 隠すディレクトリの中のファイルは、引数に出ない。実在するものだけが、出る
+        assert!(has(
+            &w.args,
+            &["--ro-bind", "/dev/null", &key.to_string_lossy()]
+        ));
+        assert!(
+            !w.args
+                .iter()
+                .any(|x| x.ends_with("in.crt") || x.contains("nope")),
+            "{:?}",
+            w.args
+        );
+        let out = std::process::Command::new(&w.command)
+            .args(&w.args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "something was visible: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // 隠さなければ、見える（テストの前提）
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "PRIVATE KEY");
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+    }
+
+    /// 他人のディレクトリの奥にある外部ソケット（権限がなく解決できない）は、飛ばす。自分のファイルは、飛ばさない。
+    #[test]
+    fn an_external_socket_behind_a_forbidden_directory_is_skipped_but_own_files_are_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let locked = base.join("locked");
+        std::fs::create_dir_all(locked.join("x")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::metadata(locked.join("x")).is_ok() {
+            // root では、権限が効かない
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let none = std::collections::BTreeMap::new();
+        let free = base.join("free");
+        std::fs::create_dir_all(&free).unwrap();
+        let go = |name: &'static str| {
+            let ctx = Ctx {
+                runtime_dir: base.join("no-runtime"),
+                home: base.join("no-home"),
+                server_env: vec![],
+                auto: AutoHidden {
+                    dirs: vec![],
+                    files: vec![(name, locked.join("x/s.sock"))],
+                },
+            };
+            let c = Sandbox {
+                hide: vec![],
+                home: None,
+                share: vec![],
+                share_ro: vec![],
+            };
+            wrap_with(
+                &c,
+                &free,
+                &[],
+                "claude",
+                &[],
+                &EnvSpec {
+                    explicit: &none,
+                    pass: &[],
+                },
+                &ctx,
+            )
+        };
+        let external = go(EXTERNAL_SOCKET);
+        let own = go("server.tls_key");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(external.is_ok());
+        assert_eq!(own.unwrap_err().kind, std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn automatic_hides_fail_closed_and_refuse_to_cover_the_workspace_or_a_share() {
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let (dir, ws) = (base.join("state"), base.join("state/ws"));
+        std::fs::create_dir_all(&ws).unwrap();
+        let none = std::collections::BTreeMap::new();
+        let go = |c: &Sandbox, ws: &Path, auto: AutoHidden| {
+            let ctx = Ctx {
+                runtime_dir: base.join("no-runtime"),
+                home: base.join("no-home"),
+                server_env: vec![],
+                auto,
+            };
+            wrap_with(
+                c,
+                ws,
+                &[],
+                "claude",
+                &[],
+                &EnvSpec {
+                    explicit: &none,
+                    pass: &[],
+                },
+                &ctx,
+            )
+        };
+        let plain = Sandbox {
+            hide: vec![],
+            home: None,
+            share: vec![],
+            share_ro: vec![],
+        };
+        // 隠すディレクトリの中に、ワークスペースがある
+        let e = go(
+            &plain,
+            &ws,
+            AutoHidden {
+                dirs: vec![("state", dir.clone())],
+                files: vec![],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, std::io::ErrorKind::InvalidInput);
+        // 共有が、隠すファイルと重なる
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("k"), "x").unwrap();
+        let shared = Sandbox {
+            hide: vec![],
+            home: None,
+            share: vec![other.clone()],
+            share_ro: vec![],
+        };
+        let e = go(
+            &shared,
+            &other,
+            AutoHidden {
+                dirs: vec![],
+                files: vec![("k", other.join("k"))],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, std::io::ErrorKind::InvalidInput);
+        // リンクの輪（NotFound 以外）：解決できなければ、起動しない。名前はあるが、パスは、メッセージにない
+        let (a, b) = (base.join("loop-a"), base.join("loop-b"));
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        let free = base.join("free");
+        std::fs::create_dir_all(&free).unwrap();
+        let e = go(
+            &plain,
+            &free,
+            AutoHidden {
+                dirs: vec![],
+                files: vec![("server.tls_key", a.clone())],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.what, "server.tls_key");
+        assert!(!e.to_string().contains("loop-a"), "{e}");
+        let e = go(
+            &plain,
+            &free,
+            AutoHidden {
+                dirs: vec![("audit.dir", a)],
+                files: vec![],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.what, "audit.dir");
+        // 重ならず、ないものだけなら、通る
+        assert!(
+            go(
+                &plain,
+                &free,
+                AutoHidden {
+                    dirs: vec![("x", base.join("none"))],
+                    files: vec![("y", base.join("none.key"))]
+                }
+            )
+            .is_ok()
         );
     }
 
