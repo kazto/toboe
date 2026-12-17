@@ -376,7 +376,16 @@ async fn create_session(
                     &profile.workspace_roots,
                     &profile.agent,
                     &args,
-                );
+                )
+                .map_err(|e| {
+                    // 隠せないまま起動しない（パスは、ログに出さない）
+                    tracing::error!(error = %e, "the sandbox could not be set up");
+                    ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "start_failed",
+                        "the agent could not be started",
+                    )
+                })?;
                 (cmd, wrapped, Backend::Herdr)
             }
             None => (profile.agent.clone(), args, Backend::Herdr),

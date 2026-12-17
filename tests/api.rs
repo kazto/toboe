@@ -2891,3 +2891,37 @@ async fn a_sandbox_wraps_the_agent_unless_the_profile_opts_out() {
     a.create().await;
     assert_eq!(a.fake.specs.lock().unwrap().last().unwrap().agent, "claude");
 }
+
+#[tokio::test]
+async fn a_sandbox_that_cannot_hide_a_path_does_not_start_the_agent() {
+    // 設定の検査用のルート（/tmp）と重ならない場所に作る
+    let dir = tempfile::Builder::new()
+        .prefix("sb")
+        .tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+        .unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    std::os::unix::fs::symlink(&b, &a).unwrap();
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+    let sb = format!("\n[sandbox]\nhide = [\"{}\"]\n", a.display());
+    let app = app_with(&sb, "");
+    let (st, v) = app
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::BAD_GATEWAY, "start_failed"),
+        "{v}"
+    );
+    assert!(
+        !v.to_string().contains(a.to_str().unwrap()),
+        "no path in the response: {v}"
+    );
+    assert!(
+        app.fake.specs.lock().unwrap().is_empty(),
+        "nothing was started"
+    );
+}

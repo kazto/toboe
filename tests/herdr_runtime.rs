@@ -443,7 +443,8 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
         share_ro: vec![p.join("home/ro.txt")],
     };
     let (cmd, args) =
-        toboe::runtime::sandbox::wrap(&cfg, &ws, std::slice::from_ref(&ws_root), "claude", &[]);
+        toboe::runtime::sandbox::wrap(&cfg, &ws, std::slice::from_ref(&ws_root), "claude", &[])
+            .unwrap();
     let rt = HerdrRuntime::connect(h.socket()).await.unwrap();
     let id = SessionId::generate();
     let spec = AgentSpec {
