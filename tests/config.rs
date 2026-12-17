@@ -512,6 +512,14 @@ fn sandbox_paths_are_validated() {
             "hide = [\"/run/toboe-herdr\"]",
             "hide = [\"/var/lib/toboe-agent/src\"]",
         ),
-        "inside sandbox.hide",
+        "overlaps sandbox.hide",
+    );
+    // 隠すものが、ルートの中にある（逆向き）
+    assert_rejected(
+        &ok.replace(
+            "hide = [\"/run/toboe-herdr\"]",
+            "hide = [\"/var/lib/toboe-agent/src/secret\"]",
+        ),
+        "overlaps sandbox.hide",
     );
 }

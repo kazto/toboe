@@ -174,7 +174,10 @@ share = ["/var/lib/toboe-agent/.claude", "/var/lib/toboe-agent/.claude.json"]   
 
 - 全体は読み取り専用。`/tmp` は空の tmpfs。PID と IPC の名前空間は分ける（herdr や toboe のプロセスが見えない）
 - `hide`、`home`、プロファイルの `workspace_roots` は、空の tmpfs で覆う。そのうえで、`share` と、**起動するワークスペースだけ**（書き込める）を bind mount で戻す。ほかのワークスペースは見えない
-- `hide` の中にワークスペースは置けない。`share` は `hide` と重ならない（設定の検査で拒否）
+- パスは、起動のたびに解決する：**存在しないものは飛ばし**、シンボリックリンクは解決先を使う（`workspace_roots` と同じ扱い）。`hide` はディレクトリだけ（ファイルは飛ばす）。`share` のリンクは、解決先のパスで戻る
+- **存在しない `hide` は飛ばすので、あとからできたディレクトリは、見える**。起動のときに存在するものだけが隠れる（`/run/toboe-acp` は、ACP を使うなら、ホストを先に起動する）
+- 隠すものは、最後に mount する（ワークスペースの bind に、上書きされない）
+- `workspace_roots` と `hide` は、重ならない。`share` は `hide` と重ならない（設定の検査で拒否）
 - プロファイルに `sandbox = false` と書くと、そのプロファイルだけ包まない
 - 起動できない環境（ユーザー名前空間が使えない）では、エージェントは起動せず、セッションは失敗する（包まずに動かすことはしない）
 - `toboe-herdr.service` の `NoNewPrivileges=yes` でも動く。実際の systemd での確認は #4

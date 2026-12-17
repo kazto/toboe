@@ -2864,18 +2864,14 @@ async fn an_option_answer_to_a_screen_runtime_has_no_such_option() {
 
 #[tokio::test]
 async fn a_sandbox_wraps_the_agent_unless_the_profile_opts_out() {
-    let sb = "\n[sandbox]\nhide = [\"/run/toboe-herdr\"]\nhome = \"/var/lib/toboe-agent\"\n";
+    let sb = "\n[sandbox]\nhide = [\"/usr\"]\nhome = \"/var/lib/toboe-agent\"\n";
     let a = app_with(sb, "");
     a.create().await;
     let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
     assert_eq!(spec.agent, "bwrap");
     let i = spec.args.iter().position(|x| x == "--").unwrap();
     assert_eq!(spec.args[i + 1], "claude");
-    assert!(
-        spec.args
-            .windows(2)
-            .any(|w| w == ["--tmpfs", "/run/toboe-herdr"])
-    );
+    assert!(spec.args.windows(2).any(|w| w == ["--tmpfs", "/usr"]));
     // ワークスペースは、判定ずみのパスを bind mount する
     let ws = spec.cwd.to_string_lossy().into_owned();
     assert!(

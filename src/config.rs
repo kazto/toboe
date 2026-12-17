@@ -570,9 +570,14 @@ impl Config {
             // サンドボックスが隠す場所に、ワークスペースは置けない（置くと、エージェントが使えない）
             if let Some(sb) = &self.sandbox {
                 for (i, root) in prof.workspace_roots.iter().enumerate() {
-                    if let Some(h) = sb.hide.iter().find(|h| root.starts_with(h)) {
+                    // どちらの向きも拒否する（隠すものが、ルートの中にあると、ワークスペースの中が隠れる）
+                    if let Some(h) = sb
+                        .hide
+                        .iter()
+                        .find(|h| root.starts_with(h) || h.starts_with(root))
+                    {
                         p.push(format!(
-                            "{at}.workspace_roots[{i}]: is inside sandbox.hide ({})",
+                            "{at}.workspace_roots[{i}]: overlaps sandbox.hide ({})",
                             h.display()
                         ));
                     }

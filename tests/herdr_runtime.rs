@@ -412,16 +412,22 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
         eprintln!("skipped: bwrap cannot run here");
         return;
     }
-    let (hidden, ws_root, ws) = (p.join("hidden"), p.join("roots"), p.join("roots/proj"));
-    for d in [&hidden, &ws_root, &ws, &p.join("roots/other")] {
+    // 標準の構成：ルートは、エージェントのホーム（home）の配下
+    let (hidden, ws_root, ws) = (
+        p.join("hidden"),
+        p.join("home/roots"),
+        p.join("home/roots/proj"),
+    );
+    for d in [&hidden, &ws_root, &ws, &p.join("home/roots/other")] {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::write(hidden.join("herdr.sock"), "x").unwrap();
     std::fs::write(p.join("home/token"), "secret").unwrap();
     std::fs::write(p.join("home/.keep"), "kept").unwrap();
-    std::fs::write(p.join("roots/other/file"), "other").unwrap();
+    std::fs::write(p.join("home/roots/other/file"), "other").unwrap();
+    std::fs::write(p.join("home/ro.txt"), "readonly").unwrap();
     // 偽の claude：見えるものを、ワークスペースに書く
-    let script = "#!/bin/bash\n{ ls hidden_dir; echo --; cat HOME/token; echo --; cat HOME/.keep; echo --; ls ROOTS/other; echo --; echo w > ROOTS/proj/written; echo write-ok; echo --; echo w > BIN/denied && echo wrote-bin; } > out.log 2>&1\nwhile IFS= read -r l; do :; done\n"
+    let script = "#!/bin/bash\n{ ls hidden_dir; echo --; cat HOME/token; echo --; cat HOME/.keep; echo --; ls ROOTS/other; echo --; echo w > ROOTS/proj/written; echo write-ok; echo --; echo w > BIN/denied && echo wrote-bin; echo --; cat HOME/ro.txt; echo x >> HOME/ro.txt && echo wrote-ro; echo ro-done; } > out.log 2>&1\nwhile IFS= read -r l; do :; done\n"
         .replace("hidden_dir", hidden.to_str().unwrap())
         .replace("HOME", p.join("home").to_str().unwrap())
         .replace("ROOTS", ws_root.to_str().unwrap())
@@ -434,7 +440,7 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
         hide: vec![hidden.clone()],
         home: Some(p.join("home")),
         share: vec![p.join("home/.keep")],
-        share_ro: vec![],
+        share_ro: vec![p.join("home/ro.txt")],
     };
     let (cmd, args) =
         toboe::runtime::sandbox::wrap(&cfg, &ws, std::slice::from_ref(&ws_root), "claude", &[]);
@@ -453,7 +459,7 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
         .expect("the sandboxed agent is detected");
     let out = ws.join("out.log");
     eventually("the agent wrote its report", || async {
-        std::fs::read_to_string(&out).is_ok_and(|s| s.contains("write-ok") && s.contains("denied"))
+        std::fs::read_to_string(&out).is_ok_and(|s| s.contains("write-ok") && s.contains("ro-done"))
     })
     .await;
     let report = std::fs::read_to_string(&out).unwrap();
@@ -472,6 +478,16 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
     assert!(
         parts[5].contains("denied") && !report.contains("wrote-bin"),
         "{report}"
+    );
+    assert!(
+        parts[6].starts_with("readonly")
+            && parts[6].contains("Read-only")
+            && !report.contains("wrote-ro"),
+        "share_ro is read-only: {report}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("home/ro.txt")).unwrap(),
+        "readonly"
     );
     assert!(
         ws.join("written").exists(),
