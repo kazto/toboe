@@ -696,24 +696,28 @@ while b"\n" not in line:
     line += chunk
 msg = json.loads(line.split(b"\n", 1)[0])
 panes = msg.get("result", {}).get("panes", [])
-hit = None
+hits = []
 for p in panes:
     keep = {k: p.get(k) for k in ("pane_id", "label", "agent", "agent_status", "restore_error", "agent_session", "cwd")}
     print(json.dumps(keep, ensure_ascii=False))
     if p.get("label") == "verify-25":
-        hit = p
-if hit is None:
+        hits.append(p)
+if len(hits) == 0:
     print("label verify-25 が無い")
-elif hit.get("agent_session") == before.get("agent_session") and hit.get("agent") == "claude" and hit.get("restore_error") is None:
-    print("agent_session は再起動前と同じ")
+elif len(hits) != 1:
+    print("label verify-25 が %d 個ある。1 つだけであることを成功にしない" % len(hits))
 else:
-    print("agent_session が違うか、agent が claude でないか、restore_error がある")
+    hit = hits[0]
+    if hit.get("agent_session") == before.get("agent_session") and hit.get("agent") == "claude" and hit.get("restore_error") is None:
+        print("agent_session は再起動前と同じ")
+    else:
+        print("agent_session が違うか、agent が claude でないか、restore_error がある")
 PY
 ```
 
 Issue #25 の成功は、次が全部揃うことである。
 
-- `label` が `verify-25` の pane がある
+- `label` が `verify-25` の pane が 1 つだけある。2 つ以上あるときは、最後の 1 つと比べず、成功にしない
 - `agent` が `claude`、`restore_error` が null
 - `agent_session` が `pane-before.json` と同じ（`kind` と `value` を含む）。同じ `claude` プロセスが居るだけでは、会話の再開とはしない
 - 聞き返しで、合言葉が戻る
@@ -751,7 +755,7 @@ find "${HOME}/.config/herdr" \( -name session.json -o -name herdr-server.log -o 
 - [ ] サービスの MainPID 以外の `herdr` が無い
 - [ ] 手で start せずに 3 つが `active`、ソケットが `600`
 - [ ] `listening (mTLS required)` がある。`NRestarts` と `cannot bind` の有無を記録した
-- [ ] `label` が `verify-25`、`agent` が `claude`、`restore_error` が null
+- [ ] `label` が `verify-25` の pane が 1 つだけあり、`agent` が `claude`、`restore_error` が null
 - [ ] `agent_session` が再起動前と同じ
 - [ ] 画面に `verify-25-word` がある
 - [ ] `session.json` が `600`
@@ -798,9 +802,9 @@ systemctl --user show -p NRestarts -p ActiveState toboe.service
 
 ## 14. 戻す
 
-確認前の `prior.env` に戻す。`Linger=yes` だったときは `disable-linger` しない。`enabled` だった unit は `disable` しない。確認前に `active` だった unit は `stop` しない（プロセスそのものは、確認のあいだに入れ替わっている。その旨を記録する）。
+確認前の `prior.env` に戻す。`Linger=yes` だったときは `disable-linger` しない。`is-enabled` が `disabled` か `not-found` のときだけ `disable` する。それ以外（`enabled`、`enabled-runtime`、`linked`、`alias` など）は `disable` せず、手で確かめるよう出す。確認前に `active` だった unit は `stop` しない（プロセスそのものは、確認のあいだに入れ替わっている。その旨を記録する）。
 
-このブロックは、退避ディレクトリが残っているあいだは herdr の設定を 1 回だけ戻す。2 回目は、退避が無いので設定ディレクトリを動かさない。unit のファイルは、退避したコピーを重ねて戻すか、確認前に無かったものだけ消す。
+このブロックは、herdr のプロセスが無いときだけ設定ディレクトリを動かす。プロセスがあれば動かさず、終了してから同じブロックをもう一度実行する。1 回目の戻しが途中で止まって `herdr.backup-toboe-verify` が残っているときは、2 回目にその旨を出し、`~/.config/herdr` が無ければ退避を戻す。unit のファイルは、退避したコピーを重ねて戻すか、確認前に無かったものだけ消す。
 
 ```sh
 STATE="${HOME}/.local/state/toboe-verify-run"
@@ -811,9 +815,18 @@ else
   if [ "${active_toboe}" != active ]; then systemctl --user stop toboe.service || true; else echo "toboe は確認前から active。stop しない"; fi
   if [ "${active_herdr}" != active ]; then systemctl --user stop toboe-herdr.service || true; else echo "herdr は確認前から active。stop しない"; fi
   if [ "${active_acp}" != active ]; then systemctl --user stop toboe-acp-host.service || true; else echo "acp は確認前から active。stop しない"; fi
-  if [ "${enabled_toboe}" != enabled ]; then systemctl --user disable toboe.service || true; else echo "toboe は確認前から enabled。disable しない"; fi
-  if [ "${enabled_herdr}" != enabled ]; then systemctl --user disable toboe-herdr.service || true; else echo "herdr は確認前から enabled。disable しない"; fi
-  if [ "${enabled_acp}" != enabled ]; then systemctl --user disable toboe-acp-host.service || true; else echo "acp は確認前から enabled。disable しない"; fi
+  case "${enabled_toboe}" in
+    disabled|not-found) systemctl --user disable toboe.service || true ;;
+    *) echo "toboe の is-enabled は確認前が ${enabled_toboe}。disable しない。手で確かめる" ;;
+  esac
+  case "${enabled_herdr}" in
+    disabled|not-found) systemctl --user disable toboe-herdr.service || true ;;
+    *) echo "herdr の is-enabled は確認前が ${enabled_herdr}。disable しない。手で確かめる" ;;
+  esac
+  case "${enabled_acp}" in
+    disabled|not-found) systemctl --user disable toboe-acp-host.service || true ;;
+    *) echo "acp の is-enabled は確認前が ${enabled_acp}。disable しない。手で確かめる" ;;
+  esac
   rm -f "${HOME}/.config/systemd/user/toboe-herdr.service.d/verify-exec.conf"
   if [ "${dropin_dir}" = absent ]; then
     rmdir "${HOME}/.config/systemd/user/toboe-herdr.service.d" 2>/dev/null || true
@@ -839,8 +852,22 @@ else
   else
     echo "Linger は確認前が ${linger}。disable-linger しない"
   fi
-  if [ -e "${HOME}/.config/herdr.verify-result" ]; then
-    echo "herdr.verify-result が既にある。設定ディレクトリは動かさない"
+  if pgrep -u "$USER" -x herdr >/dev/null 2>&1; then
+    echo "herdr が動いている。設定ディレクトリは動かさない"
+    echo "herdr を終了してから、このブロックをもう一度実行する"
+    pgrep -a -u "$USER" -x herdr || true
+  elif [ -e "${HOME}/.config/herdr.verify-result" ]; then
+    if [ -d "${HOME}/.config/herdr.backup-toboe-verify" ]; then
+      echo "退避がまだ戻っていない"
+      if [ ! -e "${HOME}/.config/herdr" ]; then
+        mv "${HOME}/.config/herdr.backup-toboe-verify" "${HOME}/.config/herdr"
+        echo "退避を ~/.config/herdr へ戻した"
+      else
+        echo "~/.config/herdr がある。退避は動かさない。手で確かめる"
+      fi
+    else
+      echo "herdr.verify-result が既にある。設定ディレクトリは動かさない"
+    fi
   elif [ "${herdr_config}" = present ] && [ -d "${HOME}/.config/herdr.backup-toboe-verify" ]; then
     mv "${HOME}/.config/herdr" "${HOME}/.config/herdr.verify-result"
     mv "${HOME}/.config/herdr.backup-toboe-verify" "${HOME}/.config/herdr"
@@ -872,6 +899,7 @@ fi
 |------|----------------|
 | `~/.config/herdr` | 確認前に有れば退避から戻す。無かった場合は、検証でできたものを `~/.config/herdr.verify-result` へ移し、元のパスには残さない |
 | `~/.config/herdr.verify-result` | 検証の `session.json`（`verify-25` と claude の再開情報）が入る。残す。消すなら中を見てから |
+| `~/.local/state/toboe` | 残す（検証の監査の記録が入る。確認前から使っていた DB と監査ログに混ざる） |
 | `~/.local/bin/herdr` | 作っていないので、触らない |
 | `~/.local/bin/toboe` | 確認前のファイルへ戻す。無かった場合は消す |
 | unit 3 つと `verify-exec.conf` | 確認前のファイルへ戻すか、無かったものは消す。drop-in ディレクトリも、確認前に無ければ消す |
@@ -879,10 +907,10 @@ fi
 | `~/.config/toboe/` の設定と TLS | 残す |
 | `~/src/toboe-verify-25` | 確認前に無かったときだけ消す |
 | `STATE` | 記録として残す。書き終えたら消してよい |
-| linger と enable | 確認前の値に戻す。`yes` / `enabled` だったものは無効にしない |
+| linger と enable | 確認前の値に戻す。`Linger=yes` は無効にしない。`disable` は確認前が `disabled` か `not-found` のときだけ |
 
 - [ ] 確認前の linger のままである（yes なら disable していない）
-- [ ] 確認前に enabled だった unit は disable していない。無かった unit は消した
+- [ ] `disable` は確認前が `disabled` か `not-found` の unit だけ。それ以外は手で確かめた。無かった unit ファイルは消した
 - [ ] `~/.config/herdr` が確認前の中身に戻った。無かった場合は、検証分を `herdr.verify-result` へ移した
 - [ ] `verify-25-pane` を消した。`~/.local/bin/herdr` は作っていない
 - 戻したあとの `loginctl show-user "$USER" -p Linger`:
