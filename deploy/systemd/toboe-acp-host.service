@@ -1,31 +1,29 @@
 [Unit]
 Description=toboe ACP host (keeps the ACP adapters of coding agents alive across toboe restarts)
 Documentation=https://github.com/kazto/toboe/blob/main/docs/deployment.md
-After=network.target
 
 [Service]
 Type=simple
-User=toboe-agent
-Group=toboe-agent
 UMask=0077
-WorkingDirectory=/var/lib/toboe-agent
-Environment=HOME=/var/lib/toboe-agent
-ExecStartPre=+/usr/bin/systemd-tmpfiles --create /usr/lib/tmpfiles.d/toboe.conf
+WorkingDirectory=%h
+RuntimeDirectory=toboe-acp
+RuntimeDirectoryMode=0700
 # 起動してよいアダプタは --allow で、絶対パスで列挙する（これ以外は、toboe からも起動できない）。
-# 使うアダプタに合わせて、drop-in（systemctl edit）で書き換える。
-ExecStart=/usr/bin/toboe acp-host --socket /run/toboe-acp/acp.sock --mode 660 --allow /usr/bin/gemini
-# ソケットは、setgid の /run/toboe-acp（グループ toboe）に作られるので、toboe が接続できる
+# 使うアダプタに合わせて、drop-in（systemctl --user edit）で書き換える。
+# acp-host が設定ファイルの [sandbox] を読んで bwrap で包む実装は #39 の後続作業で行うため、現時点では --config は渡さない。
+ExecStart=%h/.local/bin/toboe acp-host --socket %t/toboe-acp/acp.sock --mode 600 --allow /usr/bin/gemini
 Restart=on-failure
 RestartSec=2
 # toboe を再起動しても、ホストとアダプタは動き続ける（toboe.service からは、依存しない）
 KillMode=control-group
 
+# 入れ子の bwrap と両立する制限（RestrictSUIDSGID=yes は bwrap と衝突するため使わない）
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictSUIDSGID=yes
+PrivateUsers=yes
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

@@ -1,37 +1,31 @@
 [Unit]
 Description=herdr server for toboe (runs the coding agents)
 Documentation=https://github.com/kazto/toboe/blob/main/docs/deployment.md
-After=network.target
 
 [Service]
 Type=simple
-User=toboe-agent
-Group=toboe-agent
 # herdr が作る保存ファイル（session.json、スナップショット、ログ）を 0600 / 0700 にする
 UMask=0077
-WorkingDirectory=/var/lib/toboe-agent
-Environment=HOME=/var/lib/toboe-agent
+WorkingDirectory=%h
 # pane のシェル。toboe が組み立てる `exec <agent> ...` の引用規則は bash 前提
 Environment=SHELL=/bin/bash
-# ソケットは、toboe が通れる /run/toboe-herdr に置く（ホームは 0700 で通れない）
-Environment=HERDR_SOCKET_PATH=/run/toboe-herdr/herdr.sock
+RuntimeDirectory=toboe
+RuntimeDirectoryMode=0700
+Environment=HERDR_SOCKET_PATH=%t/toboe/herdr.sock
 
-# ディレクトリと権限を整える（root で実行）
-ExecStartPre=+/usr/bin/systemd-tmpfiles --create /usr/lib/tmpfiles.d/toboe.conf
-ExecStartPre=/usr/lib/toboe/toboe-check-perms herdr
-ExecStart=/usr/bin/herdr server
-# herdr は起動のたびにソケットを 0600 で作り直すので、毎回 toboe グループ・0660 にする（root で実行）
-ExecStartPost=+/usr/lib/toboe/toboe-herdr-socket-perms
+ExecStart=%h/.local/bin/herdr server
 Restart=on-failure
 RestartSec=2
 
-# 安全に付けられる最小限の制限。エージェントのサンドボックス化は別途（#12）
+# 入れ子の bwrap と両立する制限（RestrictSUIDSGID=yes は bwrap と衝突するため使わない）。
+# ProtectSystem=strict と ProtectHome= は付けない（エージェントが $HOME 配下のワークスペースに書き込むため。
+# ProtectSystem=full は /usr・/boot・/etc だけを読み取り専用にするので作業を壊さない）。
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictSUIDSGID=yes
+PrivateUsers=yes
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target
