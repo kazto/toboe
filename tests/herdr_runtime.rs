@@ -482,6 +482,7 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
     let none = BTreeMap::new();
     let pass = vec!["PASSME".to_string()];
     let ctx = toboe::runtime::sandbox::Ctx {
+        auto: Default::default(),
         runtime_dir: p.join("no-runtime"),
         home: p.join("home"),
         server_env: vec![

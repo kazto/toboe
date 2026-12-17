@@ -200,6 +200,24 @@ impl Runtime for Fake {
 
 use futures::StreamExt;
 
+/// 実在する TLS 鍵のファイル（エージェントから隠すものを、確かめるため）。テスト全体で 1 つ。
+fn tls_key_path() -> &'static std::path::Path {
+    static KEY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("apikey")
+            .tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+            .unwrap();
+        let p = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("server.key");
+        std::fs::write(&p, "key").unwrap();
+        // ディレクトリは、プロセスの終わりまで残す
+        std::mem::forget(dir);
+        p
+    })
+}
+
 fn config(extra: &str, claude_extra: &str) -> Config {
     let ws = std::env::temp_dir();
     Config::parse(&format!(
@@ -207,7 +225,7 @@ fn config(extra: &str, claude_extra: &str) -> Config {
 [server]
 listen = "100.64.0.10:8443"
 tls_cert = "/etc/toboe/server.crt"
-tls_key = "/etc/toboe/server.key"
+tls_key = "{tls_key}"
 client_ca = "/etc/toboe/ca.crt"
 [[clients]]
 name = "phone"
@@ -226,6 +244,7 @@ workspace_roots = ["{}"]
         ws.display(),
         ws.display(),
         claude_extra = claude_extra,
+        tls_key = tls_key_path().display(),
         // 既定は、空の [sandbox]（実際のホームを覆う）。テストが、自分の [sandbox] を足したときは、それを使う
         sandbox = if extra.contains("[sandbox]") {
             ""
@@ -2946,11 +2965,11 @@ async fn a_sandbox_that_cannot_hide_a_path_does_not_start_the_agent() {
 
 #[tokio::test]
 async fn profile_variables_reach_the_agent_and_secrets_stay_off_the_typed_line() {
-    // テストの実行中は、`CARGO_MANIFEST_DIR` が、環境にある（値は、秘密として扱う）
-    let secret = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    // テストの実行中は、`CARGO_PKG_VERSION` が、環境にある（値は、秘密として扱う）
+    let secret = std::env::var("CARGO_PKG_VERSION").unwrap();
     let a = app_with(
         "",
-        "env = { CLAUDE_CONFIG_DIR = \"/data/claude\" }\nenv_pass = [\"CARGO_MANIFEST_DIR\"]",
+        "env = { CLAUDE_CONFIG_DIR = \"/data/claude\" }\nenv_pass = [\"CARGO_PKG_VERSION\"]",
     );
     a.create().await;
     let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
@@ -2964,7 +2983,7 @@ async fn profile_variables_reach_the_agent_and_secrets_stay_off_the_typed_line()
     );
     // `env_pass` の値は、pane の環境で渡り、入力する行には、名前の参照だけが出る
     assert_eq!(
-        spec.env.get("CARGO_MANIFEST_DIR").map(String::as_str),
+        spec.env.get("CARGO_PKG_VERSION").map(String::as_str),
         Some(secret.as_str())
     );
     assert!(
@@ -2973,6 +2992,22 @@ async fn profile_variables_reach_the_agent_and_secrets_stay_off_the_typed_line()
         spec.args
     );
     assert!(spec.args.windows(3).any(|w| w[0] == "--setenv"
-        && w[1] == "CARGO_MANIFEST_DIR"
-        && w[2] == "\u{1}CARGO_MANIFEST_DIR"));
+        && w[1] == "CARGO_PKG_VERSION"
+        && w[2] == "\u{1}CARGO_PKG_VERSION"));
+}
+
+#[tokio::test]
+async fn files_listed_in_the_config_are_hidden_from_every_agent_automatically() {
+    let a = app("");
+    a.create().await;
+    let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
+    let key = tls_key_path().to_string_lossy().into_owned();
+    // `[sandbox]` に何も書かなくても、TLS の鍵は、ファイルごと隠れる
+    assert!(
+        spec.args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", "/dev/null", key.as_str()]),
+        "{:?}",
+        spec.args
+    );
 }
