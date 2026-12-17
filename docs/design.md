@@ -126,7 +126,8 @@ trait Runtime {
 - Tailscale または WireGuard のインターフェースのアドレスにだけ bind する
 - `0.0.0.0` / `::` への bind は設定で明示しない限り拒否する
 - インターネットに直接公開しない
-- 起動時に tailnet のアドレスがまだない場合に備え、systemd で `After=tailscaled.service` を指定し、bind に失敗したら一定時間リトライする
+- 起動時に tailnet のアドレスがまだない場合がある。`toboe.service` は user unit なので、system unit の `tailscaled.service` は見えない。`After=tailscaled.service` を書いても、user manager の中の同名 unit（無い）との順序になるだけで、system の tailscaled とは並ばない。依存は書かない
+- アドレスが無いあいだは、`src/bind.rs` が `server.bind_timeout_secs`（既定 60 秒）まで bind を再試行する。時間切れでプロセスが終わると、unit の `Restart=on-failure`（`RestartSec=2`）で起動し直す。1 回の試行が約 60 秒なので、既定の起動回数の上限（10 秒間に 5 回）には届きにくく、アドレスが付くまで繰り返す
 
 ### 5.2 認証（mTLS）
 

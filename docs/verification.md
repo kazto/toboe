@@ -1,85 +1,202 @@
 # 実機での確認
 
-[Issue #39](https://github.com/kazto/toboe/issues/39) の「実機での確認」と、[Issue #25](https://github.com/kazto/toboe/issues/25)（マシン再起動後の herdr の復元）の手順です。上から順に実行します。各手順のあとにあるチェックボックスへ、結果を書きます。
+[Issue #39](https://github.com/kazto/toboe/issues/39) の「実機での確認」と、[Issue #25](https://github.com/kazto/toboe/issues/25)（マシン再起動後の herdr の復元）の手順です。上から順に実行します。各手順のあとにある欄へ、結果を書きます。
 
-マシンの再起動と、実行者の systemd user unit を使います。root は要りません。設定の置き方の全体は [docs/deployment.md](deployment.md) にあります。ここには、確認に必要なコマンドと、成功と失敗の見分け方だけを書きます。
+マシンの再起動と、実行者の systemd user unit を使います。root は要りません。設定の置き方の全体は [docs/deployment.md](deployment.md) にあります。
+
+コードブロックに `exit` は無い。失敗のときは `echo` で「次の手順に進まない」と出す。その文が出たら、そこから先のブロックは実行しない。
+
+## この手順のあいだ、使えなくなるもの
+
+手順 0 から手順 14 の「戻す」まで、普段の herdr は動かさない。pane もエージェントも使えない。途中でマシンを 1 回再起動する。
+
+目安は 40 分から 90 分である。claude の起動、再起動、手順 13 で前後する。この時間は計測していない。
+
+herdr の pane の中から実行しない。手順 0 は、herdr が動いていると先へ進まない。動いたまま設定ディレクトリを動かすと、その pane ごと落ちる。
+
+戻すまで、ログイン時の自動起動などで `herdr` を上げない。検証用の `~/.config/herdr` を、もう一つのサーバが開く。
 
 ## この手順が触るもの
 
-- `~/.local/bin/toboe` と `~/.local/bin/herdr`（unit の `ExecStart=`）
-- `~/.config/systemd/user/` の `toboe.service`、`toboe-herdr.service`、`toboe-acp-host.service`
-- `~/.config/toboe/`（設定と TLS）
-- `~/.config/herdr/`（herdr の設定と `session.json`。unit はここを分けない）
+- `~/.local/bin/toboe`（unit の `ExecStart=`）。あったファイルは手順 0 で退避し、手順 14 で戻す。`~/.local/bin/herdr` は作らない
+- `~/.config/systemd/user/` の 3 つの unit と、`toboe-herdr.service.d/verify-exec.conf`（herdr の実体パスを `ExecStart=` にする）
+- `~/.config/toboe/`。手順が足すファイルは `verify-25-pane` だけである。設定と TLS は残す
+- `~/.config/herdr/`。unit は `HERDR_SOCKET_PATH` だけを分け、設定ディレクトリは分けない
 - `$XDG_RUNTIME_DIR/toboe/herdr.sock` と `$XDG_RUNTIME_DIR/toboe-acp/acp.sock`
-- 手順 8 の `exec claude` は、pane のシェルで動く。unit は `bwrap` を掛けないので、実行者の `~/.claude` を使う。toboe 経由の起動（専用の `CLAUDE_CONFIG_DIR`）とは別である
-
-普段の herdr が動いているアカウントでは、手順 0 を飛ばさないこと。
+- 記録は `~/.local/state/toboe-verify-run/prior.env`
+- 手順 9 の `exec claude` は pane のシェルで動く。unit は `bwrap` を掛けないので、実行者の `~/.claude` を使う。toboe 経由の起動（専用の `CLAUDE_CONFIG_DIR`）とは別である
 
 ## 手順書を書くときに見たもの
 
-起動、`systemctl --user`、`loginctl`、マシンの再起動は、この文書を書くときには行っていません。次だけを、ファイルとマニュアルから確かめています。
+起動、`systemctl --user`、`loginctl`、herdr の起動、マシンの再起動は、この文書を書くときには行っていません。
 
-- unit は `deploy/systemd/`。`toboe.service` は `After=toboe-herdr.service` と `Requires=toboe-herdr.service` だけを持つ。`tailscaled.service` への `After=` / `Wants=` / `Requires=` は無い。設計 5.1 の「`After=tailscaled.service` を指定する」は、unit には入っていない
-- `Requires=` は、相手を明示的に stop / restart すると、こちらも stop / restart される（`systemd.unit(5)`）。`docs/deployment.md` の「herdr を再起動すると、toboe も再起動される」と一致する。`toboe-acp-host.service` は、どちらにも依存しない
-- bind の再試行は `src/bind.rs`。一時的な失敗（アドレスがまだ無い、ポートが使用中）だけを、`server.bind_timeout_secs`（既定 60 秒）のあいだ、1 秒ごとに繰り返す。ログは `cannot bind yet; retrying`（1 回目と、以降 10 回ごと）、成功が 2 回目以降なら `bound after retrying`、待ち受け開始は `listening (mTLS required)`。時間切れは `cannot bind <addr>:` で起動に失敗する
-- herdr への接続ログは `connected to herdr`（`src/server.rs`）。ソケットがまだ無いときは `herdr is not reachable yet; will retry on each request`。`protocol` が 22 でなければ `herdr is not usable: unsupported runtime protocol`（`src/runtime/herdr.rs` の `SUPPORTED_PROTOCOL`）
-- ソケットの検査に失敗したときは、標準エラーに `toboe: refusing to start: file permissions are too loose` と、`has mode ...; group and other must have no permissions`（`src/perms.rs`、`src/main.rs`）
-- ACP の unit は `--mode 600`。`src/main.rs` はこれを 8 進で読むので、権限は `0600`。`--mode` を付けないときの既定は `660` だが、unit は `600` を渡す
-- herdr 0.9.5（このマシンの `/usr/bin/herdr`）の `herdr api schema` は protocol 22。`pane.list` の結果は `type = pane_list` で、各 pane に `label`、`agent`、`agent_status`、`restore_error` がある。`workspace.create` の結果は `type = workspace_created` で、`root_pane.pane_id` を持つ。`herdr pane list` の表の列名は、サーバを起動していないので未確認
-- `resume_agents_on_restore` の既定は有効（`herdr --default-config` の `[session]` が、コメントで `true`）。unit は `HERDR_CONFIG_PATH` を設定しない。`herdr --help` は、設定の既定を `~/.config/herdr/config.toml`、上書きを `HERDR_CONFIG_PATH` と表示する
-- `session.json` というファイル名は herdr 0.9.5 のバイナリにある。配置は、既定のレイアウトでは設定ディレクトリ（`docs/herdr-api-notes.md` の 8 章）。`HERDR_SOCKET_PATH` だけを変えたときの絶対パスは、起動して確かめていない
-- unit の構文は、実行ファイルのパスだけを一時ディレクトリの `/bin/true` に差し替えた複製で `systemd-analyze verify` し、終了コード 0（systemd 262）。利用者の `~/.local/bin` は使っていない
+- unit は `deploy/systemd/`。`toboe.service` は `After=toboe-herdr.service` と `Requires=toboe-herdr.service` を持つ。`tailscaled.service` は無い。user unit からは system の `tailscaled.service` が見えないので、依存は書かない（設計 5.1）。アドレスが遅いときは `src/bind.rs` の再試行と、unit の `Restart=on-failure` で待つ
+- `Requires=` は、相手を明示的に stop / restart したときだけ、こちらも stop / restart する（`systemd.unit(5)`）。相手が自分で落ちたときは伝播しない。herdr を `KILL` したあとに toboe が動き続けるのは、こちらの経路である。`toboe-acp-host.service` は、どちらにも依存しない
+- `Type=simple` なので、プロセスがいるあいだ `is-active` は `active` である。bind の再試行中も、`protocol` 不一致で落ちる直前も `active` である。落ちたあとは `Restart=on-failure` と `RestartSec=2` で上がり直す。bind の 1 回は約 60 秒なので、既定の起動回数の上限（10 秒間に 5 回）には届きにくく、`failed` のままにはなりにくい。判定は `NRestarts` と journal で行う
+- bind のログは `cannot bind yet; retrying`（1 回目と、以降 10 回ごと）、2 回目以降の成功は `bound after retrying`、待ち受け開始は `listening (mTLS required)`。時間切れのエラーは `cannot bind <addr>:`（`src/bind.rs`、`src/server.rs`）
+- herdr への起動時ログは `connected to herdr`。ソケットがまだ無いときは `herdr is not reachable yet; will retry on each request`。購読が切れたあとの再接続（`subscribe_loop`）にログは無い。待ちは 200 ミリ秒から始まり、倍々で最大 5 秒である。要求ごとの接続は、そのつどソケットを開く
+- `protocol` が 22 でなければ `herdr is not usable: unsupported runtime protocol`（`SUPPORTED_PROTOCOL`）
+- ソケットの検査は、ファイルが無いときは何もしない（`src/perms.rs`）。あるのに group / other が読めるときは `has mode ...; group and other must have no permissions` と `toboe: refusing to start: file permissions are too loose`
+- ACP の `--mode 600` は 8 進なので `0600`。`--mode` を付けない既定は `660`。unit は `600` を渡す
+- herdr 0.9.5 の schema（protocol 22）では、`pane.list` の各 pane に `label`、`agent`、`agent_status`、`restore_error`、`agent_session` がある。`agent_session` は null か、`source`、`agent`、`kind`（`id` または `path`）、`value` である。`herdr pane list` の表の列名は未確認
+- `resume_agents_on_restore` の既定は有効（`herdr --default-config` のコメントが `true`）。unit は `HERDR_CONFIG_PATH` を設定しない。設定の既定は `~/.config/herdr/config.toml`
+- 名前付きセッションのソケットは `~/.config/herdr/sessions/<name>/herdr.sock`（`docs/herdr-api-notes.md` の 2 章）
+- `session.json` の絶対パスは、`HERDR_SOCKET_PATH` だけを変えた場合は未確認。既定のレイアウトでは設定ディレクトリ（調査メモ 8 章）
+- toboe が再起動をまたいで pane を `lost` にする条件は、`agent` が無い、または `restore_error` があることである（`src/sessions.rs`）。`label` が空かどうかでは見ない
+- `GET /v1/sessions`（`toboe ctl ls`）は herdr の一覧を取る。セッションが無くても、herdr が答えれば成功する
+- unit の構文は、実行ファイルのパスだけを一時ディレクトリの `/bin/true` に差し替えた複製で `systemd-analyze verify` し、終了コード 0（systemd 262）
 
-## 0. 普段の herdr を避ける
-
-`toboe-herdr.service` は `HERDR_SOCKET_PATH=%t/toboe/herdr.sock` だけを分ける。設定ディレクトリは分けない。そのまま起動すると、`~/.config/herdr/session.json` を読み、普段の pane を復元する。
+以降のブロックでは、次を先に代入する。
 
 ```sh
-# 既定のソケットが残っているあいだは、ディレクトリを動かさない
-if [ -S "${HOME}/.config/herdr/herdr.sock" ]; then
-  echo "既定の herdr ソケットがある。その herdr を自分で終了してから、やり直す"
-  exit 1
+STATE="${HOME}/.local/state/toboe-verify-run"
+```
+
+## 0. 確かめてから、退避する
+
+unit はまだ起動しない。条件が全部揃ったときだけ、設定ディレクトリを退避する。2 回実行しても、退避先がある場合は動かさない。
+
+見るもの:
+
+- herdr のプロセスが無い（`pgrep -u "$USER" -x herdr`）
+- `~/.config/herdr` 以下の `herdr.sock` が無い。名前付きセッション（`sessions/<name>/herdr.sock`）も含む
+- `~/.config/herdr.backup-toboe-verify` と `~/.config/herdr.verify-result` が無い
+- `STATE` が無い
+- `Linger=` が `yes` か `no` である
+
+```sh
+STATE="${HOME}/.local/state/toboe-verify-run"
+ok=1
+linger=$(loginctl show-user "$USER" -p Linger | sed 's/^Linger=//')
+case "${linger}" in
+  yes|no) ;;
+  *)
+    echo "Linger が yes でも no でもない（${linger}）。次の手順に進まない"
+    ok=0
+    ;;
+esac
+if [ -e "${STATE}" ]; then
+  echo "記録ディレクトリがある。手順 14 を終えてからやり直す。次の手順に進まない"
+  ok=0
+fi
+if [ -e "${HOME}/.config/herdr.backup-toboe-verify" ] || [ -e "${HOME}/.config/herdr.verify-result" ]; then
+  echo "退避先が既にある。残すなら別名へ移してからやり直す。次の手順に進まない"
+  ok=0
+fi
+if pgrep -u "$USER" -x herdr >/dev/null 2>&1; then
+  echo "herdr のプロセスがある。自分で終了してからやり直す。次の手順に進まない"
+  pgrep -a -u "$USER" -x herdr
+  ok=0
 fi
 if [ -d "${HOME}/.config/herdr" ]; then
-  mv "${HOME}/.config/herdr" "${HOME}/.config/herdr.backup-toboe-verify"
+  socks=$(find "${HOME}/.config/herdr" -name herdr.sock -type s -print)
+  if [ -n "${socks}" ]; then
+    echo "herdr のソケットがある（名前付きセッションを含む）。次の手順に進まない"
+    printf '%s\n' "${socks}"
+    ok=0
+  fi
+fi
+herdr_bin=$(command -v herdr || true)
+if [ -z "${herdr_bin}" ] || [ ! -x "${herdr_bin}" ]; then
+  echo "herdr が PATH に無い。次の手順に進まない"
+  ok=0
+fi
+case "${herdr_bin}" in
+  *\ *)
+    echo "herdr のパスに空白がある。次の手順に進まない"
+    ok=0
+    ;;
+esac
+if [ -f "${HOME}/.config/systemd/user/toboe-herdr.service.d/verify-exec.conf" ]; then
+  echo "verify-exec.conf が既にある。次の手順に進まない"
+  ok=0
+fi
+if [ "${ok}" != 1 ]; then
+  echo "ここで止める。退避はしていない"
+else
+  mkdir -p -m 700 "${STATE}"
+  enabled_toboe=$(systemctl --user is-enabled toboe.service 2>&1 || true)
+  enabled_herdr=$(systemctl --user is-enabled toboe-herdr.service 2>&1 || true)
+  enabled_acp=$(systemctl --user is-enabled toboe-acp-host.service 2>&1 || true)
+  active_toboe=$(systemctl --user is-active toboe.service 2>&1 || true)
+  active_herdr=$(systemctl --user is-active toboe-herdr.service 2>&1 || true)
+  active_acp=$(systemctl --user is-active toboe-acp-host.service 2>&1 || true)
+  if [ -d "${HOME}/.config/herdr" ]; then herdr_config=present; else herdr_config=absent; fi
+  if [ -e "${HOME}/.local/bin/toboe" ]; then toboe_bin=present; else toboe_bin=absent; fi
+  if [ -f "${HOME}/.config/systemd/user/toboe.service" ]; then unit_toboe=present; else unit_toboe=absent; fi
+  if [ -f "${HOME}/.config/systemd/user/toboe-herdr.service" ]; then unit_herdr=present; else unit_herdr=absent; fi
+  if [ -f "${HOME}/.config/systemd/user/toboe-acp-host.service" ]; then unit_acp=present; else unit_acp=absent; fi
+  if [ -d "${HOME}/.config/toboe" ]; then config_dir=present; else config_dir=absent; fi
+  if [ -e "${HOME}/src/toboe-verify-25" ]; then verify_cwd=present; else verify_cwd=absent; fi
+  if [ -d "${HOME}/.config/systemd/user/toboe-herdr.service.d" ]; then dropin_dir=present; else dropin_dir=absent; fi
+  {
+    printf 'linger=%q\n' "${linger}"
+    printf 'enabled_toboe=%q\n' "${enabled_toboe}"
+    printf 'enabled_herdr=%q\n' "${enabled_herdr}"
+    printf 'enabled_acp=%q\n' "${enabled_acp}"
+    printf 'active_toboe=%q\n' "${active_toboe}"
+    printf 'active_herdr=%q\n' "${active_herdr}"
+    printf 'active_acp=%q\n' "${active_acp}"
+    printf 'herdr_bin=%q\n' "${herdr_bin}"
+    printf 'herdr_config=%q\n' "${herdr_config}"
+    printf 'toboe_bin=%q\n' "${toboe_bin}"
+    printf 'unit_toboe=%q\n' "${unit_toboe}"
+    printf 'unit_herdr=%q\n' "${unit_herdr}"
+    printf 'unit_acp=%q\n' "${unit_acp}"
+    printf 'config_dir=%q\n' "${config_dir}"
+    printf 'verify_cwd=%q\n' "${verify_cwd}"
+    printf 'dropin_dir=%q\n' "${dropin_dir}"
+  } > "${STATE}/prior.env"
+  if [ "${toboe_bin}" = present ]; then
+    cp -a "${HOME}/.local/bin/toboe" "${STATE}/toboe.bin"
+  fi
+  mkdir -p "${STATE}/units"
+  if [ "${unit_toboe}" = present ]; then cp -a "${HOME}/.config/systemd/user/toboe.service" "${STATE}/units/"; fi
+  if [ "${unit_herdr}" = present ]; then cp -a "${HOME}/.config/systemd/user/toboe-herdr.service" "${STATE}/units/"; fi
+  if [ "${unit_acp}" = present ]; then cp -a "${HOME}/.config/systemd/user/toboe-acp-host.service" "${STATE}/units/"; fi
+  if [ "${herdr_config}" = present ]; then
+    mv "${HOME}/.config/herdr" "${HOME}/.config/herdr.backup-toboe-verify"
+  fi
   mkdir -p -m 700 "${HOME}/.config/herdr"
+  echo "記録した。Linger=${linger} herdr=${herdr_bin} herdr_config=${herdr_config}"
+  echo "手順 1 へ進んでよい"
 fi
 ```
 
-普段の herdr を止めるコマンドは、ここに書かない。`herdr server stop` は、既定のソケットのサーバを止める。
-
-終わったあとの戻し方は、手順 11。
-
-- [ ] 既定のソケットが無いことを確かめた
-- [ ] `~/.config/herdr` を退避した（無かった場合はその旨）
-- 退避先のパス:
+- [ ] herdr のプロセスとソケット（名前付きを含む）が無かった
+- [ ] 退避先と `STATE` が無く、この実行で初めて作った
+- [ ] `prior.env` の `linger` が、確認前の `Linger=` と一致する
+- linger:
+- herdr_bin:
+- herdr_config（present / absent）:
 
 ## 1. 前提
 
-リポジトリのルートで、バイナリを作る。cargo は `mise exec rust@stable --` 経由で動かす（[docs/development.md](development.md)）。
+リポジトリのルートで toboe を作る。cargo は `mise exec rust@stable --` 経由である（[docs/development.md](development.md)）。herdr はコピーしない。unit の `ExecStart=` は、手順 0 で記録したパスへ drop-in で差し替える。`~/.local/bin` が PATH の前でも、普段の `herdr` コマンドは変わらない。
 
 ```sh
-mise exec rust@stable -- cargo build --release
-install -m 755 target/release/toboe "${HOME}/.local/bin/toboe"
-# unit の ExecStart は ~/.local/bin/herdr。別のパスにあるときだけコピーする
-command -v herdr
-herdr --version
-if [ "$(command -v herdr)" != "${HOME}/.local/bin/herdr" ]; then
-  install -m 755 "$(command -v herdr)" "${HOME}/.local/bin/herdr"
+STATE="${HOME}/.local/state/toboe-verify-run"
+if [ ! -f "${STATE}/prior.env" ]; then
+  echo "手順 0 の記録が無い。次の手順に進まない"
+else
+  . "${STATE}/prior.env"
+  mise exec rust@stable -- cargo build --release
+  install -m 755 target/release/toboe "${HOME}/.local/bin/toboe"
+  mkdir -p -m 700 "${HOME}/.config/toboe" "${HOME}/.config/systemd/user/toboe-herdr.service.d"
+  cat > "${HOME}/.config/systemd/user/toboe-herdr.service.d/verify-exec.conf" << EOF
+[Service]
+ExecStart=
+ExecStart=${herdr_bin} server
+EOF
+  install -Dm644 deploy/systemd/toboe.service          "${HOME}/.config/systemd/user/toboe.service"
+  install -Dm644 deploy/systemd/toboe-herdr.service    "${HOME}/.config/systemd/user/toboe-herdr.service"
+  install -Dm644 deploy/systemd/toboe-acp-host.service "${HOME}/.config/systemd/user/toboe-acp-host.service"
+  systemctl --user daemon-reload
+  echo "drop-in の ExecStart は ${herdr_bin} server"
 fi
 ```
 
-unit を置く（[docs/deployment.md](deployment.md) と同じ）。
-
-```sh
-mkdir -p -m 700 "${HOME}/.config/toboe"
-install -Dm644 deploy/systemd/toboe.service          "${HOME}/.config/systemd/user/toboe.service"
-install -Dm644 deploy/systemd/toboe-herdr.service    "${HOME}/.config/systemd/user/toboe-herdr.service"
-install -Dm644 deploy/systemd/toboe-acp-host.service "${HOME}/.config/systemd/user/toboe-acp-host.service"
-systemctl --user daemon-reload
-```
-
-設定と鍵は `0600`、ディレクトリは `0700`。中身は `docs/deployment.md` の例に従い、次のパスだけ unit に合わせる。
+設定と鍵は `0600`、ディレクトリは `0700`。中身は `docs/deployment.md` の例に従い、次だけ unit に合わせる。
 
 | 設定 | 値 |
 |------|----|
@@ -88,16 +205,16 @@ systemctl --user daemon-reload
 | `[sandbox]` | 必須。無いと設定を読めない |
 | `sessions.db_path` / `audit.dir` | 省略すると `~/.local/state/toboe/`（`$XDG_STATE_HOME` が空でないときはその下） |
 
-`StateDirectory=toboe` は、user manager の状態ディレクトリ（既定は `~/.local/state/toboe`）を `0700` で作る。unit の `ReadWritePaths=` は `%h/.local/state/toboe` 固定である。user manager の `XDG_STATE_HOME` が `~/.local/state` と違うと、書き込みに失敗しうる。そのときは journal に `cannot open the session database` が出る。
+`StateDirectory=toboe` は、user manager の状態ディレクトリ（既定は `~/.local/state/toboe`）を `0700` で作る。unit の `ReadWritePaths=` は `%h/.local/state/toboe` 固定である。user manager の `XDG_STATE_HOME` がこれと違うと、書き込みに失敗しうる。journal は `cannot open the session database`。
 
-`bwrap` が PATH にあり、`bwrap --ro-bind / / true` が成功すること。失敗すると `--check-config` が `toboe: refusing to start: the sandbox does not work here:` で終わる。
+`bwrap` が PATH にあり、`bwrap --ro-bind / / true` が成功すること。失敗すると手順 2 が `toboe: refusing to start: the sandbox does not work here:` で終わる。
 
-linger は、手順 9 で有効にする。ここではまだ実行しない。
+`enable` と `enable-linger` は手順 10 で、確認前の値を見てから行う。
 
-- [ ] `~/.local/bin/toboe` と `~/.local/bin/herdr` がある
-- [ ] unit を 3 つ置き、`daemon-reload` した
+- [ ] `~/.local/bin/toboe` を置いた（元のファイルは `STATE/toboe.bin` にあるか、無かった）
+- [ ] `~/.local/bin/herdr` は作っていない
+- [ ] drop-in の `ExecStart=` が、記録した `herdr_bin` である
 - [ ] 設定の `runtime.herdr.socket` が `$XDG_RUNTIME_DIR/toboe/herdr.sock` と一致する
-- herdr のバージョン:
 - `server.listen`:
 
 ## 2. 起動前の検査
@@ -105,7 +222,11 @@ linger は、手順 9 で有効にする。ここではまだ実行しない。
 systemd は起動しない。
 
 ```sh
-"${HOME}/.local/bin/toboe" --config "${HOME}/.config/toboe/config.toml" --check-config
+if [ ! -x "${HOME}/.local/bin/toboe" ]; then
+  echo "toboe が無い。次の手順に進まない"
+else
+  "${HOME}/.local/bin/toboe" --config "${HOME}/.config/toboe/config.toml" --check-config
+fi
 ```
 
 成功すると、標準出力の最後が次の形になる。`N` と `M` は 1 以上。
@@ -116,24 +237,35 @@ ok: N clients, M profiles
 
 失敗したとき:
 
-- 権限: `toboe: refusing to start: file permissions are too loose` と、その上の `toboe: ... has mode ...`
-- herdr の `pane_history = true`: `herdr config: ... pane_history = true writes screen contents to disk`。読むファイルは `$XDG_CONFIG_HOME/herdr/config.toml`、無指定なら `~/.config/herdr/config.toml`（`HERDR_CONFIG_PATH` は見ない。`src/perms.rs`）
+- 権限: `toboe: refusing to start: file permissions are too loose`
+- herdr の `pane_history = true`: `pane_history = true writes screen contents to disk`。読むファイルは `$XDG_CONFIG_HOME/herdr/config.toml`、無指定なら `~/.config/herdr/config.toml`（`HERDR_CONFIG_PATH` は見ない）
 - sandbox: `the sandbox does not work here`
+
+`ok:` が出なければ、次の手順に進まない。
 
 - [ ] `ok: N clients, M profiles` が出た
 - 出た行:
-- 失敗したときに見た出力:
 
 ## 3. 三つの unit を起動する
 
 ```sh
 systemctl --user start toboe-herdr.service toboe.service toboe-acp-host.service
+sleep 5
 systemctl --user is-active toboe-herdr.service toboe.service toboe-acp-host.service
+systemctl --user show -p NRestarts -p ActiveState -p MainPID toboe.service
 ```
 
-成功は、3 行とも `active`。`is-active` の終了コードは 0。
+`is-active` が `active` でも、それだけでは成功にしない。`Type=simple` のため、bind の再試行中も `active` である。成功は、次の三つが揃うことである。
 
-ソケットとディレクトリ:
+- 3 つの unit が `active`
+- toboe の `NRestarts=0` かつ `ActiveState=active`
+- journal に `listening (mTLS required)` と `acp host listening` がある
+
+`listening` が無く、`cannot bind yet; retrying` があるときは、`bind_timeout_secs`（既定 60 秒）まで待って、`show` と journal をもう一度取る。待ちのあと `NRestarts=0` で `listening` があれば成功である。`NRestarts` が増えていたら、次の手順に進まない。
+
+`protocol` の不一致は、`is-active` では分からない。journal の `herdr is not usable: unsupported runtime protocol` と、`NRestarts` の増加で見る。
+
+ソケット:
 
 ```sh
 stat -c '%a %U %n' \
@@ -141,24 +273,14 @@ stat -c '%a %U %n' \
   "${XDG_RUNTIME_DIR}/toboe/herdr.sock" \
   "${XDG_RUNTIME_DIR}/toboe-acp" \
   "${XDG_RUNTIME_DIR}/toboe-acp/acp.sock"
-```
-
-成功は、ディレクトリが `700`、ソケットが `600`、所有者が自分。herdr のソケットを `0600` にするのは herdr 自身（調査メモ 12.7）。ディレクトリの `0700` は unit の `RuntimeDirectoryMode=0700`。ACP の `0600` は `--mode 600`。
-
-journal:
-
-```sh
 journalctl --user -u toboe.service -u toboe-herdr.service -u toboe-acp-host.service -b --no-pager
 ```
 
-`toboe.service` に、次の文言がある。
+ディレクトリは `700`、ソケットは `600`、所有者は自分。herdr の `0600` は herdr 自身が付ける（調査メモ 12.7）。ディレクトリの `0700` は `RuntimeDirectoryMode=0700`。ACP の `0600` は `--mode 600`。
 
-- `listening (mTLS required)`
-- `connected to herdr`
+`connected to herdr` が無く、`herdr is not reachable yet; will retry on each request` があることがある。`After=` はプロセスの起動までで、ソケットの作成完了は待たない。この warn のあと `NRestarts=0` で `ActiveState=active` なら、起動の失敗にはしない。接続の確認は手順 7 の API で行う。購読の再接続にログは無い。
 
-`toboe-acp-host.service` に `acp host listening` がある。`--allow` の既定は `/usr/bin/gemini`。ファイルが無くても、host の起動そのものは拒否しない（起動を拒否するのは、あとから許可外のコマンドを頼まれたとき。ログは `refused to start a command that is not allowed`）。
-
-`After=` はプロセスの起動順だけで、ソケットの作成完了は待たない。先に `herdr is not reachable yet; will retry on each request` が出て、`connected to herdr` が無いことがある。そのあとの API 呼び出しで接続する実装で、接続できたことを示す 2 回目のログは無い。この行が出て `active` のままなら、失敗にはしない。`protocol` 不一致のときは `active` にならない。
+`--allow` の既定は `/usr/bin/gemini`。ファイルが無くても host の起動は拒否しない。拒否のログ `refused to start a command that is not allowed` は、許可外の起動を頼んだときだけ出る。
 
 失敗したとき:
 
@@ -167,15 +289,15 @@ systemctl --user status toboe.service toboe-herdr.service toboe-acp-host.service
 journalctl --user -u toboe.service -u toboe-herdr.service -u toboe-acp-host.service -b --no-pager
 ```
 
-- `ExecStartPre` の失敗は、手順 2 と同じ `refusing to start` が `toboe.service` の journal に出る
-- bind できない: `cannot bind yet; retrying` のあと、約 60 秒で `cannot bind <addr>:`。アドレスが tailnet に付いているかを、設定の `server.listen` と `ip -4 addr` で比べる
-- herdr が落ちている: `toboe-herdr.service` の journal と、`~/.config/herdr/herdr-server.log`（`herdr --help` が表示するログの場所）
+- `ExecStartPre` の失敗は `refusing to start`
+- bind の時間切れは `cannot bind <addr>:`。そのあと `Restart=on-failure` で上がり直すので、`failed` のままとは限らない。`NRestarts` と、このエラー行で見る
+- herdr が落ちているときは `toboe-herdr.service` の journal と `~/.config/herdr/herdr-server.log`
 
-- [ ] 3 つとも `active`
+- [ ] 3 つとも `active` で、toboe の `NRestarts=0`
 - [ ] ソケットが `600`、ディレクトリが `700`
-- [ ] journal に `listening (mTLS required)` と `acp host listening` がある
-- `connected to herdr` の有無（無い場合は、その前の warn の有無）:
-- `stat` の出力:
+- [ ] `listening (mTLS required)` と `acp host listening` がある
+- `connected to herdr` または warn の、どちらだったか:
+- `show` と `stat` の出力:
 
 ## 4. 三つの unit を止める
 
@@ -184,120 +306,195 @@ systemctl --user stop toboe.service toboe-herdr.service toboe-acp-host.service
 systemctl --user is-active toboe.service toboe-herdr.service toboe-acp-host.service || true
 ```
 
-成功は、3 行とも `inactive`。`is-active` は、active 以外だと終了コードが 0 以外になる。`inactive` と表示されていれば、その終了コードは失敗ではない。`failed` なら手順 3 の journal を見る。
+成功は、3 行とも `inactive`。`is-active` は active 以外だと終了コードが 0 以外になる。`inactive` と出ていれば、その終了コードは失敗ではない。`failed` なら手順 3 の journal を見る。
 
-ソケットのファイルは、プロセスが消えると消える（残っていたら、パスと `stat` を記録する）。
+ソケットが残っていたら、パスと `stat` を記録する。
 
 - [ ] 3 つとも `inactive`
 - 表示:
 
 ## 5. もう一度起動する
 
-手順 6 以降は、動いている状態で行う。
+手順 6 以降は、動いている状態で行う。成功の条件は手順 3 と同じである（`active`、`NRestarts=0`、`listening`、ソケット `600`）。
 
 ```sh
 systemctl --user start toboe-herdr.service toboe.service toboe-acp-host.service
+sleep 5
 systemctl --user is-active toboe-herdr.service toboe.service toboe-acp-host.service
+systemctl --user show -p NRestarts -p ActiveState -p MainPID toboe.service
 ```
 
-成功は、手順 3 と同じ（3 行 `active`、ソケット `600`）。
+`listening` が遅れるときは、手順 3 と同じく `bind_timeout_secs` まで待つ。`NRestarts` が増えていたら、次の手順に進まない。
 
-- [ ] 再び 3 つとも `active`
+- [ ] 再び、`NRestarts=0` で `listening` がある
+- `show` の出力:
 
-## 6. herdr を再起動する（ソケットの権限と、toboe の再接続）
+## 6. herdr を明示的に再起動する（ソケットの権限）
 
-再起動の前に、ソケットのモードを記録する。
+これは `Requires=` の確認である。herdr の restart で toboe も起動し直す。クラッシュ後に toboe が繋ぎ直す経路は、手順 7 で見る。
 
 ```sh
 stat -c '%a %n' "${XDG_RUNTIME_DIR}/toboe/herdr.sock"
 systemctl --user restart toboe-herdr.service
+sleep 5
 systemctl --user is-active toboe-herdr.service toboe.service toboe-acp-host.service
-stat -c '%a %U %n' \
-  "${XDG_RUNTIME_DIR}/toboe" \
-  "${XDG_RUNTIME_DIR}/toboe/herdr.sock"
+systemctl --user show -p NRestarts -p ActiveState -p MainPID toboe.service
+if [ ! -S "${XDG_RUNTIME_DIR}/toboe/herdr.sock" ]; then
+  echo "ソケットがまだ無い。次の手順に進まない"
+else
+  stat -c '%a %U %n' \
+    "${XDG_RUNTIME_DIR}/toboe" \
+    "${XDG_RUNTIME_DIR}/toboe/herdr.sock"
+fi
+journalctl --user -u toboe.service -b --no-pager
 ```
 
 成功:
 
-- `toboe-herdr.service` と `toboe.service` が `active`。`Requires=` により、herdr の restart で toboe も restart される
-- `toboe-acp-host.service` は `active` のまま（依存が無い。unit のコメントどおり、toboe の再起動では host を止めていない）
-- 再起動後のソケットが `600`、ディレクトリが `700`。調査メモ 12.7 では、再起動でソケットが `0600` に戻る
+- herdr と toboe が `active`。toboe の `NRestarts=0` かつ `ActiveState=active`。明示の restart でカウンタは 0 に戻る。そのあと増えていたら、次の手順に進まない
+- `toboe-acp-host.service` は `active` のまま（依存が無い）
+- ソケットが `600`、ディレクトリが `700`。権限の判定は、この `stat` で行う。ソケットがまだ無いときに `ExecStartPre` の検査は何もしないので、journal に拒否が無くても `600` とは限らない
+- journal は、`connected to herdr` があるか、`herdr is not reachable yet; will retry on each request` のあとに `NRestarts=0` で `active` のままか、のどちらか。`received SIGTERM` は、止めた側のログである
 
-journal:
+- [ ] herdr と toboe が `active`、ACP host も `active`、toboe の `NRestarts=0`
+- [ ] `stat` で `herdr.sock` が `600`
+- `connected to herdr` または warn の、どちらだったか:
+- `stat` の出力:
+
+## 7. herdr を KILL する（toboe の再接続）
+
+herdr が自分で落ち、`Restart=on-failure` で上がる経路である。明示の restart ではないので、toboe は止まらない。購読ループに再接続のログは無い。判定は、toboe の `MainPID` が変わらないことと、`toboe ctl ls` が herdr の答えを受け取ることである。
+
+先に PID と `NRestarts` を記録する。
 
 ```sh
-journalctl --user -u toboe.service -b --no-pager
+echo "toboe MainPID $(systemctl --user show -p MainPID --value toboe.service)"
+echo "toboe NRestarts $(systemctl --user show -p NRestarts --value toboe.service)"
+echo "herdr NRestarts $(systemctl --user show -p NRestarts --value toboe-herdr.service)"
+systemctl --user kill -s KILL toboe-herdr.service
+sleep 2
+if [ "$(systemctl --user is-active toboe-herdr.service)" != active ]; then
+  sleep 3
+fi
+systemctl --user is-active toboe-herdr.service toboe.service toboe-acp-host.service
+echo "toboe MainPID $(systemctl --user show -p MainPID --value toboe.service)"
+echo "toboe NRestarts $(systemctl --user show -p NRestarts --value toboe.service)"
+echo "herdr NRestarts $(systemctl --user show -p NRestarts --value toboe-herdr.service)"
 ```
 
-新しい方の起動に、`listening (mTLS required)` と `connected to herdr` がある。`received SIGTERM` は、再起動で止めた側のログ（`src/server.rs`）。
+`--value` が使えない systemd では、`-p MainPID` の `MainPID=` の右の数を比べる。
 
-権限が `0600` でないと、次の起動の `ExecStartPre` が拒否する。journal に `refusing to start: file permissions are too loose` と `runtime.herdr.socket: ... has mode` が出て、`toboe.service` は `active` にならない。
+成功:
 
-- [ ] herdr と toboe が `active`、ACP host も `active`
-- [ ] 再起動後の `herdr.sock` が `600`
-- [ ] 再起動後の journal に `connected to herdr` がある
-- `stat` の出力:
-- `connected to herdr` の行:
+- herdr が再び `active`。なっていなければ、次のコマンドに進まない
+- toboe の `MainPID` が、KILL の前と同じで、0 ではない
+- toboe の `NRestarts` が、KILL の前と同じ
+- herdr の `NRestarts` が、KILL の前より大きい（`Restart=on-failure`）
+- ACP host は `active` のまま
 
-## 7. tailscaled への依存が unit に無いこと
-
-再起動そのものは手順 10。ここでは、依存の宣言だけを見る。
+herdr が `active` に戻ってから、API を呼ぶ。URL と証明書は、設定の `server.listen` と、その端末の鍵に合わせる。セッションが無くても、エラー無くプロンプトに戻れば成功である（一覧の行は出ない）。herdr に届いていなければ、`toboe ctl` はエラーを出して終了する。
 
 ```sh
-systemctl --user show toboe.service -p After -p Requires -p Wants -p BindsTo -p PartOf
+"${HOME}/.local/bin/toboe" ctl \
+  --url '設定の server.listen' \
+  --ca "${HOME}/.config/toboe/ca.crt" \
+  --cert '端末の証明書' \
+  --key '端末の秘密鍵' \
+  ls
+```
+
+証明書が手元に無く、このコマンドを実行できないときは、再接続は未確認と書く。次の手順には進んでよいが、チェックは付けない。
+
+- [ ] toboe の `MainPID` が変わらず、`NRestarts` も変わらない
+- [ ] herdr の `NRestarts` が増え、再び `active`
+- [ ] `toboe ctl ls` がエラー無く戻った
+- MainPID（前 / 後）:
+- NRestarts（toboe 前 / 後、herdr 前 / 後）:
+- `toboe ctl ls` の結果:
+
+## 8. tailscaled への依存が unit に無いこと
+
+`systemctl show` の `After=` には、`basic.target` や `app.slice`、`ReadWritePaths=` から付く mount も入る。`toboe-herdr.service` だけ、にはならない。
+
+```sh
+systemctl --user cat toboe.service
+systemctl --user show toboe.service -p After -p Requires -p Wants | grep -c tailscaled || true
 systemctl is-active tailscaled.service || true
 ```
 
-unit どおりなら、`After=` と `Requires=` は `toboe-herdr.service` だけである。`tailscaled.service` は出ない。`tailscaled.service` は system unit なので、`systemctl is-active` に `--user` は付けない。`active` でなくても、この手順の失敗にはしない（bind の結果は手順 10 で見る）。
+成功は、次の二つである。
 
-設計 5.1 は `After=tailscaled.service` と書いている。実装は、その依存を unit に持たず、`src/bind.rs` の再試行でアドレスの出現を待つ。
+- `cat` の本文に `toboe-herdr.service` があり、`tailscaled` が無い（drop-in を含む。`cat` は連結して見せる）
+- `grep -c` の数が `0`。一致が無いときの終了コードは 0 以外である。表示が `0` なら失敗ではない
 
-- [ ] `After=` と `Requires=` に `toboe-herdr.service` があり、`tailscaled.service` が無い
-- `show` の出力:
+`tailscaled.service` は system unit なので、`is-active` に `--user` は付けない。`active` でなくても、この手順の失敗にはしない。bind の結果は手順 12 と、必要なら手順 13 で見る。
+
+- [ ] `cat` に `tailscaled` が無く、`grep -c` が `0`
+- `grep -c` の表示:
 - `tailscaled.service` の状態:
 
-## 8. Issue #25 の pane を作る
+## 9. Issue #25 の pane を作る
 
-対象は、unit が作るソケットだけにする。`HERDR_SOCKET_PATH` を外すと、既定の `~/.config/herdr/herdr.sock` へ繋がる。
+対象は、unit のソケットだけにする。`HERDR_SOCKET_PATH` を外すと、既定の `~/.config/herdr/herdr.sock` へ繋がる。
 
-ラベルを付けてから再起動まで、10 秒以上空ける。調査メモ 12.9 では、`kill -9` の場合、ラベルから 3 秒以内は pane が消え、6 秒後は残った。`systemctl reboot` は SIGTERM で止まるため、終了時の保存も期待できる。その保存が実際に行われるかは、今回の再起動で確かめることである。
+ラベルと `agent_session` を記録してから再起動まで、10 秒以上空ける。調査メモ 12.9 では、`kill -9` の場合、3 秒以内は pane が消え、6 秒後は残った。`systemctl reboot` は SIGTERM でも止まる。終了時に保存されるかは、今回の再起動で確かめる。
 
-作業ディレクトリは、普段のリポジトリ以外にする。
+作業ディレクトリは、普段のリポジトリ以外にする。確認前から `~/src/toboe-verify-25` があった場合は、手順 0 の `verify_cwd=present` になっており、手順 14 では消さない。
 
 ```sh
-mkdir -p -m 700 "${HOME}/src/toboe-verify-25"
-export HERDR_SOCKET_PATH="${XDG_RUNTIME_DIR}/toboe/herdr.sock"
-export VERIFY_CWD="${HOME}/src/toboe-verify-25"
+STATE="${HOME}/.local/state/toboe-verify-run"
+if [ ! -f "${STATE}/prior.env" ]; then
+  echo "手順 0 の記録が無い。次の手順に進まない"
+else
+  . "${STATE}/prior.env"
+  if [ "${verify_cwd}" = absent ]; then
+    mkdir -p -m 700 "${HOME}/src/toboe-verify-25"
+  fi
+  export HERDR_SOCKET_PATH="${XDG_RUNTIME_DIR}/toboe/herdr.sock"
+  export VERIFY_CWD="${HOME}/src/toboe-verify-25"
+fi
 ```
 
-pane を作り、`pane_id` を表示する。`herdr pane list` の表の列は未確認なので、判定はソケットの応答で行う。
+pane を作る。表の列は未確認なので、判定はソケットの応答で行う。
 
 ```sh
-python3 - <<'PY'
+( umask 077
+python3 - << 'PY'
 import json, os, socket
-path = os.environ["HERDR_SOCKET_PATH"]
-cwd = os.environ["VERIFY_CWD"]
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(5)
-s.connect(path)
-req = {"id": "1", "method": "workspace.create", "params": {"cwd": cwd, "label": "verify-25"}}
-s.sendall((json.dumps(req) + "\n").encode())
-line = b""
-while b"\n" not in line:
-    line += s.recv(65536)
-msg = json.loads(line.split(b"\n", 1)[0])
-print(json.dumps(msg, ensure_ascii=False))
-if "error" in msg:
-    raise SystemExit(1)
-pane = msg["result"]["root_pane"]["pane_id"]
-open(os.path.expanduser("~/.config/toboe/verify-25-pane"), "w").write(pane + "\n")
-print("pane_id", pane)
+path = os.environ.get("HERDR_SOCKET_PATH", "")
+cwd = os.environ.get("VERIFY_CWD", "")
+if not path or not cwd:
+    print("HERDR_SOCKET_PATH か VERIFY_CWD が無い。次の手順に進まない")
+else:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    s.connect(path)
+    req = {"id": "1", "method": "workspace.create", "params": {"cwd": cwd, "label": "verify-25"}}
+    s.sendall((json.dumps(req) + "\n").encode())
+    line = b""
+    while b"\n" not in line:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        line += chunk
+    msg = json.loads(line.split(b"\n", 1)[0])
+    print(json.dumps(msg, ensure_ascii=False))
+    if "error" in msg:
+        print("workspace.create が失敗した。次の手順に進まない")
+    else:
+        pane = msg["result"]["root_pane"]["pane_id"]
+        dest = os.path.expanduser("~/.config/toboe/verify-25-pane")
+        with open(dest, "w") as f:
+            f.write(pane + "\n")
+        os.chmod(dest, 0o600)
+        print("pane_id", pane)
 PY
+)
 ```
 
-成功は、`result.type` が `workspace_created` で、`pane_id` が表示される。ファイル `~/.config/toboe/verify-25-pane` は、再起動後に id を忘れないためだけに書く（toboe は読まない）。
+成功は、`result.type` が `workspace_created` で、`pane_id` が出ることである。失敗の文が出たら、次へ進まない。
 
-claude を、`exec` で起動する。引数は 1 つの文字列にする（`herdr pane send-text` の `<TEXT>`）。
+claude を `exec` で起動する。`HERDR_SOCKET_PATH` は、このシェルに残っていること。
 
 ```sh
 PANE=$(cat "${HOME}/.config/toboe/verify-25-pane")
@@ -305,12 +502,12 @@ herdr pane send-text "$PANE" 'exec claude --permission-mode default'
 herdr pane send-keys "$PANE" enter
 ```
 
-ログインシェルの PATH は、systemd のサービスに入らないことがある。pane の中で `claude` が見つからなければ、ログインシェルで `command -v claude` を見て、その絶対パスで `exec` を送り直す。サービスの PATH は、この文書を書くときには未確認。
+ログインシェルの PATH は、systemd のサービスに入らないことがある。pane で `claude` が見つからなければ、ログインシェルの `command -v claude` の絶対パスで `exec` を送り直す。サービスの PATH は未確認。
 
-数秒待ってから、一覧を取る。
+一覧は、次の関数で取る。`agent_session` を含む。
 
 ```sh
-python3 - <<'PY'
+python3 - << 'PY'
 import json, os, socket
 path = os.environ["HERDR_SOCKET_PATH"]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -320,99 +517,40 @@ req = {"id": "1", "method": "pane.list", "params": {}}
 s.sendall((json.dumps(req) + "\n").encode())
 line = b""
 while b"\n" not in line:
-    line += s.recv(65536)
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    line += chunk
 msg = json.loads(line.split(b"\n", 1)[0])
 panes = msg.get("result", {}).get("panes", [])
 for p in panes:
-    keep = {k: p.get(k) for k in ("pane_id", "label", "agent", "agent_status", "restore_error")}
+    keep = {k: p.get(k) for k in ("pane_id", "label", "agent", "agent_status", "restore_error", "agent_session")}
     print(json.dumps(keep, ensure_ascii=False))
 PY
 ```
 
-`agent` が `claude` になるまで、同じコマンドを繰り返す。調査メモ 12.10 では、認証済みの claude は約 5 秒で `idle` になった。ここでの待ち時間の上限は未確認。`agent` が `null` のままなら、pane の画面を見る。
+`agent` が `claude` になり、`agent_session` が null でなくなるまで、同じコマンドを繰り返す。調査メモ 12.10 では、認証済みの claude は約 5 秒で `idle` になった。`agent_session` が付くまでの上限は未確認。null のままなら、再起動しない（同じ会話かどうかが比べられない）。画面は `herdr pane read "$PANE" --source visible`。認証の画面のままなら、このアカウントでは会話の再開は未確認である。
+
+`agent` が `claude` になってから、合言葉を送る。ファイルは作らせない。許可の画面になったら、選択肢 2 と 3 は送らない（調査メモ 12.10。権限が残る）。
 
 ```sh
-herdr pane read "$PANE" --source visible
+herdr pane send-text "$PANE" '合言葉は verify-25-word です。ファイルは作らず、この語だけを覚えてください。'
+herdr pane send-keys "$PANE" enter
 ```
 
-画面の読み方の列は未確認。読めなければ、ソケットへ `pane.read`（`source` は `visible`）を送る。認証の画面のままなら、そのアカウントでは会話の再開は確かめられない。
-
-ラベルを付ける。CLI は `herdr pane rename <PANE_ID> [LABEL]...`。
+`agent_status` が `idle` に戻ってから、ラベルを付ける。
 
 ```sh
 herdr pane rename "$PANE" verify-25
 ```
 
-もう一度 `pane.list` を取り、対象の `label` が `verify-25` であることを確かめる。そのあと 10 秒以上待つ。
+もう一度一覧を取り、`label` が `verify-25`、`agent` が `claude`、`agent_session` が null でないことを確かめる。その JSON を、再起動後に比べるファイルへ残す。
 
 ```sh
-sleep 10
-find "${HOME}/.config/herdr" \( -name session.json -o -name herdr-server.log -o -name session-snapshots \) -printf '%a %y %p\n'
-```
-
-`session.json` が `~/.config/herdr` にあり、モードが `600` なら、unit の `UMask=0077` と調査メモ 12.7 に合う。ここに無い場合は、再起動しない。`HERDR_SOCKET_PATH` だけを変えたときの保存場所は未確認なので、見つかったパスを記録してから進む。`~/.config/herdr` 以外にできていたら、普段の設定ディレクトリへ書いていないかを確かめる。
-
-`resume_agents_on_restore = false` が `~/.config/herdr/config.toml` に無いこと。手順 0 で空のディレクトリにしていれば、ファイルは無い（既定は有効）。
-
-- [ ] `workspace_created` と `pane_id` を記録した
-- [ ] 再起動前の `agent` が `claude`
-- [ ] `label` が `verify-25`
-- [ ] ラベルのあと 10 秒以上待った
-- [ ] `session.json` のパスとモードを記録した（`600` であること）
-- pane_id:
-- `pane.list` の行:
-- `session.json` の `find` の出力:
-
-## 9. 自動起動（linger）
-
-```sh
-systemctl --user enable toboe-herdr.service toboe.service toboe-acp-host.service
-loginctl enable-linger "$USER"
-loginctl show-user "$USER" -p Linger
-ls -l "${HOME}/.config/systemd/user/default.target.wants"/toboe.service \
-      "${HOME}/.config/systemd/user/default.target.wants"/toboe-herdr.service \
-      "${HOME}/.config/systemd/user/default.target.wants"/toboe-acp-host.service
-```
-
-成功は、`Linger=yes`（`loginctl(1)` の enable-linger。ログインしていなくても、起動時に user manager が残る）。`WantedBy=default.target` なので、enable は `default.target.wants/` にリンクを作る。
-
-- [ ] `Linger=yes`
-- [ ] wants に unit が 3 つある
-- `show-user` の出力:
-
-## 10. マシンを再起動する
-
-```sh
-systemctl reboot
-```
-
-権限で拒否されたら、デスクトップの再起動でよい。どちらの方法だったかを記録する。再起動できる権限がこのアカウントにあるかは、未確認。
-
-再起動のあと、手順 8 で作った pane を、手で作り直さない。unit が自分で上がるかを見る。
-
-## 11. 再起動のあと
-
-ログインしてから、次を実行する。
-
-```sh
-systemctl --user is-active toboe-herdr.service toboe.service toboe-acp-host.service
-stat -c '%a %n' "${XDG_RUNTIME_DIR}/toboe/herdr.sock" "${XDG_RUNTIME_DIR}/toboe-acp/acp.sock"
-journalctl --user -u toboe.service -b --no-pager
-```
-
-自動起動の成功は、3 つとも `active`。ソケットは再び `600`。
-
-bind の成功は、この起動の journal に `listening (mTLS required)` があること。アドレスが遅れたときは、その前に `cannot bind yet; retrying` があり、2 回目以降の bind で `bound after retrying` がある。1 回で bind できたときは、`bound after retrying` は出ない（`attempts > 1` のときだけ出す）。
-
-失敗は、`toboe.service` が `failed` で、`cannot bind <addr>:` があること。`ip -4 addr` に、設定の `server.listen` のアドレスが無いまま 60 秒を超えていないかを見る。`tailscaled.service` の状態は `systemctl status tailscaled.service`。
-
-herdr の復元:
-
-```sh
-export HERDR_SOCKET_PATH="${XDG_RUNTIME_DIR}/toboe/herdr.sock"
-python3 - <<'PY'
+python3 - << 'PY'
 import json, os, socket
 path = os.environ["HERDR_SOCKET_PATH"]
+want = open(os.path.expanduser("~/.config/toboe/verify-25-pane")).read().strip()
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(5)
 s.connect(path)
@@ -420,66 +558,332 @@ req = {"id": "1", "method": "pane.list", "params": {}}
 s.sendall((json.dumps(req) + "\n").encode())
 line = b""
 while b"\n" not in line:
-    line += s.recv(65536)
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    line += chunk
+msg = json.loads(line.split(b"\n", 1)[0])
+found = None
+for p in msg.get("result", {}).get("panes", []):
+    keep = {k: p.get(k) for k in ("pane_id", "label", "agent", "agent_status", "restore_error", "agent_session")}
+    print(json.dumps(keep, ensure_ascii=False))
+    if p.get("pane_id") == want:
+        found = keep
+dest = os.path.expanduser("~/.local/state/toboe-verify-run/pane-before.json")
+if found is None or found.get("agent_session") is None or found.get("label") != "verify-25":
+    print("label か agent_session が無い。再起動しない。次の手順に進まない")
+else:
+    with open(dest, "w") as f:
+        json.dump(found, f, ensure_ascii=False)
+        f.write("\n")
+    os.chmod(dest, 0o600)
+    print("記録した", dest)
+PY
+sleep 10
+find "${HOME}/.config/herdr" \( -name session.json -o -name herdr-server.log -o -name session-snapshots \) -printf '%a %y %p\n'
+```
+
+「再起動しない」と出たら、手順 11 に進まない。
+
+`session.json` が `~/.config/herdr` にあり、モードが `600` なら、`UMask=0077` と調査メモ 12.7 に合う。ここに無いときは、再起動しない。見つかったパスを記録する。`HERDR_SOCKET_PATH` だけを変えたときの保存場所は未確認である。
+
+`resume_agents_on_restore = false` が `~/.config/herdr/config.toml` に無いこと。手順 0 で空にしたあと herdr が既定のままなら、このキーのファイルは無い（既定は有効）。
+
+- [ ] 再起動前の `agent` が `claude` で、`agent_session` を `pane-before.json` に残した
+- [ ] 合言葉 `verify-25-word` を送った
+- [ ] `label` が `verify-25`
+- [ ] 記録のあと 10 秒以上待った
+- [ ] `session.json` が `600`
+- pane_id:
+- `agent_session`:
+- `find` の出力:
+
+## 10. 自動起動（linger）
+
+確認前の値だけを変える。`prior.env` の `linger` が `yes` なら `enable-linger` しない。unit の `enabled_*` が `enabled` なら `enable` しない。
+
+```sh
+STATE="${HOME}/.local/state/toboe-verify-run"
+. "${STATE}/prior.env"
+if [ "${enabled_toboe}" != enabled ]; then
+  systemctl --user enable toboe.service
+else
+  echo "toboe.service は確認前から enabled。enable しない"
+fi
+if [ "${enabled_herdr}" != enabled ]; then
+  systemctl --user enable toboe-herdr.service
+else
+  echo "toboe-herdr.service は確認前から enabled。enable しない"
+fi
+if [ "${enabled_acp}" != enabled ]; then
+  systemctl --user enable toboe-acp-host.service
+else
+  echo "toboe-acp-host.service は確認前から enabled。enable しない"
+fi
+if [ "${linger}" != yes ]; then
+  loginctl enable-linger "$USER"
+else
+  echo "Linger は確認前から yes。enable-linger しない"
+fi
+loginctl show-user "$USER" -p Linger
+systemctl --user is-enabled toboe.service toboe-herdr.service toboe-acp-host.service || true
+```
+
+成功は、`Linger=yes` と、3 つの unit が `enabled` であることである。確認前から `yes` だった場合も、結果は `yes` のままである。
+
+- [ ] `Linger=yes`（確認前が yes なら、enable-linger は実行していない）
+- [ ] 3 つの unit が enabled（確認前から enabled のものは、enable していない）
+- 確認前の linger と、いまの `show-user`:
+
+## 11. マシンを再起動する
+
+```sh
+systemctl reboot
+```
+
+権限で拒否されたら、そのシェルは閉じない。デスクトップの再起動でよい。どちらの方法だったかを記録する。再起動できる権限がこのアカウントにあるかは、未確認。
+
+再起動のあと、手順 9 の pane を手で作り直さない。`herdr` を手で起動しない。
+
+## 12. 再起動のあと
+
+ログインしてから、先に herdr のプロセスを見る。`toboe-herdr.service` の MainPID 以外の `herdr` があれば、同じ `session.json` を二つのサーバが触っている。そのときは pane の結果を成功にしない。
+
+```sh
+echo "service MainPID $(systemctl --user show -p MainPID --value toboe-herdr.service)"
+pgrep -a -u "$USER" -x herdr || true
+```
+
+プロセスがサービスのものだけなら、続けてよい。
+
+```sh
+sleep 5
+systemctl --user is-active toboe-herdr.service toboe.service toboe-acp-host.service
+systemctl --user show -p NRestarts -p ActiveState -p MainPID toboe.service
+stat -c '%a %n' "${XDG_RUNTIME_DIR}/toboe/herdr.sock" "${XDG_RUNTIME_DIR}/toboe-acp/acp.sock"
+journalctl --user -u toboe.service -b --no-pager
+```
+
+自動起動の成功は、手で `start` していないのに 3 つが `active` で、ソケットが `600` で、journal に `listening (mTLS required)` があることである。
+
+`NRestarts` の読み方:
+
+- `0` で `listening` がある。bind は 1 回でできているか、同じプロセスの再試行（`cannot bind yet; retrying` のあと `bound after retrying` または `listening`）でできている
+- `1` 以上で、いま `ActiveState=active` かつ `listening` がある。時間切れ（`cannot bind <addr>:`）のあと `Restart=on-failure` で回復している。待ち受け自体は成功と記録し、`NRestarts` の数も残す
+- `listening` が無く、`cannot bind <addr>:` がある、または `NRestarts` が増え続けている。失敗。`ip -4 addr` に、設定のアドレスがあるかを見る。`systemctl status tailscaled.service` も残す
+
+`failed` のままとは限らない。
+
+会話の復元。`HERDR_SOCKET_PATH` を付けて、一覧を取る。
+
+```sh
+export HERDR_SOCKET_PATH="${XDG_RUNTIME_DIR}/toboe/herdr.sock"
+python3 - << 'PY'
+import json, os, socket
+path = os.environ["HERDR_SOCKET_PATH"]
+before_path = os.path.expanduser("~/.local/state/toboe-verify-run/pane-before.json")
+before = json.load(open(before_path))
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5)
+s.connect(path)
+req = {"id": "1", "method": "pane.list", "params": {}}
+s.sendall((json.dumps(req) + "\n").encode())
+line = b""
+while b"\n" not in line:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    line += chunk
 msg = json.loads(line.split(b"\n", 1)[0])
 panes = msg.get("result", {}).get("panes", [])
+hit = None
 for p in panes:
-    keep = {k: p.get(k) for k in ("pane_id", "label", "agent", "agent_status", "restore_error", "cwd")}
+    keep = {k: p.get(k) for k in ("pane_id", "label", "agent", "agent_status", "restore_error", "agent_session", "cwd")}
     print(json.dumps(keep, ensure_ascii=False))
-if not panes:
-    print("no panes")
+    if p.get("label") == "verify-25":
+        hit = p
+if hit is None:
+    print("label verify-25 が無い")
+elif hit.get("agent_session") == before.get("agent_session") and hit.get("agent") == "claude" and hit.get("restore_error") is None:
+    print("agent_session は再起動前と同じ")
+else:
+    print("agent_session が違うか、agent が claude でないか、restore_error がある")
 PY
 ```
 
-Issue #25 の成功:
+Issue #25 の成功は、次が全部揃うことである。
 
-- `label` が `verify-25` の pane がある（レイアウトの復元）
-- その `agent` が `claude`（`resume_agents_on_restore`。既定で有効）
-- `restore_error` が `null`
+- `label` が `verify-25` の pane がある
+- `agent` が `claude`、`restore_error` が null
+- `agent_session` が `pane-before.json` と同じ（`kind` と `value` を含む）。同じ `claude` プロセスが居るだけでは、会話の再開とはしない
+- 聞き返しで、合言葉が戻る
 
 `agent` がすぐには付かないことがある。30 秒ほど待って、同じ一覧をもう一度取る。30 秒の根拠は調査メモ 12.10 の起動の待ちで、復元の上限としては未確認。
 
-`label` が残って `agent` が `null`、または `restore_error` が null でないときは、レイアウトだけ復元され、会話の再開は失敗。値を記録する。pane 自体が無いときは、`session.json` に載る前に落ちた場合と同じ結果（12.9）。`~/.config/herdr/herdr-server.log` に `persist.restore` または `parse_error` が無いかを見る。ログ行の完全な形は未確認（バイナリにこの文字列がある）。
+聞き返す。ファイルは作らせない。
 
-再開時のコマンドが `claude --resume` であることは、Issue #25 の文面である。herdr 0.9.5 のバイナリには `failed to send deferred agent resume command` がある。実際に渡した引数は未確認。判定は `agent` と `restore_error` で行う。
+```sh
+PANE=$(cat "${HOME}/.config/toboe/verify-25-pane")
+herdr pane send-text "$PANE" '覚えた合言葉だけを答えてください。ファイルは作らないでください。'
+herdr pane send-keys "$PANE" enter
+```
 
-toboe 側は、この手順ではセッションを API から作っていない。再起動後に toboe が herdr へ繋がったかは、`connected to herdr` で足りる。`label` が空、または `restore_error` がある pane を、toboe は `lost` にする（設計 6.3、`src/sessions.rs`）。そのログ文言は無い。
+`idle` に戻ってから、画面を読む。
 
-保存ファイル:
+```sh
+herdr pane read "$PANE" --source visible
+```
+
+画面に `verify-25-word` があること。列の並びは未確認なので、文字列で見る。無いときは、会話の中身は未確認と書く。`agent_session` が同じでも、合言葉が無ければ、チェックは付けない。
+
+pane 自体が無いときは、`session.json` に載る前に落ちた場合と同じ結果（12.9）。`~/.config/herdr/herdr-server.log` に `persist.restore` または `parse_error` が無いかを見る。ログ行の完全な形は未確認。
+
+再開時の引数が `claude --resume` であることは、Issue #25 の文面である。herdr 0.9.5 のバイナリには `failed to send deferred agent resume command` がある。実際の引数は未確認。
+
+toboe の API からは、この手順でセッションを作っていない。`agent` が null、または `restore_error` がある pane を、toboe は再起動をまたぐと `lost` にする。そのログ文言は無い。
 
 ```sh
 find "${HOME}/.config/herdr" \( -name session.json -o -name herdr-server.log -o -name session-snapshots \) -printf '%a %y %p\n'
 ```
 
-`UMask=0077` なら、ファイルは `600`、`session-snapshots` は `700`（調査メモ 12.7 を、この unit で再確認する）。
+`UMask=0077` なら、ファイルは `600`、`session-snapshots` は `700`。
 
-- [ ] 再起動後、手で start せずに 3 つとも `active`（linger）
-- [ ] ソケットが `600`
-- [ ] `listening (mTLS required)` がある
-- [ ] `cannot bind yet; retrying` の有無を記録した（無くても、1 回で bind できていれば成功）
-- [ ] `label` が `verify-25` の pane がある
-- [ ] その `agent` が `claude` で、`restore_error` が null
+- [ ] サービスの MainPID 以外の `herdr` が無い
+- [ ] 手で start せずに 3 つが `active`、ソケットが `600`
+- [ ] `listening (mTLS required)` がある。`NRestarts` と `cannot bind` の有無を記録した
+- [ ] `label` が `verify-25`、`agent` が `claude`、`restore_error` が null
+- [ ] `agent_session` が再起動前と同じ
+- [ ] 画面に `verify-25-word` がある
 - [ ] `session.json` が `600`
 - 再起動の方法:
-- bind の journal の行:
-- 再起動後の `pane.list`:
-- `find` の出力:
+- `NRestarts` と bind の journal:
+- 再起動後の一覧と、比べた結果:
+- 聞き返しの画面に合言葉があったか:
 
-### 戻す
+## 13. bind の再試行を、意図して通す（任意）
 
-確認が終わったら、unit を止めて、退避した herdr の設定を戻す。検証でできたディレクトリは、上書きせずに残す。
+手順 12 で `cannot bind yet; retrying` が出ていれば、この手順は要らない。linger の user manager は起動の後半なので、その頃にはアドレスが付いていることが多い。出ていなくても、手順 12 の待ち受けが成功なら、Issue の確認としては足りる。再試行の経路だけが未確認になる。
+
+確実に通すには、tailscale の operator 権限と、Tailscale 以外の操作経路（手元のコンソール）が要る。このマシンへ Tailscale 経由だけで入っているときは、実行しない。`tailscale down` で接続が切れ、`up` を打てなくなる。
+
+権限が無いか、`tailscale status` が失敗するときは、再試行は未確認のままにする。`down` したあとは、journal を見る前でも `up` まで進む。
 
 ```sh
-systemctl --user disable --now toboe.service toboe-herdr.service toboe-acp-host.service
-loginctl disable-linger "$USER"
-if [ -d "${HOME}/.config/herdr.backup-toboe-verify" ]; then
-  mv "${HOME}/.config/herdr" "${HOME}/.config/herdr.verify-result"
-  mv "${HOME}/.config/herdr.backup-toboe-verify" "${HOME}/.config/herdr"
+if ! tailscale status >/dev/null 2>&1; then
+  echo "tailscale status が失敗した。再試行の経路は未確認。この手順はここで終わる"
+else
+  echo "tailnet を切る。コンソールから実行していること"
+  tailscale down
+  systemctl --user restart toboe.service
+  sleep 8
+  journalctl --user -u toboe.service -n 50 --no-pager
+  tailscale up
+  echo "tailscale up を実行した。数十秒待ってから、次の journal を見る"
 fi
 ```
 
-linger を、この確認の前から有効にしていた場合は、`disable-linger` しない。手順 9 で初めて有効にしたときだけ、無効にする。
+`up` のあと:
 
-- [ ] unit を止めた
-- [ ] 退避した `~/.config/herdr` を戻した（退避が無かった場合はその旨）
-- linger を無効にしたか:
+```sh
+sleep 20
+journalctl --user -u toboe.service -b --no-pager
+systemctl --user show -p NRestarts -p ActiveState toboe.service
+```
+
+成功は、`down` のあとに `cannot bind yet; retrying` があり、`up` のあとに `bound after retrying` または新しい `listening (mTLS required)` があることである。`down` でもアドレスが残って、再試行の行が出なければ、未確認と書く。`tailscale up` を忘れていないこと。
+
+- [ ] 実行した / 権限が無く未確認 / Tailscale 経由のため実行しなかった
+- journal の行:
+- `tailscale up` のあと、tailnet が戻ったか:
+
+## 14. 戻す
+
+確認前の `prior.env` に戻す。`Linger=yes` だったときは `disable-linger` しない。`enabled` だった unit は `disable` しない。確認前に `active` だった unit は `stop` しない（プロセスそのものは、確認のあいだに入れ替わっている。その旨を記録する）。
+
+このブロックは、退避ディレクトリが残っているあいだは herdr の設定を 1 回だけ戻す。2 回目は、退避が無いので設定ディレクトリを動かさない。unit のファイルは、退避したコピーを重ねて戻すか、確認前に無かったものだけ消す。
+
+```sh
+STATE="${HOME}/.local/state/toboe-verify-run"
+if [ ! -f "${STATE}/prior.env" ]; then
+  echo "prior.env が無い。手で戻す対象を確認する。次を実行しない"
+else
+  . "${STATE}/prior.env"
+  if [ "${active_toboe}" != active ]; then systemctl --user stop toboe.service || true; else echo "toboe は確認前から active。stop しない"; fi
+  if [ "${active_herdr}" != active ]; then systemctl --user stop toboe-herdr.service || true; else echo "herdr は確認前から active。stop しない"; fi
+  if [ "${active_acp}" != active ]; then systemctl --user stop toboe-acp-host.service || true; else echo "acp は確認前から active。stop しない"; fi
+  if [ "${enabled_toboe}" != enabled ]; then systemctl --user disable toboe.service || true; else echo "toboe は確認前から enabled。disable しない"; fi
+  if [ "${enabled_herdr}" != enabled ]; then systemctl --user disable toboe-herdr.service || true; else echo "herdr は確認前から enabled。disable しない"; fi
+  if [ "${enabled_acp}" != enabled ]; then systemctl --user disable toboe-acp-host.service || true; else echo "acp は確認前から enabled。disable しない"; fi
+  rm -f "${HOME}/.config/systemd/user/toboe-herdr.service.d/verify-exec.conf"
+  if [ "${dropin_dir}" = absent ]; then
+    rmdir "${HOME}/.config/systemd/user/toboe-herdr.service.d" 2>/dev/null || true
+  fi
+  if [ -f "${STATE}/units/toboe.service" ]; then
+    cp -a "${STATE}/units/toboe.service" "${HOME}/.config/systemd/user/toboe.service"
+  elif [ "${unit_toboe}" = absent ]; then
+    rm -f "${HOME}/.config/systemd/user/toboe.service"
+  fi
+  if [ -f "${STATE}/units/toboe-herdr.service" ]; then
+    cp -a "${STATE}/units/toboe-herdr.service" "${HOME}/.config/systemd/user/toboe-herdr.service"
+  elif [ "${unit_herdr}" = absent ]; then
+    rm -f "${HOME}/.config/systemd/user/toboe-herdr.service"
+  fi
+  if [ -f "${STATE}/units/toboe-acp-host.service" ]; then
+    cp -a "${STATE}/units/toboe-acp-host.service" "${HOME}/.config/systemd/user/toboe-acp-host.service"
+  elif [ "${unit_acp}" = absent ]; then
+    rm -f "${HOME}/.config/systemd/user/toboe-acp-host.service"
+  fi
+  systemctl --user daemon-reload || true
+  if [ "${linger}" = no ]; then
+    loginctl disable-linger "$USER"
+  else
+    echo "Linger は確認前が ${linger}。disable-linger しない"
+  fi
+  if [ -e "${HOME}/.config/herdr.verify-result" ]; then
+    echo "herdr.verify-result が既にある。設定ディレクトリは動かさない"
+  elif [ "${herdr_config}" = present ] && [ -d "${HOME}/.config/herdr.backup-toboe-verify" ]; then
+    mv "${HOME}/.config/herdr" "${HOME}/.config/herdr.verify-result"
+    mv "${HOME}/.config/herdr.backup-toboe-verify" "${HOME}/.config/herdr"
+  elif [ "${herdr_config}" = absent ] && [ -d "${HOME}/.config/herdr" ]; then
+    mv "${HOME}/.config/herdr" "${HOME}/.config/herdr.verify-result"
+  else
+    echo "herdr の退避は無い。設定ディレクトリは動かさない"
+  fi
+  if [ -f "${STATE}/toboe.bin" ]; then
+    cp -a "${STATE}/toboe.bin" "${HOME}/.local/bin/toboe"
+  elif [ "${toboe_bin}" = absent ]; then
+    rm -f "${HOME}/.local/bin/toboe"
+  fi
+  rm -f "${HOME}/.config/toboe/verify-25-pane"
+  if [ "${verify_cwd}" = absent ]; then
+    rm -rf "${HOME}/src/toboe-verify-25"
+  else
+    echo "~/src/toboe-verify-25 は確認前からあった。消さない"
+  fi
+  echo "戻した。~/.config/toboe の設定と TLS は残している"
+  echo "検証の herdr は ~/.config/herdr.verify-result に移した。要らなければ、中を見てから消す"
+  echo "STATE は残している。結果を書き終えたら rm -rf ${STATE} してよい。もう一度このブロックを実行しても、退避が無ければ herdr のディレクトリは動かさない"
+fi
+```
+
+残すものと消すもの:
+
+| パス | 戻すときの扱い |
+|------|----------------|
+| `~/.config/herdr` | 確認前に有れば退避から戻す。無かった場合は、検証でできたものを `~/.config/herdr.verify-result` へ移し、元のパスには残さない |
+| `~/.config/herdr.verify-result` | 検証の `session.json`（`verify-25` と claude の再開情報）が入る。残す。消すなら中を見てから |
+| `~/.local/bin/herdr` | 作っていないので、触らない |
+| `~/.local/bin/toboe` | 確認前のファイルへ戻す。無かった場合は消す |
+| unit 3 つと `verify-exec.conf` | 確認前のファイルへ戻すか、無かったものは消す。drop-in ディレクトリも、確認前に無ければ消す |
+| `~/.config/toboe/verify-25-pane` | 消す |
+| `~/.config/toboe/` の設定と TLS | 残す |
+| `~/src/toboe-verify-25` | 確認前に無かったときだけ消す |
+| `STATE` | 記録として残す。書き終えたら消してよい |
+| linger と enable | 確認前の値に戻す。`yes` / `enabled` だったものは無効にしない |
+
+- [ ] 確認前の linger のままである（yes なら disable していない）
+- [ ] 確認前に enabled だった unit は disable していない。無かった unit は消した
+- [ ] `~/.config/herdr` が確認前の中身に戻った。無かった場合は、検証分を `herdr.verify-result` へ移した
+- [ ] `verify-25-pane` を消した。`~/.local/bin/herdr` は作っていない
+- 戻したあとの `loginctl show-user "$USER" -p Linger`:
+- 戻したあとの `systemctl --user is-enabled` 3 行:
