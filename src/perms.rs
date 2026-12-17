@@ -136,6 +136,10 @@ fn check_herdr_config(path: &Path, out: &mut Vec<String>) {
         return;
     };
     let Ok(val) = toml::from_str::<toml::Value>(&text) else {
+        out.push(format!(
+            "herdr config: {}: cannot parse as TOML; fix it to verify pane_history is disabled",
+            path.display()
+        ));
         return;
     };
     let enabled = val
@@ -626,6 +630,13 @@ workspace_roots = ["{root}"]
         let p = check_as(&s.config, &s.config_path, &Me::current(), Some(&hc));
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].contains("pane_history = true"), "{p:?}");
+
+        // TOML として解析できない場合も安全側で失敗とし、中身は出さない
+        std::fs::write(&hc, "not_valid_toml = [\"SECRET_VALUE\"\n").unwrap();
+        let p = check_as(&s.config, &s.config_path, &Me::current(), Some(&hc));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("cannot parse as TOML"), "{p:?}");
+        assert!(!p[0].contains("SECRET_VALUE"), "{p:?}");
     }
 
     #[test]
