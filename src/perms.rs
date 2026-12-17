@@ -1,20 +1,18 @@
 //! 起動時の権限の確認（設計 5.5）。
 //!
-//! toboe が持つ秘密（設定、TLS の秘密鍵、SQLite、監査ログ）が、ほかのユーザー（エージェント
-//! を動かす `toboe-agent` を含む）から読み書きできる状態なら、起動を拒否する。herdr のソケットに、
-//! 無関係なユーザーが接続できる状態も、同じく拒否する。
+//! 1 ユーザー構成では、`toboe`・`herdr`・`toboe acp-host` を同じユーザーで動かす。
+//! toboe が持つ秘密（設定、TLS の秘密鍵、SQLite、監査ログ）や実行基盤のソケット（herdr・ACP）が、
+//! ほかのユーザーから読み書きできる状態なら、起動を拒否する。
 //!
 //! 見るのは、所有者、グループの ID、モードのビットだけ（名前の解決はしない）。
 //!
-//! - toboe だけのもの（設定、秘密鍵、SQLite、監査ログ）：自分の所有で、group / other に権限がない。
-//!   それらを置き換えられる場所（親ディレクトリ、祖先）も見る
+//! - 設定、秘密鍵、SQLite、監査ログ、herdr / ACP のソケット：自分の所有で、group / other に
+//!   権限がない（`0600` / `0700`）。それらを置き換えられる場所（親ディレクトリ、祖先）も見る
 //! - 証明書と CA：group / other が書き込めない
-//! - herdr のソケットとそのディレクトリ：other に権限がなく、グループに権限があるなら、そのグループは
-//!   toboe の実効グループ（`toboe-agent:toboe` の `0660` / `0750`。`tmpfiles.d` が作る）
 //!
 //! `TOBOE_PERMS_STRICT=0` なら、拒否せずに警告だけ出す（移行時のみ）。存在しないものは、飛ばす
-//! （SQLite と監査ログは、起動の途中で、正しい権限で作られる。herdr のソケットは、herdr が
-//! 起動してから現れる）。
+//! （SQLite と監査ログは、起動の途中で、正しい権限で作られる。herdr / ACP のソケットは、
+//! それぞれのデーモンが起動してから現れる）。
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -23,24 +21,38 @@ use crate::config::Config;
 
 /// 問題の一覧。空なら、問題なし。
 pub fn check(config: &Config, config_path: &Path) -> Vec<String> {
-    check_as(config, config_path, &Me::current())
+    check_as(
+        config,
+        config_path,
+        &Me::current(),
+        herdr_config_path().as_deref(),
+    )
 }
 
-fn check_as(config: &Config, config_path: &Path, me: &Me) -> Vec<String> {
+fn check_as(
+    config: &Config,
+    config_path: &Path,
+    me: &Me,
+    herdr_config: Option<&Path>,
+) -> Vec<String> {
     // 相対パスの親が空にならないように
     let config_path =
         std::path::absolute(config_path).unwrap_or_else(|_| config_path.to_path_buf());
     let config_path = config_path.as_path();
     let mut problems = Vec::new();
 
-    // toboe だけが読み書きできるもの
+    // 自分だけが読み書きできるもの（設定・鍵・SQLite・監査ログ・実行基盤のソケット）
     let db = &config.sessions.db_path;
     let mut private: Vec<(&str, PathBuf)> = vec![
         ("config file", config_path.to_path_buf()),
         ("server.tls_key", config.server.tls_key.clone()),
         ("sessions.db_path", db.clone()),
         ("audit.dir", config.audit.dir.clone()),
+        ("runtime.herdr.socket", config.runtime.herdr.socket.clone()),
     ];
+    if let Some(acp) = &config.runtime.acp {
+        private.push(("runtime.acp.socket", acp.socket.clone()));
+    }
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut side = db.as_os_str().to_owned();
         side.push(suffix);
@@ -63,14 +75,11 @@ fn check_as(config: &Config, config_path: &Path, me: &Me) -> Vec<String> {
         check_ancestors(what, path, me, &mut problems);
     }
 
-    // herdr のソケットは、toboe のグループだけが開けられる。無関係なユーザーが開けてはいけない
-    // （所有者が `toboe-agent` であることは、`toboe-check-perms herdr` が確かめる。名前を解決しない
-    // ここでは、`toboe-agent` の ID が分からない）
-    let socket = &config.runtime.herdr.socket;
-    check_socket("runtime.herdr.socket", socket, me, &mut problems);
-    if let Some(dir) = socket.parent() {
-        check_socket("runtime.herdr.socket (directory)", dir, me, &mut problems);
+    // herdr が画面の履歴をディスク（0644）に保存する設定になっていれば拒否する（N3）
+    if let Some(hc) = herdr_config {
+        check_herdr_config(hc, &mut problems);
     }
+
     // 同じ親ディレクトリの指摘は、ファイルの数だけ出るので、重ねない
     let mut seen = std::collections::HashSet::new();
     problems.retain(|p| seen.insert(p.clone()));
@@ -90,14 +99,57 @@ pub enum CheckConfigPerms {
 /// すべて外れてしまうため、飛ばす。`toboe` ユーザーなど非 root で実行したときは、設定ファイルの
 /// 所有者が違っていても検査する（所有者の誤りを `--check-config` の段階で拒否するため）。
 pub fn check_for_check_config(config: &Config, config_path: &Path) -> CheckConfigPerms {
-    check_for_check_config_as(config, config_path, &Me::current())
+    check_for_check_config_as(
+        config,
+        config_path,
+        &Me::current(),
+        herdr_config_path().as_deref(),
+    )
 }
 
-fn check_for_check_config_as(config: &Config, config_path: &Path, me: &Me) -> CheckConfigPerms {
+fn check_for_check_config_as(
+    config: &Config,
+    config_path: &Path,
+    me: &Me,
+    herdr_config: Option<&Path>,
+) -> CheckConfigPerms {
     if me.uid == 0 {
         return CheckConfigPerms::SkippedAsRoot;
     }
-    CheckConfigPerms::Checked(check_as(config, config_path, me))
+    CheckConfigPerms::Checked(check_as(config, config_path, me, herdr_config))
+}
+
+/// 同じユーザーで動く herdr の設定ファイルの場所（`$XDG_CONFIG_HOME/herdr/config.toml`、
+/// または `$HOME/.config/herdr/config.toml`）。
+fn herdr_config_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("herdr/config.toml"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".config/herdr/config.toml"))
+}
+
+/// herdr の `pane_history = true` は、画面の内容が `0644` でディスクに残るため拒否する（N3）。
+fn check_herdr_config(path: &Path, out: &mut Vec<String>) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&text) else {
+        return;
+    };
+    let enabled = val
+        .get("experimental")
+        .and_then(|e| e.get("pane_history"))
+        .and_then(toml::Value::as_bool)
+        == Some(true)
+        || val.get("pane_history").and_then(toml::Value::as_bool) == Some(true);
+    if enabled {
+        out.push(format!(
+            "herdr config: {}: pane_history = true writes screen contents to disk; disable it",
+            path.display()
+        ));
+    }
 }
 
 /// 厳格に扱うか。`TOBOE_PERMS_STRICT=0` で、警告だけにする。
@@ -105,17 +157,15 @@ pub fn strict() -> bool {
     std::env::var("TOBOE_PERMS_STRICT").as_deref() != Ok("0")
 }
 
-/// toboe を動かしているユーザーとグループ（実効）。
+/// toboe を動かしているユーザー（実効）。
 struct Me {
     uid: u32,
-    gid: u32,
 }
 
 impl Me {
     fn current() -> Self {
         Self {
             uid: rustix::process::geteuid().as_raw(),
-            gid: rustix::process::getegid().as_raw(),
         }
     }
 
@@ -228,27 +278,6 @@ fn check_ancestor(what: &str, dir: &Path, me: &Me, out: &mut Vec<String>) {
     }
 }
 
-/// herdr のソケット（とそのディレクトリ）：other に権限がなく、グループが toboe のグループであること。
-fn check_socket(what: &str, path: &Path, me: &Me, out: &mut Vec<String>) {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return;
-    };
-    let mode = meta.mode() & 0o777;
-    if mode & 0o007 != 0 {
-        out.push(format!(
-            "{what}: {} has mode {mode:o}; other must have no permissions",
-            path.display()
-        ));
-    }
-    // グループに権限を与えているなら、それは toboe のグループでなければならない
-    if mode & 0o070 != 0 && meta.gid() != me.gid {
-        out.push(format!(
-            "{what}: {} gives its group access, but the group is not the group toboe runs as",
-            path.display()
-        ));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,8 +317,8 @@ mod tests {
             chmod(&r(f), 0o600);
         }
         chmod(&r("audit"), 0o700);
-        chmod(&r("run"), 0o750);
-        chmod(&r("run/herdr.sock"), 0o660);
+        chmod(&r("run"), 0o700);
+        chmod(&r("run/herdr.sock"), 0o600);
         let config = Config::parse(&format!(
             r#"
 [server]
@@ -322,7 +351,7 @@ workspace_roots = ["{root}"]
     }
 
     fn problems(s: &Setup) -> Vec<String> {
-        check(&s.config, &s.config_path)
+        check_as(&s.config, &s.config_path, &Me::current(), None)
     }
 
     #[test]
@@ -348,13 +377,42 @@ workspace_roots = ["{root}"]
     }
 
     #[test]
-    fn a_socket_or_its_directory_open_to_others_is_reported() {
-        for (rel, mode) in [("run/herdr.sock", 0o666), ("run", 0o755), ("run", 0o757)] {
+    fn sockets_and_their_directories_must_be_private() {
+        for (rel, mode) in [
+            ("run/herdr.sock", 0o660),
+            ("run/herdr.sock", 0o640),
+            ("run/herdr.sock", 0o666),
+            ("run", 0o750),
+            ("run", 0o755),
+            ("run", 0o757),
+        ] {
             let s = setup();
             chmod(&s.root.join(rel), mode);
             let p = problems(&s);
             assert_eq!(p.len(), 1, "{rel} {mode:o}: {p:?}");
             assert!(p[0].contains("runtime.herdr.socket"), "{p:?}");
+        }
+
+        // ACP のソケットとそのディレクトリも同じ（0600 / 0700 のみ許可）
+        let mut s = setup();
+        let acp_dir = s.root.join("acp");
+        let acp_sock = acp_dir.join("acp.sock");
+        std::fs::create_dir(&acp_dir).unwrap();
+        std::fs::write(&acp_sock, "").unwrap();
+        chmod(&acp_dir, 0o700);
+        chmod(&acp_sock, 0o600);
+        s.config.runtime.acp = Some(crate::config::AcpHost {
+            socket: acp_sock.clone(),
+        });
+        assert_eq!(problems(&s), Vec::<String>::new());
+
+        for (target, mode) in [(&acp_sock, 0o660), (&acp_dir, 0o750)] {
+            chmod(&acp_dir, 0o700);
+            chmod(&acp_sock, 0o600);
+            chmod(target, mode);
+            let p = problems(&s);
+            assert_eq!(p.len(), 1, "{mode:o}: {p:?}");
+            assert!(p[0].contains("runtime.acp.socket"), "{p:?}");
         }
     }
 
@@ -452,34 +510,6 @@ workspace_roots = ["{root}"]
     }
 
     #[test]
-    fn a_socket_given_to_another_group_is_reported() {
-        // 自分が属する、ほかのグループがなければ、確かめられない
-        let me = Me::current();
-        let other = std::process::Command::new("id")
-            .arg("-G")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| {
-                s.split_whitespace()
-                    .filter_map(|g| g.parse::<u32>().ok())
-                    .find(|g| *g != me.gid)
-            });
-        let Some(other) = other else {
-            eprintln!("skipped: the user has no supplementary group to hand the socket to");
-            return;
-        };
-        let s = setup();
-        std::os::unix::fs::chown(s.root.join("run/herdr.sock"), None, Some(other)).unwrap();
-        let p = problems(&s);
-        assert_eq!(p.len(), 1, "{p:?}");
-        assert!(
-            p[0].contains("the group is not the group toboe runs as"),
-            "{p:?}"
-        );
-    }
-
-    #[test]
     fn a_file_owned_by_someone_else_is_reported() {
         let mut s = setup();
         s.config.server.tls_key = PathBuf::from("/etc/hostname");
@@ -500,19 +530,18 @@ workspace_roots = ["{root}"]
         let cur = Me::current();
 
         // root（euid 0）なら検査を飛ばす（設定ファイルの所有者が違っていても）
-        let root = Me { uid: 0, gid: 0 };
+        let root = Me { uid: 0 };
         assert_eq!(
-            check_for_check_config_as(&s.config, &s.config_path, &root),
+            check_for_check_config_as(&s.config, &s.config_path, &root, None),
             CheckConfigPerms::SkippedAsRoot
         );
 
         // 非 root なら、設定ファイルの所有者が違っていても検査を実行し、所有者の違いを報告する
         let other = Me {
             uid: if cur.uid == 1000 { 1001 } else { 1000 },
-            gid: cur.gid,
         };
         let CheckConfigPerms::Checked(p) =
-            check_for_check_config_as(&s.config, &s.config_path, &other)
+            check_for_check_config_as(&s.config, &s.config_path, &other, None)
         else {
             panic!("non-root must not skip permission check");
         };
@@ -524,9 +553,38 @@ workspace_roots = ["{root}"]
 
         if cur.uid != 0 {
             assert_eq!(
-                check_for_check_config(&s.config, &s.config_path),
+                check_for_check_config_as(&s.config, &s.config_path, &cur, None),
                 CheckConfigPerms::Checked(Vec::new())
             );
         }
+    }
+
+    #[test]
+    fn herdr_pane_history_true_is_rejected() {
+        let s = setup();
+        let hc = s.root.join("herdr-config.toml");
+
+        // コメントや false は許可
+        std::fs::write(
+            &hc,
+            "# pane_history = true\n[experimental]\npane_history = false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            check_as(&s.config, &s.config_path, &Me::current(), Some(&hc)),
+            Vec::<String>::new()
+        );
+
+        // [experimental] pane_history = true は拒否
+        std::fs::write(&hc, "[experimental]\npane_history = true\n").unwrap();
+        let p = check_as(&s.config, &s.config_path, &Me::current(), Some(&hc));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("pane_history = true"), "{p:?}");
+
+        // トップレベルの pane_history = true も拒否
+        std::fs::write(&hc, "pane_history = true\n").unwrap();
+        let p = check_as(&s.config, &s.config_path, &Me::current(), Some(&hc));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("pane_history = true"), "{p:?}");
     }
 }
