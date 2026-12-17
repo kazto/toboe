@@ -10,8 +10,9 @@ RuntimeDirectory=toboe-acp
 RuntimeDirectoryMode=0700
 # 起動してよいアダプタは --allow で、絶対パスで列挙する（これ以外は、toboe からも起動できない）。
 # 使うアダプタに合わせて、drop-in（systemctl --user edit）で書き換える。
-# acp-host が設定ファイルの [sandbox] を読んで bwrap で包む実装は #39 の後続作業で行うため、現時点では --config は渡さない。
-ExecStart=%h/.local/bin/toboe acp-host --socket %t/toboe-acp/acp.sock --mode 600 --allow /usr/bin/gemini
+# acp-host は、--config の [sandbox] を読み、アダプタを必ず bwrap で包む（設定全体の検証はしない）。
+# bwrap が動かない環境では起動しない。
+ExecStart=%h/.local/bin/toboe acp-host --config %h/.config/toboe/config.toml --socket %t/toboe-acp/acp.sock --mode 600 --allow /usr/bin/gemini
 Restart=on-failure
 RestartSec=2
 # toboe を再起動しても、ホストとアダプタは動き続ける（toboe.service からは、依存しない）

@@ -8,7 +8,9 @@ use std::time::Duration;
 use futures::StreamExt;
 use toboe::acp::client::AcpRuntime;
 use toboe::acp::host::{Host, HostConfig, bind};
+use toboe::config::Sandbox;
 use toboe::runtime::herdr::screen_hash;
+use toboe::runtime::sandbox::AutoHidden;
 use toboe::runtime::{
     AgentSpec, Answer, Backend, Inquiry, Key, Runtime, RuntimeError, RuntimeEvent, RuntimeHandle,
     SessionId, Status, StopMode, StopOutcome,
@@ -16,6 +18,8 @@ use toboe::runtime::{
 
 struct Fx {
     dir: tempfile::TempDir,
+    /// アダプタのワークスペース（書けるのは、ここだけ）。
+    ws: PathBuf,
     socket: PathBuf,
     adapter: PathBuf,
     task: tokio::task::JoinHandle<()>,
@@ -24,6 +28,26 @@ struct Fx {
 impl Drop for Fx {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// テストの作業ディレクトリ。`/tmp` は、サンドボックスの中で隠れるので、`target/` の下に作る。
+fn base_dir() -> tempfile::TempDir {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/it");
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::Builder::new()
+        .prefix("acp")
+        .tempdir_in(root)
+        .unwrap()
+}
+
+/// 偽のアダプタ（読み取り専用）と、ワークスペース（書き込める）だけを、ホームの上に戻す。
+fn sandbox_for(ws: &Path) -> Sandbox {
+    Sandbox {
+        hide: vec![],
+        home: None,
+        share: vec![ws.to_path_buf()],
+        share_ro: vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")],
     }
 }
 
@@ -39,16 +63,29 @@ async fn fx() -> Option<Fx> {
         eprintln!("skipped: python3 not found");
         return None;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("acp.sock");
+    if toboe::runtime::sandbox::self_test().is_err() {
+        eprintln!("skipped: bwrap does not work here");
+        return None;
+    }
+    let dir = base_dir();
+    let (run, ws) = (dir.path().join("run"), dir.path().join("ws"));
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let socket = run.join("acp.sock");
     let adapter = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_acp_agent.py");
     let host = Host::new(HostConfig {
         allow: vec![adapter.clone()],
+        sandbox: sandbox_for(&ws),
+        auto: AutoHidden {
+            dirs: vec![("acp host socket directory", run)],
+            files: vec![],
+        },
     });
     let listener = bind(&socket, 0o660).unwrap();
     let task = tokio::spawn(host.serve(listener, std::future::pending()));
     Some(Fx {
         dir,
+        ws,
         socket,
         adapter,
         task,
@@ -57,7 +94,7 @@ async fn fx() -> Option<Fx> {
 
 impl Fx {
     fn log(&self) -> PathBuf {
-        self.dir.path().join("agent.log")
+        self.ws.join("agent.log")
     }
     fn log_text(&self) -> String {
         std::fs::read_to_string(self.log()).unwrap_or_default()
@@ -69,9 +106,10 @@ impl Fx {
             session_id: id.clone(),
             agent: self.adapter.to_str().unwrap().into(),
             args,
-            cwd: self.dir.path().to_path_buf(),
+            cwd: self.ws.clone(),
             env: Default::default(),
             backend: Backend::Acp,
+            roots: vec![],
         }
     }
     fn rt(&self) -> Arc<AcpRuntime> {
@@ -432,4 +470,380 @@ async fn two_identical_requests_in_a_row_have_different_hashes() {
         .await
         .unwrap_err();
     assert!(matches!(e, RuntimeError::InquiryStale), "{e:?}");
+}
+
+/// アダプタは、`bwrap` の中で動く：隠したものが見えず、書けるのはワークスペースだけ。
+#[tokio::test]
+async fn the_adapter_runs_inside_bwrap_and_sees_only_its_workspace() {
+    use std::os::unix::net::UnixListener;
+    if toboe::runtime::sandbox::self_test().is_err() {
+        eprintln!("skipped: bwrap does not work here");
+        return;
+    }
+    let dir = base_dir();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let (run, ws, other, hrun) = (
+        base.join("run"),
+        base.join("ws"),
+        base.join("other"),
+        base.join("herdr"),
+    );
+    for d in [&run, &ws, &other, &hrun] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let config = base.join("config.toml");
+    std::fs::write(&config, "SECRET-CONFIG").unwrap();
+    let herdr = hrun.join("herdr.sock");
+    let _l = UnixListener::bind(&herdr).unwrap();
+    let socket = run.join("acp.sock");
+    // ホームの外にあるワークスペースのルート：`roots` で渡すと、中が見えなくなる
+    let rootdir = tempfile::Builder::new()
+        .prefix("toboe-acp-root")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    std::fs::write(rootdir.path().join("other-workspace"), "x").unwrap();
+    let sh = Path::new("/bin/sh");
+    let host = Host::new(HostConfig {
+        allow: vec![sh.to_path_buf()],
+        sandbox: sandbox_for(&ws),
+        auto: AutoHidden {
+            dirs: vec![
+                ("acp host socket directory", run.clone()),
+                ("herdr socket directory", hrun.clone()),
+            ],
+            files: vec![("config file", config.clone())],
+        },
+    });
+    let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
+    // `sh` は ACP を話さないので、起動そのものは失敗する。見たいのは、スクリプトの結果だけ
+    let script = format!(
+        r#"
+r={ws}/result.txt
+: > $r
+echo "config=$(cat {config} 2>/dev/null)" >> $r
+echo "herdr=$(ls -A {hrun} 2>/dev/null | wc -l)" >> $r
+echo "other=$(ls -A {other} 2>/dev/null | wc -l)" >> $r
+echo "run=$(ls -A {run} 2>/dev/null | wc -l)" >> $r
+echo "root=$(ls -A {rootdir} 2>/dev/null | wc -l)" >> $r
+if printf %s "$TERM" | grep -q "[^[:print:]]"; then echo term-ref=yes >> $r; else echo term-ref=no >> $r; fi
+echo "xdg=$(ls -A ${{XDG_RUNTIME_DIR:-/nonexistent}} 2>/dev/null | wc -l)" >> $r
+if touch {other}/x 2>/dev/null; then echo other-write=yes >> $r; else echo other-write=no >> $r; fi
+if touch /usr/x 2>/dev/null; then echo usr-write=yes >> $r; else echo usr-write=no >> $r; fi
+if touch {ws}/w 2>/dev/null; then echo ws-write=yes >> $r; else echo ws-write=no >> $r; fi
+echo "env=$HOME|$FOO|${{CARGO_PKG_NAME-unset}}" >> $r
+"#,
+        ws = ws.display(),
+        config = config.display(),
+        hrun = hrun.display(),
+        other = other.display(),
+        run = run.display(),
+        rootdir = rootdir.path().display(),
+    );
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("FOO".to_string(), "bar".to_string());
+    let spec = AgentSpec {
+        session_id: SessionId::generate(),
+        agent: "/bin/sh".into(),
+        args: vec!["-c".into(), script],
+        cwd: ws.clone(),
+        env,
+        backend: Backend::Acp,
+        roots: vec![ws.clone(), other.clone(), rootdir.path().to_path_buf()],
+    };
+    let _ = AcpRuntime::new(&socket).start(&spec).await;
+    let mut out = String::new();
+    for _ in 0..100 {
+        out = std::fs::read_to_string(ws.join("result.txt")).unwrap_or_default();
+        if out.contains("env=") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    task.abort();
+    let home = toboe::runtime::sandbox::real_home().unwrap();
+    for want in [
+        "config=\n",
+        "herdr=0\n",
+        "other=0\n",
+        "run=0\n",
+        "root=0\n",
+        "term-ref=no\n",
+        "usr-write=no\n",
+        "ws-write=yes\n",
+    ] {
+        assert!(out.contains(want), "{want:?} not in:\n{out}");
+    }
+    assert!(!out.contains("SECRET"), "{out}");
+    assert!(
+        out.contains(&format!("env={}|bar|unset\n", home.display())),
+        "{out}"
+    );
+    // 隠したルートの中への書き込みは、空の tmpfs の中に行くだけで、本物には届かない
+    assert!(!other.join("x").exists());
+    // 実行基盤の外から見れば、隠したものは、ちゃんとある（テストの前提）
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "SECRET-CONFIG");
+    assert!(herdr.exists());
+    if let Ok(x) = std::env::var("XDG_RUNTIME_DIR") {
+        // 隠していなければ、中が見える（空なら、確かめられないので、飛ばす）
+        let n = std::fs::read_dir(&x).map(|d| d.count()).unwrap_or(0);
+        if n > 0 {
+            assert!(out.contains("xdg=0\n"), "{out}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_adapter_that_cannot_be_hidden_for_is_not_started() {
+    // 隠すものが、ワークスペースと重なる設定では、起動しない（黙って見えるままにしない）
+    if toboe::runtime::sandbox::self_test().is_err() {
+        eprintln!("skipped: bwrap does not work here");
+        return;
+    }
+    let dir = base_dir();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let socket = base.join("acp.sock");
+    let host = Host::new(HostConfig {
+        allow: vec![PathBuf::from("/bin/sh")],
+        sandbox: sandbox_for(&ws),
+        auto: AutoHidden {
+            dirs: vec![("state", base.clone())],
+            files: vec![],
+        },
+    });
+    let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
+    let spec = AgentSpec {
+        session_id: SessionId::generate(),
+        agent: "/bin/sh".into(),
+        args: vec!["-c".into(), "touch ran".into()],
+        cwd: ws.clone(),
+        env: Default::default(),
+        backend: Backend::Acp,
+        roots: vec![],
+    };
+    let e = AcpRuntime::new(&socket).start(&spec).await.unwrap_err();
+    assert!(matches!(e, RuntimeError::StartFailed(_)), "{e:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!ws.join("ran").exists());
+    task.abort();
+}
+
+#[tokio::test]
+async fn the_host_refuses_environment_variables_that_bwrap_must_not_get() {
+    if toboe::runtime::sandbox::self_test().is_err() {
+        eprintln!("skipped: bwrap does not work here");
+        return;
+    }
+    let dir = base_dir();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let socket = base.join("run.sock");
+    let host = Host::new(HostConfig {
+        allow: vec![PathBuf::from("/bin/sh")],
+        sandbox: sandbox_for(&ws),
+        auto: AutoHidden::default(),
+    });
+    let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
+    for (k, v) in [
+        ("HOME", "/x"),
+        ("A-B", "1"),
+        ("A", "line\nbreak"),
+        ("A B", "1"),
+    ] {
+        let spec = AgentSpec {
+            session_id: SessionId::generate(),
+            agent: "/bin/sh".into(),
+            args: vec!["-c".into(), format!("touch {}/ran", ws.display())],
+            cwd: ws.clone(),
+            env: [(k.to_string(), v.to_string())].into_iter().collect(),
+            backend: Backend::Acp,
+            roots: vec![],
+        };
+        let e = AcpRuntime::new(&socket).start(&spec).await.unwrap_err();
+        assert!(format!("{e:?}").contains("not allowed"), "{k}: {e:?}");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!ws.join("ran").exists());
+    task.abort();
+}
+
+/// 1 行の要求を、ホストのソケットへ送って、1 行の返事を読む。
+async fn raw_call(socket: &Path, method: &str, params: serde_json::Value) -> serde_json::Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let s = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let (r, mut w) = s.into_split();
+    let line = serde_json::json!({"id": "1", "method": method, "params": params});
+    w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    let mut lines = BufReader::new(r).lines();
+    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn the_host_says_hello_with_protocol_2_and_refuses_requests_without_roots() {
+    let Some(fx) = fx().await else { return };
+    let hello = raw_call(&fx.socket, "hello", serde_json::json!({})).await;
+    assert_eq!(
+        hello["result"],
+        serde_json::json!({"protocol": 2, "sandbox": true})
+    );
+    let base = serde_json::json!({
+        "session_id": "s-raw", "command": fx.adapter, "args": [], "cwd": fx.ws, "env": {}
+    });
+    let with = |k: &str, v: serde_json::Value| {
+        let mut b = base.clone();
+        b[k] = v;
+        b
+    };
+    for (what, params) in [
+        ("no roots", base.clone()),
+        (
+            "roots is not an array",
+            with("roots", serde_json::json!("/srv")),
+        ),
+        (
+            "roots has a non-string",
+            with("roots", serde_json::json!(["/srv", 1])),
+        ),
+        (
+            "env value is not a string",
+            with("roots", serde_json::json!([])).tap_env(serde_json::json!({"A": 1})),
+        ),
+    ] {
+        let r = raw_call(&fx.socket, "session.start", params).await;
+        assert_eq!(r["error"]["code"], "bad_request", "{what}: {r}");
+    }
+    // 何も、起動していない
+    assert!(fx.log_text().is_empty());
+}
+
+trait TapEnv {
+    fn tap_env(self, env: serde_json::Value) -> serde_json::Value;
+}
+
+impl TapEnv for serde_json::Value {
+    fn tap_env(mut self, env: serde_json::Value) -> serde_json::Value {
+        self["env"] = env;
+        self
+    }
+}
+
+/// 古い host（プロトコル 1。包まずに起動する）には、`session.start` を送らない。
+#[tokio::test]
+async fn a_start_is_refused_before_it_is_sent_to_a_host_that_does_not_match() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    for reply in [
+        serde_json::json!({"id": "1", "result": {"protocol": 1}}),
+        serde_json::json!({"id": "1", "result": {"protocol": 3, "sandbox": true}}),
+        serde_json::json!({"id": "1", "result": {"protocol": 2, "sandbox": false}}),
+        serde_json::json!({"id": "1", "error": {"code": "unknown_method", "message": "x"}}),
+    ] {
+        let dir = base_dir();
+        let socket = dir.path().join("old.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let methods = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = methods.clone();
+        let reply2 = reply.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                let (r, mut w) = s.into_split();
+                let mut lines = BufReader::new(r).lines();
+                if let Ok(Some(line)) = lines.next_line().await {
+                    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    seen.lock()
+                        .unwrap()
+                        .push(v["method"].as_str().unwrap().to_string());
+                    let _ = w.write_all(format!("{reply2}\n").as_bytes()).await;
+                }
+            }
+        });
+        let spec = AgentSpec {
+            session_id: SessionId::generate(),
+            agent: "/bin/sh".into(),
+            args: vec![],
+            cwd: dir.path().to_path_buf(),
+            env: Default::default(),
+            backend: Backend::Acp,
+            roots: vec![],
+        };
+        let e = AcpRuntime::new(&socket).start(&spec).await.unwrap_err();
+        assert!(matches!(e, RuntimeError::StartFailed(_)), "{reply}: {e:?}");
+        assert!(
+            !methods.lock().unwrap().iter().any(|m| m == "session.start"),
+            "{reply}"
+        );
+        server.abort();
+    }
+}
+
+/// 環境変数の値（API トークン）は、`bwrap` のコマンドラインに出ない。エージェントには、届く。
+#[tokio::test]
+async fn an_environment_value_never_appears_in_the_bwrap_command_line() {
+    if toboe::runtime::sandbox::self_test().is_err() {
+        eprintln!("skipped: bwrap does not work here");
+        return;
+    }
+    let dir = base_dir();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let (ws, run) = (base.join("ws"), base.join("run"));
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let socket = run.join("acp.sock");
+    let host = Host::new(HostConfig {
+        allow: vec![PathBuf::from("/bin/sh")],
+        sandbox: sandbox_for(&ws),
+        auto: AutoHidden::default(),
+    });
+    let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
+    let secret = "tok-0123456789-secret";
+    let spec = AgentSpec {
+        session_id: SessionId::generate(),
+        agent: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                "printf %s \"$API_TOKEN\" > {}/token.txt; sleep 4",
+                ws.display()
+            ),
+        ],
+        cwd: ws.clone(),
+        env: [("API_TOKEN".to_string(), secret.to_string())]
+            .into_iter()
+            .collect(),
+        backend: Backend::Acp,
+        roots: vec![],
+    };
+    let rt = AcpRuntime::new(&socket);
+    let start = tokio::spawn(async move { rt.start(&spec).await });
+    // 動いている間に、`bwrap` のコマンドラインを調べる
+    let marker = ws.to_string_lossy().into_owned();
+    let mut found_bwrap = false;
+    for _ in 0..60 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for e in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&cmd).into_owned();
+            if text.contains(&marker) && text.contains("bwrap") {
+                found_bwrap = true;
+                assert!(
+                    !text.contains(secret),
+                    "the token is on a command line: {text:?}"
+                );
+            }
+        }
+        if found_bwrap && ws.join("token.txt").exists() {
+            break;
+        }
+    }
+    assert!(found_bwrap, "never saw the bwrap process");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("token.txt")).unwrap(),
+        secret
+    );
+    start.abort();
+    task.abort();
 }

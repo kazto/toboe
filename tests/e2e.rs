@@ -701,3 +701,69 @@ async fn toboe_refuses_to_start_where_bwrap_does_not_work() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// `toboe acp-host` は、`--config` が要る。`[sandbox]` がなくても、`bwrap` が動かなくても、起動しない。
+#[test]
+fn acp_host_refuses_to_start_without_a_working_sandbox() {
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let config = config_text(
+        pki.dir.path(),
+        free_port(),
+        "127.0.0.1",
+        &[("laptop", &laptop.cert)],
+        "",
+    );
+    let path = write(pki.dir.path(), "config.toml", &config);
+    let bare = write(
+        pki.dir.path(),
+        "bare.toml",
+        &config.replace("[sandbox]\n", ""),
+    );
+    let sock = pki.dir.path().join("acp.sock");
+    let run = |config: Option<&Path>, path_env: Option<&str>, socket: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_toboe"));
+        c.args(["acp-host", "--socket", socket, "--allow", "/bin/sh"]);
+        if let Some(p) = config {
+            c.args(["--config", p.to_str().unwrap()]);
+        }
+        if let Some(p) = path_env {
+            c.env("PATH", p);
+        }
+        // 起動してしまうと、止まらない。時間で見切る
+        let mut child = c
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break Some(s);
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut err = String::new();
+        std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
+        (status.map_or(Some(-1), |s| s.code()), err)
+    };
+    let (code, err) = run(None, None, sock.to_str().unwrap());
+    assert_eq!(code, Some(1));
+    assert!(err.contains("--config is required"), "{err}");
+    let (code, err) = run(Some(&bare), None, sock.to_str().unwrap());
+    assert_eq!(code, Some(1));
+    assert!(err.contains("[sandbox] section is required"), "{err}");
+    let (code, err) = run(Some(&path), Some("/nonexistent"), sock.to_str().unwrap());
+    assert_eq!(code, Some(1));
+    assert!(err.contains("sandbox does not work here"), "{err}");
+    // `--socket` は、絶対パス（親のディレクトリを隠すため）
+    let (code, err) = run(Some(&path), None, "acp.sock");
+    assert_eq!(code, Some(1));
+    assert!(err.contains("--socket needs an absolute path"), "{err}");
+    assert!(!sock.exists());
+}

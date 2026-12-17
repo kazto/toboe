@@ -91,6 +91,8 @@ pub struct AgentSpec {
     pub env: BTreeMap<String, String>,
     /// 実行基盤。`Acp` のときは、`agent` が実行ファイル（絶対パス）、`args` がその引数。
     pub backend: Backend,
+    /// プロファイルの `workspace_roots`。`Acp` のホストが、アダプタを `bwrap` で包むときに使う（ほかのルートを見せない）。
+    pub roots: Vec<PathBuf>,
 }
 
 /// 起動したセッションを指す。実行基盤の識別子は持たず、セッション ID で引く。

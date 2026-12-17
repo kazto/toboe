@@ -356,7 +356,16 @@ async fn create_session(
     })?;
     // ACP のアダプタは、プロファイルの `acp_command` で決める。ほかは、エージェントごとの起動引数
     let mut pane_env = std::collections::BTreeMap::new();
+    let mut acp_env = std::collections::BTreeMap::new();
     let (agent, args, backend) = if profile.backend == ProfileBackend::Acp {
+        // アダプタは、host が `bwrap` で包む。host は、直接起動するので、`env`・`env_pass` の値を、そのまま渡す
+        // （host の環境は、toboe とは別なので、`env_pass` は、ここで、toboe の環境から取る）
+        acp_env = profile.env.clone();
+        for name in &profile.env_pass {
+            if let Ok(v) = std::env::var(name) {
+                acp_env.insert(name.clone(), v);
+            }
+        }
         (
             profile.acp_command[0].clone(),
             profile.acp_command[1..].to_vec(),
@@ -437,8 +446,13 @@ async fn create_session(
         agent,
         args,
         cwd: resolved.path,
-        env: pane_env,
+        env: if backend == Backend::Acp {
+            acp_env
+        } else {
+            pane_env
+        },
         backend,
+        roots: profile.workspace_roots.clone(),
     };
     if let Err(e) = state.sessions.runtime().start(&spec).await {
         state.sessions.release(&id);

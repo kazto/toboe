@@ -105,6 +105,7 @@ fn spec(id: &SessionId, backend: Backend) -> AgentSpec {
         cwd: "/tmp".into(),
         env: Default::default(),
         backend,
+        roots: vec![],
     }
 }
 

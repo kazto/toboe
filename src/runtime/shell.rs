@@ -23,7 +23,7 @@ pub fn env_ref(name: &str) -> String {
     format!("{ENV_REF}{name}")
 }
 
-fn is_env_name(s: &str) -> bool {
+pub fn is_env_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && !s.starts_with(|c: char| c.is_ascii_digit())

@@ -101,6 +101,7 @@ impl Herdr {
             cwd: self.work(),
             env: BTreeMap::from([("TOBOE_TEST".to_string(), "yes".to_string())]),
             backend: Default::default(),
+            roots: vec![],
         }
     }
 }
@@ -524,6 +525,7 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
         cwd: ws.clone(),
         env: pane_env,
         backend: Default::default(),
+        roots: vec![],
     };
     rt.start(&spec)
         .await

@@ -29,12 +29,18 @@ use crate::runtime::herdr::screen_hash;
 const TAIL_MAX: usize = 32 * 1024;
 /// アダプタが返す 1 行の上限。超えたら、そのセッションを終わらせる。
 const LINE_MAX: usize = 4 * 1024 * 1024;
+/// ホストのプロトコルの番号。client は、`session.start` の前に確かめる（合わなければ、起動しない）。
+pub const PROTOCOL: u64 = 2;
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub struct HostConfig {
     /// 起動してよい実行ファイル（絶対パス）。
     pub allow: Vec<PathBuf>,
+    /// アダプタを包む `bwrap` の設定（設定ファイルの `[sandbox]`）。逃げ道はない。
+    pub sandbox: crate::config::Sandbox,
+    /// 自動で隠すもの（設定ファイルから。ホスト自身のソケットのディレクトリを含む）。
+    pub auto: crate::runtime::sandbox::AutoHidden,
 }
 
 #[derive(Clone, Debug)]
@@ -220,20 +226,62 @@ impl Host {
                 "cwd must be an existing absolute directory",
             ));
         }
-        let mut cmd = Command::new(&command);
-        cmd.args(&args)
-            .current_dir(&cwd)
+        // 環境変数：名前と値を検査する（`bwrap` のプロセスの環境になる。`HOME` は、固定）。文字列でない値は、拒否
+        let mut env = std::collections::BTreeMap::new();
+        if let Some(o) = p["env"].as_object() {
+            for (k, v) in o {
+                let Some(v) = v.as_str() else {
+                    return Err(fail(
+                        "bad_request",
+                        "an environment variable is not allowed",
+                    ));
+                };
+                if !crate::runtime::shell::is_env_name(k)
+                    || k == "HOME"
+                    || v.len() > 4096
+                    || v.chars().any(char::is_control)
+                {
+                    return Err(fail(
+                        "bad_request",
+                        "an environment variable is not allowed",
+                    ));
+                }
+                env.insert(k.clone(), v.to_string());
+            }
+        }
+        // `roots` は必須（古い toboe は、これを送らない。送らない要求を、ほかのルートが見えるまま、通さない）
+        let Some(roots) = p["roots"].as_array().and_then(|a| {
+            a.iter()
+                .map(|v| v.as_str().map(PathBuf::from))
+                .collect::<Option<Vec<PathBuf>>>()
+        }) else {
+            return Err(fail(
+                "bad_request",
+                "roots is required (an array of strings)",
+            ));
+        };
+        // 必ず `bwrap` で包む。隠せないまま起動しない（パスは、ログに出さない）
+        let wrapped = crate::runtime::sandbox::wrap_host(
+            &self.cfg.sandbox,
+            &cwd,
+            &roots,
+            &command.to_string_lossy(),
+            &args,
+            &env,
+            self.cfg.auto.clone(),
+        )
+        .map_err(|e| {
+            tracing::error!(session = %id, error = %e, "the sandbox could not be set up");
+            fail("start_failed", "the agent could not be started")
+        })?;
+        // 値は、`bwrap` の引数ではなく、プロセスの環境で渡す（`/proc/<pid>/cmdline`・`ps` に出さない）
+        // 環境は、`Wrapped::command` が、空にしてから許可した変数だけを入れる
+        let mut cmd = Command::from(wrapped.command());
+        cmd.current_dir(&cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        if let Some(env) = p["env"].as_object() {
-            for (k, v) in env {
-                if let Some(v) = v.as_str() {
-                    cmd.env(k, v);
-                }
-            }
-        }
         let mut child = cmd
             .spawn()
             .map_err(|e| fail("start_failed", format!("cannot start the agent: {e}")))?;
@@ -561,7 +609,8 @@ impl Host {
 
     async fn call(self: &Arc<Self>, method: &str, p: &Value) -> Result<Value, Fail> {
         match method {
-            "hello" => Ok(json!({"protocol": 1})),
+            // 2：アダプタを必ず `bwrap` で包み、`roots` を要る要求にする。古い host（1）は、包まない
+            "hello" => Ok(json!({"protocol": PROTOCOL, "sandbox": true})),
             "session.start" => self.start(p).await,
             "session.list" => Ok(self.list()),
             "session.prompt" => self.prompt(p).await,
