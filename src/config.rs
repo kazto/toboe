@@ -225,7 +225,7 @@ pub struct Audit {
     /// プロンプトや回答の本文を監査ログに記録する。既定は記録しない（設計 5.4）。
     pub log_payloads: bool,
     pub retention_days: u32,
-    /// 監査ログのディレクトリ。日ごとのファイルを置く。`toboe` ユーザーだけが読み書きできる。
+    /// 監査ログのディレクトリ。日ごとのファイルを置く。既定は `$XDG_STATE_HOME/toboe/audit`（未設定時は `~/.local/state/toboe/audit`）。
     pub dir: PathBuf,
 }
 
@@ -234,7 +234,7 @@ impl Default for Audit {
         Self {
             log_payloads: false,
             retention_days: 365,
-            dir: PathBuf::from("/var/lib/toboe/audit"),
+            dir: default_state_path("audit"),
         }
     }
 }
@@ -243,7 +243,7 @@ impl Default for Audit {
 #[serde(deny_unknown_fields, default)]
 pub struct Sessions {
     pub retention_days: u32,
-    /// セッションのメタデータを保存する SQLite のファイル。
+    /// セッションのメタデータを保存する SQLite のファイル。既定は `$XDG_STATE_HOME/toboe/toboe.db`（未設定時は `~/.local/state/toboe/toboe.db`）。
     pub db_path: PathBuf,
 }
 
@@ -251,9 +251,25 @@ impl Default for Sessions {
     fn default() -> Self {
         Self {
             retention_days: 30,
-            db_path: PathBuf::from("/var/lib/toboe/toboe.db"),
+            db_path: default_state_path("toboe.db"),
         }
     }
+}
+
+fn default_state_path(name: &str) -> PathBuf {
+    let xdg = std::env::var("XDG_STATE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    state_home_from(xdg.as_deref(), home.as_deref())
+        .map(|base| base.join("toboe").join(name))
+        .unwrap_or_default()
+}
+
+fn state_home_from(xdg_state_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = xdg_state_home.filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    home.filter(|s| !s.is_empty())
+        .map(|h| PathBuf::from(h).join(".local/state"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -665,5 +681,28 @@ fn check_path(field: &str, path: &Path, p: &mut Vec<String>) {
         p.push(format!("{field}: path must not contain NUL"));
     } else if path.components().any(|c| c == Component::ParentDir) {
         p.push(format!("{field}: {s:?} must not contain '..'"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_home_prefers_xdg_state_home_then_falls_back_to_home() {
+        assert_eq!(
+            state_home_from(Some("/var/tmp/state"), Some("/home/u")),
+            Some(PathBuf::from("/var/tmp/state"))
+        );
+        assert_eq!(
+            state_home_from(Some(""), Some("/home/u")),
+            Some(PathBuf::from("/home/u/.local/state"))
+        );
+        assert_eq!(
+            state_home_from(None, Some("/home/u")),
+            Some(PathBuf::from("/home/u/.local/state"))
+        );
+        assert_eq!(state_home_from(None, Some("")), None);
+        assert_eq!(state_home_from(None, None), None);
     }
 }

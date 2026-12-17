@@ -46,11 +46,11 @@ socket = "/run/toboe-herdr/herdr.sock"   # toboe-agent のホーム（0700）の
 [audit]
 log_payloads = false
 retention_days = 365
-# dir = "/var/lib/toboe/audit"   # 日ごとの JSON Lines。0700 / 0600 で作る
+# dir = "/home/toboe/.local/state/toboe/audit"   # 既定は $XDG_STATE_HOME/toboe/audit（未設定時は ~/.local/state/toboe/audit）。0700 / 0600 で作る
 
 [sessions]
 retention_days = 30
-# db_path = "/var/lib/toboe/toboe.db"   # セッションのメタデータ（本文は保存しない）。0600 で作る
+# db_path = "/home/toboe/.local/state/toboe/toboe.db"   # 既定は $XDG_STATE_HOME/toboe/toboe.db（未設定時は ~/.local/state/toboe/toboe.db）。0600 で作る
 
 # agent と permission_mode は、`exec <agent> ...` としてシェルに入力されるため、
 # [A-Za-z0-9_-] の 1〜32 文字に限る。
