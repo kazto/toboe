@@ -359,7 +359,7 @@ pub fn wrap_with(
     })
 }
 
-/// `toboe acp-host` 用の `wrap`。環境変数は、`bwrap` の引数ではなく、`Wrapped::process_env`（`bwrap` のプロセスの環境）で返す。
+/// `toboe acp-host` 用の `wrap`。環境変数は、`bwrap` の引数ではなく、`HostLaunch`（起動は `HostLaunch::command`。`bwrap` のプロセスの環境になる）で返す。
 /// 値（`env_pass` の API トークンなど）が、`/proc/<pid>/cmdline` や `ps` に出ないようにするため。端末はないので、`TERM` は設定しない。
 pub fn wrap_host(
     cfg: &Sandbox,
