@@ -17,8 +17,6 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-`deploy/bin/` のシェルスクリプトは、CI で ShellCheck にかける。
-
 ## 設定ファイルの確認
 
 ```sh

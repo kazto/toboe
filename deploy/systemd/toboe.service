@@ -1,19 +1,17 @@
 [Unit]
 Description=toboe gateway
 Documentation=https://github.com/kazto/toboe/blob/main/docs/deployment.md
-# tailnet のアドレスに bind するので、tailscaled の後に起動する
-After=network-online.target tailscaled.service toboe-herdr.service
-Wants=network-online.target tailscaled.service
+After=toboe-herdr.service
 Requires=toboe-herdr.service
 
 [Service]
 Type=simple
-User=toboe
-Group=toboe
 UMask=0077
-# 設定の誤り（`~`、0.0.0.0 への bind、未知のキーなど）は、起動前に分かる
-ExecStartPre=/usr/bin/toboe --config /etc/toboe/config.toml --check-config
-ExecStart=/usr/bin/toboe --config /etc/toboe/config.toml
+# 設定・権限の誤り（`~`、0.0.0.0 への bind、未知のキー、`pane_history = true` 等）は起動前に分かる。
+# user unit で名前空間を使う制限を有効にすると、自分の UID だけをマップしたユーザー名前空間になり
+# `/` 等（root 所有）が 65534 に見えるため、`+` で名前空間の外から正確な所有者検査を行う。
+ExecStartPre=+%h/.local/bin/toboe --config %h/.config/toboe/config.toml --check-config
+ExecStart=%h/.local/bin/toboe --config %h/.config/toboe/config.toml
 # 許可リストの再読み込み（設計 5.2）
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
@@ -23,15 +21,15 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/toboe
-ProtectHome=yes
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/toboe -%t/toboe -%t/toboe-acp
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictSUIDSGID=yes
+PrivateUsers=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 SystemCallArchitectures=native
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target
