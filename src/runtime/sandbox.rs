@@ -111,6 +111,9 @@ pub struct AutoHidden {
 
 /// ホームの外にある、既知の外部ソケット。つながると、サンドボックスの外で、何かができてしまう
 /// （Docker・podman は root 相当、tailscaled は tailnet の操作、システムバスは polkit 経由の操作）。
+/// `AutoHidden` で、既知の外部ソケットに付ける名前。
+pub const EXTERNAL_SOCKET: &str = "a well-known external socket";
+
 pub const EXTERNAL_SOCKETS: [&str; 5] = [
     "/run/docker.sock",
     "/var/run/docker.sock",
@@ -290,7 +293,13 @@ pub fn wrap_with(
         }
     }
     for (what, f) in &ctx.auto.files {
-        match resolve(f).map_err(|kind| SandboxError { what, kind })? {
+        let found = match resolve(f) {
+            Ok(r) => r,
+            // 他人の（root の）ディレクトリの奥にある外部ソケット：自分も入れないので、エージェントも、つなげない
+            Err(std::io::ErrorKind::PermissionDenied) if *what == EXTERNAL_SOCKET => None,
+            Err(kind) => return Err(SandboxError { what, kind }),
+        };
+        match found {
             Some(r) if !r.is_dir() => hide_files.push(r),
             _ => {}
         }
@@ -1138,6 +1147,59 @@ mod tests {
         // 隠さなければ、見える（テストの前提）
         assert_eq!(std::fs::read_to_string(&key).unwrap(), "PRIVATE KEY");
         assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+    }
+
+    /// 他人のディレクトリの奥にある外部ソケット（権限がなく解決できない）は、飛ばす。自分のファイルは、飛ばさない。
+    #[test]
+    fn an_external_socket_behind_a_forbidden_directory_is_skipped_but_own_files_are_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let locked = base.join("locked");
+        std::fs::create_dir_all(locked.join("x")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::metadata(locked.join("x")).is_ok() {
+            // root では、権限が効かない
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return;
+        }
+        let none = std::collections::BTreeMap::new();
+        let free = base.join("free");
+        std::fs::create_dir_all(&free).unwrap();
+        let go = |name: &'static str| {
+            let ctx = Ctx {
+                runtime_dir: base.join("no-runtime"),
+                home: base.join("no-home"),
+                server_env: vec![],
+                auto: AutoHidden {
+                    dirs: vec![],
+                    files: vec![(name, locked.join("x/s.sock"))],
+                },
+            };
+            let c = Sandbox {
+                hide: vec![],
+                home: None,
+                share: vec![],
+                share_ro: vec![],
+            };
+            wrap_with(
+                &c,
+                &free,
+                &[],
+                "claude",
+                &[],
+                &EnvSpec {
+                    explicit: &none,
+                    pass: &[],
+                },
+                &ctx,
+            )
+        };
+        let external = go(EXTERNAL_SOCKET);
+        let own = go("server.tls_key");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(external.is_ok());
+        assert_eq!(own.unwrap_err().kind, std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]
