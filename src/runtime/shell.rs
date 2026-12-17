@@ -13,6 +13,23 @@ pub enum ExecLineError {
     BadArgument,
 }
 
+/// この文字で始まる引数は、リテラルではなく、**pane のシェルの環境変数への参照**（`"$NAME"`）にする。
+/// `bwrap --setenv NAME "$NAME"` のように、秘密の値を、入力する行（画面に出る）に書かずに渡すため。
+/// 引数は、サーバ側で作ったものだけ（クライアントの入力は、混ぜない）。
+pub const ENV_REF: char = '\u{1}';
+
+/// 環境変数への参照の引数を作る。
+pub fn env_ref(name: &str) -> String {
+    format!("{ENV_REF}{name}")
+}
+
+fn is_env_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// 値を、シェルが 1 語として扱うようにシングルクォートで囲む。`'` は `'\''` にする。
 pub fn quote(arg: &str) -> String {
     let mut out = String::with_capacity(arg.len() + 2);
@@ -44,6 +61,13 @@ pub fn exec_line(agent: &str, args: &[String]) -> Result<String, ExecLineError> 
     }
     let mut line = format!("exec {agent}");
     for a in args {
+        if let Some(name) = a.strip_prefix(ENV_REF) {
+            if !is_env_name(name) {
+                return Err(ExecLineError::BadArgument);
+            }
+            line.push_str(&format!(" \"${name}\""));
+            continue;
+        }
         // 改行は、その場でコマンドを区切ってしまう。端末の制御文字も、入力を壊す
         if a.chars().any(char::is_control) {
             return Err(ExecLineError::BadArgument);
@@ -70,6 +94,21 @@ mod tests {
             "exec claude '--permission-mode' 'default' || exit 1"
         );
         assert_eq!(exec_line("codex", &[]).unwrap(), "exec codex || exit 1");
+    }
+
+    #[test]
+    fn an_env_ref_becomes_a_quoted_variable_and_only_for_valid_names() {
+        assert_eq!(
+            exec_line("bwrap", &s(&["--setenv", "KEY", &env_ref("KEY")])).unwrap(),
+            "exec bwrap '--setenv' 'KEY' \"$KEY\" || exit 1"
+        );
+        for bad in ["", "1A", "A-B", "A B", "A;B", "A$B", "A\"B"] {
+            assert_eq!(
+                exec_line("bwrap", &[env_ref(bad)]),
+                Err(ExecLineError::BadArgument),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

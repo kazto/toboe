@@ -120,7 +120,7 @@ fn config_text(
          tls_key = \"{d}/server.key\"\nclient_ca = \"{d}/ca.crt\"\n{extra_server}\n\
          [sessions]\ndb_path = \"{d}/toboe.db\"\n\
          [audit]\ndir = \"{d}/audit\"\n\
-         [runtime.herdr]\nsocket = \"/run/toboe-herdr/herdr.sock\"\n\
+         [sandbox]\n[runtime.herdr]\nsocket = \"/run/toboe-herdr/herdr.sock\"\n\
          [profiles.claude]\nagent = \"claude\"\nworkspace_roots = [\"/srv/src\"]\n"
     );
     for (name, cert) in clients {
@@ -640,5 +640,64 @@ fn check_config_checks_parent_directory_of_relative_config_path() {
     assert!(
         err.contains("config file") && err.contains("its directory") && err.contains("755"),
         "{err}"
+    );
+}
+
+/// `bwrap` が動かない環境では、起動も `--check-config` も、拒否する（サンドボックスに、逃げ道はない）。
+#[tokio::test]
+async fn toboe_refuses_to_start_where_bwrap_does_not_work() {
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let port = free_port();
+    let config = config_text(
+        pki.dir.path(),
+        port,
+        "127.0.0.1",
+        &[("laptop", &laptop.cert)],
+        "",
+    );
+    let path = write(pki.dir.path(), "config.toml", &config);
+    // PATH に `bwrap` がない。起動（サーバ）は、止まらずに動き続けないよう、時間で見切る
+    for extra in [&["--check-config"][..], &[][..]] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_toboe"))
+            .args(["--config", path.to_str().unwrap()])
+            .args(extra)
+            .env("PATH", "/nonexistent")
+            .env_remove("TOBOE_PERMS_STRICT")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break Some(s);
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut err = String::new();
+        std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut err).unwrap();
+        let status = status.unwrap_or_else(|| panic!("{extra:?}: still running (it must refuse)"));
+        assert_eq!(status.code(), Some(1), "{extra:?}: {err}");
+        assert!(
+            err.contains("sandbox does not work here") && err.contains("install bubblewrap"),
+            "{extra:?}: {err}"
+        );
+    }
+    // 動くときは、通る
+    let out = Command::new(env!("CARGO_BIN_EXE_toboe"))
+        .args(["--config", path.to_str().unwrap(), "--check-config"])
+        .env_remove("TOBOE_PERMS_STRICT")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }

@@ -355,6 +355,7 @@ async fn create_session(
         ApiError::new(status, e.code(), e.client_message())
     })?;
     // ACP のアダプタは、プロファイルの `acp_command` で決める。ほかは、エージェントごとの起動引数
+    let mut pane_env = std::collections::BTreeMap::new();
     let (agent, args, backend) = if profile.backend == ProfileBackend::Acp {
         (
             profile.acp_command[0].clone(),
@@ -367,29 +368,38 @@ async fn create_session(
             "agent_not_supported",
             "this agent is not supported yet",
         ))?;
-        // サンドボックスがあれば、`bwrap` で包む。ワークスペースは、判定ずみのパスを bind mount する
-        match state.config.sandbox.as_ref().filter(|_| profile.sandbox) {
-            Some(sb) => {
-                let (cmd, wrapped) = crate::runtime::sandbox::wrap(
-                    sb,
-                    &resolved.path,
-                    &profile.workspace_roots,
-                    &profile.agent,
-                    &args,
-                )
-                .map_err(|e| {
-                    // 隠せないまま起動しない（パスは、ログに出さない）
-                    tracing::error!(error = %e, "the sandbox could not be set up");
-                    ApiError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "start_failed",
-                        "the agent could not be started",
-                    )
-                })?;
-                (cmd, wrapped, Backend::Herdr)
-            }
-            None => (profile.agent.clone(), args, Backend::Herdr),
-        }
+        // 必ず、`bwrap` で包む（逃げ道はない。設定の検査が、`[sandbox]` と `sandbox = true` を要求する）。
+        // ワークスペースは、判定ずみのパスを bind mount する
+        let internal = || {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "internal error",
+            )
+        };
+        let sb = state.config.sandbox.as_ref().ok_or_else(internal)?;
+        let w = crate::runtime::sandbox::wrap(
+            sb,
+            &resolved.path,
+            &profile.workspace_roots,
+            &profile.agent,
+            &args,
+            &crate::runtime::sandbox::EnvSpec {
+                explicit: &profile.env,
+                pass: &profile.env_pass,
+            },
+        )
+        .map_err(|e| {
+            // 隠せないまま起動しない（パスは、ログに出さない）
+            tracing::error!(error = %e, "the sandbox could not be set up");
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "start_failed",
+                "the agent could not be started",
+            )
+        })?;
+        pane_env = w.pane_env;
+        (w.command, w.args, Backend::Herdr)
     };
 
     // 終わったセッションが、枠を占めたままにならないよう、先に状態を更新する
@@ -426,7 +436,7 @@ async fn create_session(
         agent,
         args,
         cwd: resolved.path,
-        env: Default::default(),
+        env: pane_env,
         backend,
     };
     if let Err(e) = state.sessions.runtime().start(&spec).await {

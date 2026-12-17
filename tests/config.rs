@@ -14,6 +14,7 @@ client_ca = "/etc/toboe/ca.crt"
 name = "laptop"
 spki_sha256 = "00000000000000000000000000000000000000000000000000000000000000aa"
 
+[sandbox]
 [runtime.herdr]
 socket = "/run/toboe-herdr/herdr.sock"
 
@@ -497,12 +498,12 @@ fn answer_kinds_are_validated() {
 
 #[test]
 fn sandbox_paths_are_validated() {
-    let ok = format!(
-        "{MINIMAL}\n[sandbox]\nhide = [\"/run/toboe-herdr\"]\nhome = \"/var/lib/toboe-agent\"\nshare = [\"/var/lib/toboe-agent/.claude\"]\n"
+    let ok = MINIMAL.replace(
+        "[sandbox]\n",
+        "[sandbox]\nhide = [\"/run/toboe-herdr\"]\nshare = [\"/var/lib/toboe-agent/.claude\"]\n",
     );
     let c = Config::parse(&ok).unwrap();
     assert!(c.sandbox.is_some() && c.profiles["claude"].sandbox);
-    assert!(Config::parse(MINIMAL).unwrap().sandbox.is_none());
     assert_rejected(
         &ok.replace("\"/run/toboe-herdr\"", "\"run\""),
         "sandbox.hide",
@@ -530,4 +531,56 @@ fn sandbox_paths_are_validated() {
         ),
         "overlaps sandbox.hide",
     );
+}
+
+#[test]
+fn the_sandbox_is_required_and_cannot_be_turned_off() {
+    let no_sandbox = MINIMAL.replace("[sandbox]\n", "");
+    assert!(!no_sandbox.contains("[sandbox]"));
+    assert_rejected(&no_sandbox, "[sandbox] section is required");
+    // プロファイルで外せない
+    assert_rejected(
+        &format!("{MINIMAL}sandbox = false\n"),
+        "sandbox: false is not allowed",
+    );
+    assert!(Config::parse(&format!("{MINIMAL}sandbox = true\n")).is_ok());
+}
+
+#[test]
+fn the_sandbox_home_must_be_the_real_home() {
+    let home = toboe::runtime::sandbox::real_home().unwrap();
+    let with_home =
+        |h: &str| MINIMAL.replace("[sandbox]\n", &format!("[sandbox]\nhome = \"{h}\"\n"));
+    assert!(Config::parse(&with_home(home.to_str().unwrap())).is_ok());
+    assert!(
+        Config::parse(MINIMAL).is_ok(),
+        "omitted: the real home is used"
+    );
+    assert_rejected(
+        &with_home("/definitely/not/the/home"),
+        "real home directory",
+    );
+}
+
+#[test]
+fn profile_environment_variables_are_validated() {
+    let ok = format!(
+        "{MINIMAL}env = {{ CLAUDE_CONFIG_DIR = \"/data/claude\" }}\nenv_pass = [\"ANTHROPIC_API_KEY\"]\n"
+    );
+    let c = Config::parse(&ok).unwrap();
+    assert_eq!(
+        c.profiles["claude"].env["CLAUDE_CONFIG_DIR"],
+        "/data/claude"
+    );
+    assert_eq!(c.profiles["claude"].env_pass, ["ANTHROPIC_API_KEY"]);
+    for (bad, what) in [
+        ("env = { HOME = \"/x\" }\n", "HOME is fixed"),
+        ("env = { \"A B\" = \"x\" }\n", "not a valid variable name"),
+        ("env = { A = \"x\\ny\" }\n", "control characters"),
+        ("env_pass = [\"1X\"]\n", "not a valid variable name"),
+        ("env_pass = [\"HOME\"]\n", "already set"),
+        ("env = { A = \"x\" }\nenv_pass = [\"A\"]\n", "already set"),
+    ] {
+        assert_rejected(&format!("{MINIMAL}{bad}"), what);
+    }
 }

@@ -319,7 +319,7 @@ async fn reload_from_file_swaps_the_list_and_keeps_it_when_the_file_is_invalid()
         let mut text = String::from(
             "[server]\nlisten = \"100.64.0.10:8443\"\ntls_cert = \"/etc/toboe/server.crt\"\n\
              tls_key = \"/etc/toboe/server.key\"\nclient_ca = \"/etc/toboe/ca.crt\"\n\
-             [runtime.herdr]\nsocket = \"/run/toboe-herdr/herdr.sock\"\n\
+             [sandbox]\n[runtime.herdr]\nsocket = \"/run/toboe-herdr/herdr.sock\"\n\
              [profiles.claude]\nagent = \"claude\"\nworkspace_roots = [\"/srv/src\"]\n",
         );
         for (name, cert) in clients {

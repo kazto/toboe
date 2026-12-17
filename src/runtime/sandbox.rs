@@ -70,6 +70,115 @@ fn current_runtime_dir() -> PathBuf {
     runtime_dir(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), euid)
 }
 
+/// 実際のホームディレクトリ（`getpwuid` の値。環境変数 `HOME` は信用しない）。
+pub fn real_home() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStringExt;
+    let uid = rustix::process::geteuid().as_raw();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        // SAFETY: `getpwuid_r` に、有効なバッファと出力先を渡す。結果は、バッファが生きている間にだけ読み、
+        // `pw_dir`（NUL 終端）を、すぐに所有する値へコピーする。
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut out: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut out)
+        };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || out.is_null() || pwd.pw_dir.is_null() {
+            return None;
+        }
+        let dir = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes().to_vec();
+        if dir.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(std::ffi::OsString::from_vec(dir)));
+    }
+}
+
+/// 起動のときの、サーバ側の状況。テストで差し替えられるよう、分けてある。
+pub struct Ctx {
+    pub runtime_dir: PathBuf,
+    /// 実際のホーム。常に、空の tmpfs で覆う。
+    pub home: PathBuf,
+    /// サーバ（toboe）の環境変数。エージェントに渡すものの、値の取得元。
+    pub server_env: Vec<(String, String)>,
+}
+
+impl Ctx {
+    pub fn current() -> Result<Self, SandboxError> {
+        Ok(Self {
+            runtime_dir: current_runtime_dir(),
+            home: real_home().ok_or(SandboxError {
+                what: "home",
+                kind: std::io::ErrorKind::NotFound,
+            })?,
+            server_env: std::env::vars().collect(),
+        })
+    }
+}
+
+/// エージェントに渡す環境変数の、プロファイルでの指定。
+pub struct EnvSpec<'a> {
+    /// 値まで書いた変数（パスなど。秘密は書かない）。
+    pub explicit: &'a std::collections::BTreeMap<String, String>,
+    /// サーバの環境から、値を取る変数の名前。値は、画面に出ないよう、pane の環境経由で渡す。
+    pub pass: &'a [String],
+}
+
+/// 包んだあとの起動の指定。
+#[derive(Debug)]
+pub struct Wrapped {
+    /// 起動するコマンド（PATH から探す `bwrap`）。
+    pub command: String,
+    pub args: Vec<String>,
+    /// pane の環境に足す変数（`pass` の値）。`args` の中から、`$NAME` で参照される。
+    pub pane_env: std::collections::BTreeMap<String, String>,
+}
+
+/// 環境変数の許可リスト。`bwrap --clearenv` のあとに、これだけを `--setenv` する。
+/// 返すのは、`(名前, 値)`。値が `env_ref` なら、pane の環境の参照。
+///
+/// - 常に：`HOME`（実際のホーム）、`PATH`、`LANG`、`LC_*`（サーバの環境から）、`TERM`（pane の端末のもの）
+/// - プロファイルの `env`（値つき）と `pass`（名前だけ。サーバの環境から値を取る）
+fn allowed_env(
+    ctx: &Ctx,
+    env: &EnvSpec,
+) -> (
+    Vec<(String, String)>,
+    std::collections::BTreeMap<String, String>,
+) {
+    use crate::runtime::shell::env_ref;
+    let clean = |v: &str| !v.chars().any(char::is_control);
+    let mut out: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut pane = std::collections::BTreeMap::new();
+    out.insert("HOME".into(), ctx.home.to_string_lossy().into_owned());
+    // 端末の種類は、pane（herdr が作る端末）のもの。サーバ（systemd）の環境には、ない
+    out.insert("TERM".into(), env_ref("TERM"));
+    for (k, v) in &ctx.server_env {
+        let wanted = k == "PATH" || k == "LANG" || (k.starts_with("LC_") && k.len() > 3);
+        let plain = k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if wanted && plain && clean(v) {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    for (k, v) in env.explicit {
+        out.insert(k.clone(), v.clone());
+    }
+    for name in env.pass {
+        if let Some((_, v)) = ctx.server_env.iter().find(|(k, _)| k == name)
+            && clean(v)
+        {
+            out.insert(name.clone(), env_ref(name));
+            pane.insert(name.clone(), v.clone());
+        }
+    }
+    (out.into_iter().collect(), pane)
+}
+
 /// 設定から、`bwrap` に渡す引数を作る。**パスは、ここで解決する**：存在しないものは飛ばし、
 /// シンボリックリンクは解決先を使う（`workspace_roots` の扱いと同じ）。
 ///
@@ -80,35 +189,36 @@ pub fn wrap(
     roots: &[PathBuf],
     agent: &str,
     args: &[String],
-) -> Result<(String, Vec<String>), SandboxError> {
-    wrap_with(cfg, workspace, roots, agent, args, &current_runtime_dir())
+    env: &EnvSpec,
+) -> Result<Wrapped, SandboxError> {
+    wrap_with(cfg, workspace, roots, agent, args, env, &Ctx::current()?)
 }
 
-/// `wrap`。ランタイムディレクトリを、引数で渡す（テスト用）。
+/// `wrap`。サーバ側の状況を、引数で渡す（テスト用）。
 pub fn wrap_with(
     cfg: &Sandbox,
     workspace: &Path,
     roots: &[PathBuf],
     agent: &str,
     args: &[String],
-    runtime_dir: &Path,
-) -> Result<(String, Vec<String>), SandboxError> {
+    env: &EnvSpec,
+    ctx: &Ctx,
+) -> Result<Wrapped, SandboxError> {
     let mut hide = Vec::new();
     // 設定の `hide` と、常に隠すランタイムディレクトリ。どちらも、解決できなければ失敗
     for h in cfg
         .hide
         .iter()
         .map(|h| (h, "hide"))
-        .chain([(&runtime_dir.to_path_buf(), "runtime_dir")])
+        .chain([(&ctx.runtime_dir, "runtime_dir")])
     {
         if let Some(r) = resolve_hide(h.0, h.1)? {
             hide.push(r);
         }
     }
-    let home = match cfg.home.as_deref() {
-        Some(h) => resolve_hide(h, "home")?,
-        None => None,
-    };
+    // ホームは、設定ではなく、実際のものを、常に覆う（解決できなければ失敗）
+    let home = resolve_hide(&ctx.home, "home")?;
+    let (setenv, pane_env) = allowed_env(ctx, env);
     let resolved = Resolved {
         hide,
         home,
@@ -129,11 +239,16 @@ pub fn wrap_with(
         // 呼び出し側で解決ずみ。念のため、もう一度（なければ、そのまま）
         workspace: resolve_lenient(workspace, "workspace", false)
             .unwrap_or_else(|| workspace.to_path_buf()),
+        env: setenv,
     };
-    Ok(("bwrap".into(), bwrap_args(&resolved, agent, args)))
+    Ok(Wrapped {
+        command: "bwrap".into(),
+        args: bwrap_args(&resolved, agent, args),
+        pane_env,
+    })
 }
 
-/// 解決ずみのパス。
+/// 解決ずみのパスと、環境変数。
 pub struct Resolved {
     pub hide: Vec<PathBuf>,
     pub home: Option<PathBuf>,
@@ -141,6 +256,59 @@ pub struct Resolved {
     pub share: Vec<PathBuf>,
     pub share_ro: Vec<PathBuf>,
     pub workspace: PathBuf,
+    /// `--setenv` する変数（`--clearenv` のあと）。
+    pub env: Vec<(String, String)>,
+}
+
+/// 起動時の自己テスト：`bwrap` が、この環境で動くか。動かなければ、エージェントを包めないので、
+/// toboe を起動しない。Ubuntu 24.04 などは、AppArmor が、非特権のユーザー名前空間を制限している。
+pub fn self_test() -> Result<(), String> {
+    self_test_with("bwrap")
+}
+
+fn self_test_with(program: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(["--ro-bind", "/", "/", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "cannot run bwrap ({}); install bubblewrap (the sandbox is required)",
+                e.kind()
+            )
+        })?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("bwrap did not finish within 10 seconds".into());
+            }
+            Err(e) => return Err(format!("cannot wait for bwrap ({})", e.kind())),
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut msg = String::new();
+    if let Some(mut e) = child.stderr.take() {
+        use std::io::Read;
+        let _ = e.by_ref().take(2000).read_to_string(&mut msg);
+    }
+    Err(format!(
+        "`bwrap --ro-bind / / true` failed ({status}): {}. Unprivileged user namespaces may be \
+         restricted (on Ubuntu 24.04: kernel.apparmor_restrict_unprivileged_userns, or an AppArmor \
+         profile for bwrap)",
+        msg.trim()
+    ))
 }
 
 /// `bwrap` の引数の全部（`--` のあとに、エージェントと引数が続く）。
@@ -160,6 +328,11 @@ pub fn bwrap_args(r: &Resolved, agent: &str, args: &[String]) -> Vec<String> {
     push(&["--tmpfs", "/tmp"]);
     // ほかのプロセス（herdr、toboe）が見えない・触れない
     push(&["--unshare-pid", "--unshare-ipc"]);
+    // 環境変数は、許可したものだけ（`SSH_AUTH_SOCK` や、API トークンを、引き継がない）
+    push(&["--clearenv"]);
+    for (k, v) in &r.env {
+        push(&["--setenv", k, v]);
+    }
 
     if let Some(home) = &r.home {
         push(&["--tmpfs", &p(home)]);
@@ -195,6 +368,28 @@ mod tests {
             .unwrap_or_else(|| panic!("{seq:?} not in {a:?}"))
     }
 
+    /// テスト用：サーバ側の状況を、固定して、`wrap_with` を呼ぶ（環境変数なし。ホームは、`cfg.home` か、ないパス）。
+    fn tw(
+        c: &Sandbox,
+        ws: &Path,
+        roots: &[PathBuf],
+        agent: &str,
+        args: &[String],
+        run: &Path,
+    ) -> Result<(String, Vec<String>), SandboxError> {
+        let ctx = Ctx {
+            runtime_dir: run.to_path_buf(),
+            home: c.home.clone().unwrap_or_else(|| run.join("no-home")),
+            server_env: vec![],
+        };
+        let none = std::collections::BTreeMap::new();
+        let env = EnvSpec {
+            explicit: &none,
+            pass: &[],
+        };
+        wrap_with(c, ws, roots, agent, args, &env, &ctx).map(|w| (w.command, w.args))
+    }
+
     fn bwrap_usable() -> bool {
         std::process::Command::new("bwrap")
             .args(["--ro-bind", "/", "/", "true"])
@@ -216,6 +411,7 @@ mod tests {
             share: vec!["/var/lib/toboe-agent/.claude".into()],
             share_ro: vec!["/etc/ssl/x".into()],
             workspace: "/var/lib/toboe-agent/src/proj".into(),
+            env: vec![("A".into(), "1".into())],
         };
         let a = bwrap_args(&r, "claude", &["--x".into(), "a b".into()]);
         assert_eq!(&a[..3], ["--ro-bind", "/", "/"]);
@@ -276,7 +472,7 @@ mod tests {
             share_ro: vec![base.join("no-such-ro")],
         };
         let roots = vec![root_link, base.join("no-such-root")];
-        let (cmd, a) = wrap_with(
+        let (cmd, a) = tw(
             &cfg,
             &ws,
             &roots,
@@ -291,7 +487,14 @@ mod tests {
         assert!(has(&a, &["--tmpfs", &s(&hidden)]), "{a:?}");
         assert!(has(&a, &["--tmpfs", &s(&real)]), "{a:?}");
         assert!(has(&a, &["--tmpfs", &s(&root)]), "{a:?}");
-        assert!(!a.iter().any(|x| x.contains("link")), "{a:?}");
+        // `HOME` の値（解決しない、実際のホームの名前）は、除く
+        let hm = a.iter().position(|x| x == "HOME").unwrap();
+        assert!(
+            !a.iter()
+                .enumerate()
+                .any(|(i, x)| i != hm + 1 && x.contains("link")),
+            "{a:?}"
+        );
         // ないものと、ディレクトリでない hide は、飛ばす
         assert!(!a.iter().any(|x| x.contains("no-such")), "{a:?}");
         assert!(
@@ -335,7 +538,7 @@ mod tests {
         };
         let roots = vec![base.join("root-link"), base.join("no-such-root")];
         let ws = base.join("real/proj");
-        let (cmd, args) = wrap_with(
+        let (cmd, args) = tw(
             &cfg,
             &ws,
             &roots,
@@ -377,7 +580,7 @@ mod tests {
             share: vec![],
             share_ro: vec![],
         };
-        let (_, a) = wrap_with(&c, &ws, &[], "claude", &[], &run).unwrap();
+        let (_, a) = tw(&c, &ws, &[], "claude", &[], &run).unwrap();
         let s = |x: &Path| x.to_string_lossy().into_owned();
         let hide = pos(&a, &["--tmpfs", &s(&run)]);
         let bind = pos(&a, &["--bind", &s(&ws), &s(&ws)]);
@@ -413,7 +616,7 @@ mod tests {
             "test ! -e {0} && ! python3 -c \"import socket;s=socket.socket(socket.AF_UNIX);s.connect('{0}')\" 2>/dev/null",
             sock.display()
         );
-        let (cmd, args) = wrap_with(&c, &ws, &[], "bash", &["-c".into(), probe], &run).unwrap();
+        let (cmd, args) = tw(&c, &ws, &[], "bash", &["-c".into(), probe], &run).unwrap();
         let out = std::process::Command::new(cmd).args(args).output().unwrap();
         assert!(
             out.status.success(),
@@ -421,7 +624,7 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         // 隠さなければ、見える（このテストが、意味を持つことの確認）
-        let (cmd, args) = wrap_with(
+        let (cmd, args) = tw(
             &c,
             &ws,
             &[],
@@ -475,7 +678,15 @@ mod tests {
             "org.freedesktop.systemd1.Manager",
             "Version",
         ];
-        let (cmd, args) = wrap(&c, &ws, &[], "busctl", &probe.map(String::from)).unwrap();
+        let (cmd, args) = tw(
+            &c,
+            &ws,
+            &[],
+            "busctl",
+            &probe.map(String::from),
+            &current_runtime_dir(),
+        )
+        .unwrap();
         let out = std::process::Command::new(cmd).args(args).output().unwrap();
         assert!(
             !out.status.success(),
@@ -505,7 +716,7 @@ mod tests {
                 share,
                 share_ro: vec![],
             };
-            wrap_with(&c, &ws, &roots, "claude", &[], &none)
+            tw(&c, &ws, &roots, "claude", &[], &none)
         };
         let e = run(vec![a.clone()], None, vec![], vec![]).unwrap_err();
         assert_eq!(e.what, "hide");
@@ -542,7 +753,7 @@ mod tests {
             share: vec![],
             share_ro: vec![],
         };
-        let r = wrap_with(&c, &base, &[], "claude", &[], &base.join("none"));
+        let r = tw(&c, &base, &[], "claude", &[], &base.join("none"));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
         if !denied {
             eprintln!("skipped: running as root");
@@ -550,6 +761,178 @@ mod tests {
         }
         let e = r.unwrap_err();
         assert_eq!(e.kind, std::io::ErrorKind::PermissionDenied);
+    }
+
+    fn ctx(env: &[(&str, &str)]) -> Ctx {
+        Ctx {
+            runtime_dir: "/nonexistent-runtime".into(),
+            home: "/home/agent".into(),
+            server_env: env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_environment_is_cleared_and_only_the_allowlist_is_passed() {
+        let server = ctx(&[
+            ("PATH", "/usr/bin"),
+            ("LANG", "ja_JP.UTF-8"),
+            ("LC_ALL", "C"),
+            ("LC_", "bare prefix is not LC_*"),
+            ("SSH_AUTH_SOCK", "/run/user/1/ssh"),
+            ("ANTHROPIC_API_KEY", "key"),
+            ("HOME", "/somewhere/else"),
+            ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/x"),
+            ("LC_BAD", "a\nb"),
+        ]);
+        let none = std::collections::BTreeMap::new();
+        let (env, pane) = allowed_env(
+            &server,
+            &EnvSpec {
+                explicit: &none,
+                pass: &[],
+            },
+        );
+        let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["HOME", "LANG", "LC_ALL", "PATH", "TERM"]);
+        let get = |n: &str| env.iter().find(|(k, _)| k == n).unwrap().1.clone();
+        assert_eq!(
+            get("HOME"),
+            "/home/agent",
+            "the real home, not $HOME of the server env"
+        );
+        assert_eq!(
+            get("TERM"),
+            crate::runtime::shell::env_ref("TERM"),
+            "the pane's terminal"
+        );
+        assert!(pane.is_empty());
+    }
+
+    #[test]
+    fn profile_variables_override_and_passed_ones_are_referenced_not_inlined() {
+        let server = ctx(&[
+            ("PATH", "/usr/bin"),
+            ("API_TOKEN", "s3cret"),
+            ("OTHER", "x"),
+        ]);
+        let explicit = std::collections::BTreeMap::from([
+            ("CLAUDE_CONFIG_DIR".to_string(), "/data/claude".to_string()),
+            ("PATH".to_string(), "/custom".to_string()),
+        ]);
+        let pass = vec!["API_TOKEN".to_string(), "NOT_SET".to_string()];
+        let (env, pane) = allowed_env(
+            &server,
+            &EnvSpec {
+                explicit: &explicit,
+                pass: &pass,
+            },
+        );
+        let get = |n: &str| env.iter().find(|(k, _)| k == n).map(|x| x.1.clone());
+        assert_eq!(get("CLAUDE_CONFIG_DIR").as_deref(), Some("/data/claude"));
+        assert_eq!(get("PATH").as_deref(), Some("/custom"));
+        assert_eq!(get("OTHER"), None);
+        assert_eq!(get("NOT_SET"), None, "unset names are skipped");
+        // 値は、入力する行に出さない（pane の環境で渡し、`$API_TOKEN` で参照する）
+        assert_eq!(
+            get("API_TOKEN"),
+            Some(crate::runtime::shell::env_ref("API_TOKEN"))
+        );
+        assert_eq!(pane.get("API_TOKEN").map(String::as_str), Some("s3cret"));
+        assert!(!env.iter().any(|(_, v)| v.contains("s3cret")));
+    }
+
+    #[test]
+    fn the_real_home_is_found_through_the_password_database() {
+        let h = real_home().expect("this user has a home directory");
+        assert!(h.is_absolute());
+    }
+
+    #[test]
+    fn the_self_test_reports_a_missing_or_failing_bwrap() {
+        assert!(self_test_with("true").is_ok());
+        let e = self_test_with("false").unwrap_err();
+        assert!(e.contains("failed") && e.contains("user namespaces"), "{e}");
+        let e = self_test_with("bwrap-does-not-exist-xyz").unwrap_err();
+        assert!(
+            e.contains("cannot run bwrap") && e.contains("install bubblewrap"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_real_self_test_passes_where_bwrap_works() {
+        if bwrap_usable() {
+            assert_eq!(self_test(), Ok(()));
+        } else {
+            assert!(self_test().is_err());
+        }
+    }
+
+    /// 実際の `bwrap` で、環境変数が、許可したものだけになる。
+    #[test]
+    fn real_bwrap_passes_only_the_allowed_environment() {
+        if !bwrap_usable() {
+            eprintln!("skipped: bwrap cannot run here");
+            return;
+        }
+        let d = tempfile::Builder::new()
+            .prefix("sb")
+            .tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+            .unwrap();
+        let base = std::fs::canonicalize(d.path()).unwrap();
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let c = Sandbox {
+            hide: vec![],
+            home: None,
+            share: vec![],
+            share_ro: vec![],
+        };
+        let server = Ctx {
+            runtime_dir: base.join("none"),
+            home: base.join("home-none"),
+            server_env: vec![
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("SECRET_TOKEN".into(), "leak".into()),
+            ],
+        };
+        let none = std::collections::BTreeMap::new();
+        let w = wrap_with(
+            &c,
+            &ws,
+            &[],
+            "env",
+            &[],
+            &EnvSpec {
+                explicit: &none,
+                pass: &[],
+            },
+            &server,
+        )
+        .unwrap();
+        let out = std::process::Command::new(&w.command)
+            .args(&w.args)
+            .env("SECRET_TOKEN", "leak")
+            .env("SSH_AUTH_SOCK", "/x")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !text.contains("SECRET_TOKEN") && !text.contains("SSH_AUTH_SOCK"),
+            "{text}"
+        );
+        assert!(
+            text.contains("PATH=/usr/bin:/bin") && text.contains("HOME="),
+            "{text}"
+        );
     }
 
     #[test]
@@ -561,7 +944,7 @@ mod tests {
             share_ro: vec![],
         };
         let d = tempfile::tempdir().unwrap();
-        let (_, a) = wrap_with(
+        let (_, a) = tw(
             &c,
             d.path(),
             &[],

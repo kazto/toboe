@@ -464,9 +464,9 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
     std::fs::write(p.join("home/roots/other/file"), "other").unwrap();
     std::fs::write(p.join("home/ro.txt"), "readonly").unwrap();
     // 偽の claude：見えるものを、ワークスペースに書く
-    let script = "#!/bin/bash\n{ ls hidden_dir; echo --; cat HOME/token; echo --; cat HOME/.keep; echo --; ls ROOTS/other; echo --; echo w > ROOTS/proj/written; echo write-ok; echo --; echo w > BIN/denied && echo wrote-bin; echo --; cat HOME/ro.txt; echo x >> HOME/ro.txt && echo wrote-ro; echo ro-done; } > out.log 2>&1\nwhile IFS= read -r l; do :; done\n"
+    let script = "#!/bin/bash\n{ ls hidden_dir; echo --; cat HOMEDIR/token; echo --; cat HOMEDIR/.keep; echo --; ls ROOTS/other; echo --; echo w > ROOTS/proj/written; echo write-ok; echo --; echo w > BIN/denied && echo wrote-bin; echo --; cat HOMEDIR/ro.txt; echo x >> HOMEDIR/ro.txt && echo wrote-ro; echo ro-done; echo --; echo \"pass=$PASSME leak=${LEAK-unset} home=$HOME\"; } > out.log 2>&1\nwhile IFS= read -r l; do :; done\n"
         .replace("hidden_dir", hidden.to_str().unwrap())
-        .replace("HOME", p.join("home").to_str().unwrap())
+        .replace("HOMEDIR", p.join("home").to_str().unwrap())
         .replace("ROOTS", ws_root.to_str().unwrap())
         .replace("BIN", p.join("bin").to_str().unwrap());
     let bin = p.join("bin/claude");
@@ -479,9 +479,41 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
         share: vec![p.join("home/.keep")],
         share_ro: vec![p.join("home/ro.txt")],
     };
-    let (cmd, args) =
-        toboe::runtime::sandbox::wrap(&cfg, &ws, std::slice::from_ref(&ws_root), "claude", &[])
-            .unwrap();
+    let none = BTreeMap::new();
+    let pass = vec!["PASSME".to_string()];
+    let ctx = toboe::runtime::sandbox::Ctx {
+        runtime_dir: p.join("no-runtime"),
+        home: p.join("home"),
+        server_env: vec![
+            (
+                "PATH".into(),
+                format!("{}:/usr/bin:/bin", p.join("bin").display()),
+            ),
+            ("PASSME".into(), "s3cret-value".into()),
+            ("LEAK".into(), "leaked".into()),
+        ],
+    };
+    let w = toboe::runtime::sandbox::wrap_with(
+        &cfg,
+        &ws,
+        std::slice::from_ref(&ws_root),
+        "claude",
+        &[],
+        &toboe::runtime::sandbox::EnvSpec {
+            explicit: &none,
+            pass: &pass,
+        },
+        &ctx,
+    )
+    .unwrap();
+    assert!(
+        !w.args.iter().any(|a| a.contains("s3cret-value")),
+        "the value never appears in the typed line"
+    );
+    let (cmd, args) = (w.command, w.args);
+    // herdr の pane の環境：`PASSME`（渡す）と、`LEAK`（渡さない）
+    let mut pane_env = w.pane_env;
+    pane_env.insert("LEAK".into(), "leaked".into());
     let rt = HerdrRuntime::connect(h.socket()).await.unwrap();
     let id = SessionId::generate();
     let spec = AgentSpec {
@@ -489,7 +521,7 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
         agent: cmd,
         args,
         cwd: ws.clone(),
-        env: BTreeMap::new(),
+        env: pane_env,
         backend: Default::default(),
     };
     rt.start(&spec)
@@ -497,7 +529,7 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
         .expect("the sandboxed agent is detected");
     let out = ws.join("out.log");
     eventually("the agent wrote its report", || async {
-        std::fs::read_to_string(&out).is_ok_and(|s| s.contains("write-ok") && s.contains("ro-done"))
+        std::fs::read_to_string(&out).is_ok_and(|s| s.contains("write-ok") && s.contains("home="))
     })
     .await;
     let report = std::fs::read_to_string(&out).unwrap();
@@ -522,6 +554,15 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
             && parts[6].contains("Read-only")
             && !report.contains("wrote-ro"),
         "share_ro is read-only: {report}"
+    );
+    // 環境変数：許可したものと、`pass` だけ。ほかは、引き継がない
+    assert_eq!(
+        parts[7].trim(),
+        format!(
+            "pass=s3cret-value leak=unset home={}",
+            p.join("home").display()
+        ),
+        "{report}"
     );
     assert_eq!(
         std::fs::read_to_string(p.join("home/ro.txt")).unwrap(),

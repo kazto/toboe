@@ -54,16 +54,21 @@ retention_days = 30
 
 # agent と permission_mode は、`exec <agent> ...` としてシェルに入力されるため、
 # [A-Za-z0-9_-] の 1〜32 文字に限る。
-# エージェントのサンドボックス（bubblewrap）。ないと、エージェントは herdr のソケットに接続できる。docs/deployment.md
-# [sandbox]
-# hide  = ["/run/toboe-herdr", "/run/toboe-acp", "/etc/toboe", "/var/lib/toboe"]
-# home  = "/var/lib/toboe-agent"
-# share = ["/var/lib/toboe-agent/.claude", "/var/lib/toboe-agent/.claude.json"]
-# プロファイルに sandbox = false と書くと、そのプロファイルだけ包まない
+# エージェントのサンドボックス（bubblewrap）。**必須**（ないと、設定を読み込めない。外す方法もない）。docs/deployment.md
+# 実際のホーム（getpwuid）は、書かなくても、必ず空の tmpfs で覆われる。環境変数は、PATH・LANG・LC_*・TERM・HOME と、
+# プロファイルの env / env_pass だけが渡る。$XDG_RUNTIME_DIR は、常に隠される。
+[sandbox]
+# hide  = []        # 追加で隠すディレクトリ
+# 運用者の ~/.claude と ~/.claude.json は、渡さない。エージェント専用の場所だけを、書き込める形で戻す（初回に 1 回、ログインする）
+share = ["/home/toboe/.local/share/toboe/agents/claude"]
+# share_ro = ["/home/toboe/.local/share/mise/installs/claude"]   # claude 本体がホームの中にあるとき（読み取り専用）
 
 [profiles.claude]
 agent = "claude"
 workspace_roots = ["/var/lib/toboe-agent/src"]
+# エージェントに渡す環境変数。CLAUDE_CONFIG_DIR で、設定・認証・.claude.json の置き場所が、専用の場所に切り替わる
+env = { CLAUDE_CONFIG_DIR = "/home/toboe/.local/share/toboe/agents/claude" }
+# env_pass = ["ANTHROPIC_API_KEY"]   # 名前だけ書く。値は toboe の環境から取り、設定にも画面にも出ない
 permission_mode = "default"   # default / plan 以外は allow_unsafe = true が必要
 stop_keys = ["ctrl+c", "ctrl+c"]
 # max_sessions = 4       # このプロファイルで同時に動かせる数（省略すると全体の上限だけ）

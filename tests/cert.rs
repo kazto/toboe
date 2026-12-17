@@ -19,6 +19,7 @@ client_ca = "/etc/toboe/ca.crt"
 name = "laptop"   # ノート PC
 spki_sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
 
+[sandbox]
 [runtime.herdr]
 socket = "/run/toboe-herdr/herdr.sock"
 

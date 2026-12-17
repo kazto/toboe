@@ -369,6 +369,7 @@ client_ca = "{root}/ca.crt"
 [[clients]]
 name = "phone"
 spki_sha256 = "00000000000000000000000000000000000000000000000000000000000000aa"
+[sandbox]
 [runtime.herdr]
 socket = "{root}/run/herdr.sock"
 [sessions]
