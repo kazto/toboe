@@ -211,12 +211,14 @@ trait Runtime {
   - `audit.dir`（監査ログ）のディレクトリ
   - `runtime.herdr.socket`（herdr のソケット）の親ディレクトリ
   - `runtime.acp.*.socket`（ACP ホストのソケット）の親ディレクトリ
+  - `$XDG_RUNTIME_DIR`（`/run/user/<uid>`）：`--ro-bind / /` は読み取り専用でも Unix ドメインソケットへの `connect()` を防げない。1 ユーザー構成では `$XDG_RUNTIME_DIR/bus`（ユーザーのセッションバス）経由で `toboe`・`herdr` と同じ systemd のユーザーマネージャを操作し、サンドボックス外で任意のコマンドを起動できてしまうため、常に `--tmpfs` で覆って隠す（#36 で対応）
+- **残る制限（abstract namespace の Unix ソケット）**: パスを持たない abstract namespace の Unix ソケットは `--tmpfs` では隠せず、ネットワーク名前空間を分離（`--unshare-net`）しない限り接続を防げない
 - 起動時の権限検査（`src/perms.rs`）は、他のユーザー（同じマシン上の別アカウント等）から読み書きされないこと（自分自身の所有で `0700` / `0600`、祖先ディレクトリに group / other の書き込み権がないこと、シンボリックリンクの拒否）の確認を維持する。2 ユーザー構成で必要だった「herdr ソケットのグループが `toboe` のグループであること」等の検査は不要になる
 
 #### サンドボックスの必須化と ACP アダプタの保護
 
-- **サンドボックスの必須化**: 1 ユーザー構成では `bwrap` が唯一の防御線となるため、`[sandbox]` のない設定、およびプロファイルの `sandbox = false` は原則として拒否する。開発・CI 環境向けの逃げ道を残すかどうかは、11 章（未決事項）で扱う
-- **ACP のアダプタも包む**: `toboe acp-host` が起動する ACP アダプタ（stdio 子プロセス）も、herdr のエージェントと同様に `bwrap` で包む（#12 の残課題）。包まなければ同一ユーザーで動くアダプタが toboe の鍵や herdr のソケットに直接触れるためである
+- **サンドボックスの必須化**: 1 ユーザー構成では `bwrap` が唯一の防御線となるため、開発・CI 環境向けの逃げ道は残さない（案 A）。`[sandbox]` のない設定およびプロファイルの `sandbox = false` は例外なく拒否し、`bwrap` が使えない環境では起動しない
+- **ACP のアダプタも包む**: `toboe acp-host` が同じ設定ファイルの `[sandbox]` を読み、自分で `bwrap` で包んでアダプタ（stdio 子プロセス）を起動する（1 ユーザー構成なので `acp-host` も同じ設定を読める。#12 の残課題）。包まなければ同一ユーザーで動くアダプタが toboe の鍵や herdr のソケットに直接触れるためである
 
 #### systemd の user unit と linger
 
@@ -712,12 +714,9 @@ workspace_roots = ["/home/toboe/src"]
 - [ ] 実機の再起動後に、`label` と会話が復元されるか（強制終了での代用は 12.9。#25）
 - [x] 問い合わせへの回答で、送れるキーを制限する方法（`answer_keys`。6.4、5.3）
 - [ ] エージェントのサンドボックス化（#12、PR #36 で herdr 側は `bwrap` を実装。残り：ACP アダプタの `bwrap` 包み込み、1 ユーザー構成での必須化）
-- [ ] **サンドボックス無効化の開発用逃げ道を残すか（#39）**: 1 ユーザー構成では `bwrap` が唯一の防御になるため、`[sandbox]` の省略およびプロファイルの `sandbox = false` は原則拒否するが、開発・CI 用の逃げ道を設けるか
-  - 案 A（逃げ道を残さない）: `bwrap` が使えない環境では一切起動させない（誤って本番で無効化されるリスクをゼロにする）
-  - 案 B（環境変数でのみ許可）: `TOBOE_PERMS_STRICT=0` と同様に、実行時の環境変数（例：`TOBOE_SANDBOX_DISABLE=1`）でのみ無効化を許し、設定ファイルでは無効化できないようにする（起動時に強い警告を出す）
-  - 案 C（設定ファイル＋明示フラグ）: 信頼できるローカル専用用途向けに `allow_unsafe_no_sandbox = true` 等の明示的なフラグを要求して許可する
+- [x] **サンドボックス無効化の開発用逃げ道を残すか（#39）**: 案 A（逃げ道を残さない）に決定。`[sandbox]` のない設定およびプロファイルの `sandbox = false` は例外なく拒否し、`bwrap` が使えない環境では起動しない（5.5）
 - [x] **user unit で `bwrap` と両立する systemd の制限オプション（#39）**: `systemd 262`、`bwrap 0.13.1` の実機で確認済み。`RestrictSUIDSGID=yes` は `bwrap` と衝突するため使用しない。`ProtectSystem=strict` / `full`、`ProtectHome=`、`ReadWritePaths=`、`InaccessiblePaths=`、`PrivateTmp=yes`、`NoNewPrivileges=yes`、`UMask=0077`、`ProtectKernelModules=yes`、`ProtectControlGroups=yes`、`PrivateUsers=yes` はすべて有効かつ入れ子の `bwrap --unshare-user` と両立する（`PrivateTmp=yes` と `/tmp` 配下の `ReadWritePaths=` は併用不可。5.5）
-- [ ] **ACP アダプタを `bwrap` で包む方式（#39）**: `toboe acp-host` が `--allow` されたアダプタを起動する際に直接 `bwrap` で包むか、設定の `[sandbox]` を共有するか
+- [x] **ACP アダプタを `bwrap` で包む方式（#39）**: `toboe acp-host` が同じ設定ファイルの `[sandbox]` を読み、自分で `bwrap` で包んで起動する（1 ユーザー構成のため同じ設定を読める。5.5）
 - [ ] スマートフォンでクライアント証明書を運用できるか。難しい場合に Tailscale の `whois` を使うか
 - [ ] 証明書の発行・失効をどこまで toboe のサブコマンドで面倒を見るか
 - [ ] クライアント（CLI、スマートフォン向け UI）の形。`blocked` になったときのプッシュ通知の要否
