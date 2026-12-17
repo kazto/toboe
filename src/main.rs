@@ -7,6 +7,7 @@ const USAGE: &str = "\
 usage: toboe --config <path> [--check-config]
        toboe cert <issue|fingerprint|revoke> ...
        toboe acp-host --socket <path> --allow <adapter> ...   (runs ACP adapters; see docs/design.md 7)
+       toboe net-bridge --listen 127.0.0.1:<port> --socket <path>   (inside the sandbox; see #43)
        toboe ctl [options] <command> ...            (the client; run `toboe ctl` for help)
 
   --config <path>   path of the config file (TOML)
@@ -53,6 +54,58 @@ usage: toboe acp-host --socket <path> --allow <adapter> [--allow <adapter>]... [
   --allow <path>    absolute path of an adapter that may be started (required, repeatable)
   --mode <octal>    permissions of the socket (default 660)
 ";
+
+const NET_BRIDGE_USAGE: &str = "\
+usage: toboe net-bridge --listen 127.0.0.1:<port> --socket <path>
+
+  --listen <addr>   loopback address to listen on (inside the sandbox)
+  --socket <path>   Unix socket of toboe's CONNECT proxy
+";
+
+/// `toboe net-bridge`: サンドボックスの中で `127.0.0.1:<port>` を待ち受け、toboe のプロキシの Unix ソケットへ中継する（#43）。
+async fn net_bridge(args: &[String]) -> Result<(), String> {
+    let (mut listen, mut socket) = (None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().ok_or(format!("{a} needs a value"));
+        match a.as_str() {
+            "--listen" => {
+                let addr: std::net::SocketAddr = value()?
+                    .parse()
+                    .map_err(|_| "--listen must be <ip>:<port>")?;
+                // 中継は、サンドボックスの中のループバックだけで待つ（外には出さない）
+                if !addr.ip().is_loopback() {
+                    return Err("--listen must be a loopback address".into());
+                }
+                listen = Some(addr);
+            }
+            "--socket" => socket = Some(PathBuf::from(value()?)),
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    let listen = listen.ok_or("--listen is required")?;
+    let socket = socket.ok_or("--socket is required")?;
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    toboe::logging::init();
+    tracing::info!(port = listen.port(), "net bridge listening");
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| e.to_string())?;
+    toboe::runtime::net_proxy::serve_bridge(
+        listener,
+        socket,
+        toboe::runtime::net_proxy::BridgeConfig::default(),
+        async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        },
+    )
+    .await;
+    Ok(())
+}
 
 /// `toboe acp-host`: ACP のアダプタを持つ常駐プロセス（設計 7 章）。
 async fn acp_host(args: &[String]) -> Result<(), String> {
@@ -116,6 +169,15 @@ async fn main() -> ExitCode {
                 if matches!(e, toboe::ctl::CtlError::Usage(_)) {
                     eprintln!("(toboe ctl --help shows the usage)");
                 }
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if argv.first().map(String::as_str) == Some("net-bridge") {
+        return match net_bridge(&argv[1..]).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("toboe net-bridge: {e}\n\n{NET_BRIDGE_USAGE}");
                 ExitCode::FAILURE
             }
         };

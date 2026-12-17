@@ -5,6 +5,7 @@
 //! 表す。実行基盤固有の値（herdr の `agent_status` や `pane_id`）は、この層の外に出さない。
 
 pub mod herdr;
+pub mod net_proxy;
 pub mod router;
 pub mod sandbox;
 pub mod shell;
