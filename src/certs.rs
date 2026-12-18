@@ -5,9 +5,10 @@
 //! - `fingerprint`: 証明書の公開鍵（SPKI）の SHA-256。許可リストに書く値
 //! - 設定ファイルの編集は、コメントや書式を保ち、書く前に、設定として正しいか確かめる
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
@@ -197,6 +198,10 @@ pub fn replace_file(path: &Path, text: &str) -> Result<(), CertError> {
 
 /// 新しいファイルを、所有者だけが読める権限で作る。すでにあれば、上書きしない。
 pub fn write_new(path: &Path, contents: &str, mode: u32) -> Result<(), CertError> {
+    write_new_bytes(path, contents.as_bytes(), mode)
+}
+
+fn write_new_bytes(path: &Path, contents: &[u8], mode: u32) -> Result<(), CertError> {
     let werr = |source| CertError::Write {
         path: path.to_path_buf(),
         source,
@@ -207,7 +212,9 @@ pub fn write_new(path: &Path, contents: &str, mode: u32) -> Result<(), CertError
         .mode(mode)
         .open(path)
         .map_err(werr)?;
-    f.write_all(contents.as_bytes()).map_err(werr)
+    f.write_all(contents).map_err(werr)?;
+    // create の mode は umask で削られる。指定した権限に直す
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(werr)
 }
 
 pub fn read(path: &Path) -> Result<String, CertError> {
@@ -226,6 +233,11 @@ usage:
       print the SPKI SHA-256 to put in `spki_sha256`
   toboe cert revoke <name> --config <path>
       remove the client from the allow list (then reload: systemctl reload toboe.service)
+  toboe cert export <name> --cert <pem> --key <pem> --p12 <path> [--ca-cert <pem>] [--password-file <path>] [--aes]
+      write a PKCS#12 file (0600) for a phone. The password is read twice from the terminal,
+      or once from --password-file or standard input. It is not taken from arguments or the environment.
+      Default encryption is legacy (3DES for the key, RC2 for certificates, SHA-1 MAC).
+      --aes writes AES-256-CBC with PBKDF2 and HMAC-SHA256. Device acceptance is unverified (#10)
 ";
 
 /// 位置引数と、`--名前 値` の組。
@@ -262,7 +274,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), CertError> {
     };
     let Some((cmd, rest)) = args.split_first() else {
         return Err(invalid(
-            "a subcommand is required (issue, fingerprint, revoke)",
+            "a subcommand is required (issue, fingerprint, revoke, export)",
         ));
     };
     match cmd.as_str() {
@@ -355,6 +367,307 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), CertError> {
             )
             .map_err(w)
         }
+        "export" => export_cmd(rest, out),
         other => Err(invalid(format!("unknown subcommand: {other}"))),
     }
+}
+
+/// PKCS#12 の暗号化。既定は legacy。公式の利用者向け資料は方式を書いておらず、
+/// Apple が公開している PKCS#12 の復号は SHA-1 の PKCS#12 PBE だけを受け付ける。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pbe {
+    /// 3DES（鍵）と RC2（証明書）、MAC は SHA-1。`openssl pkcs12 -export -legacy`
+    Legacy,
+    /// AES-256-CBC + PBKDF2 + HMAC-SHA256。OpenSSL 3 以降の既定
+    Aes,
+}
+
+/// 証明書と鍵が対応していることを確かめる。
+fn key_matches_cert(cert_pem: &str, key_pem: &str) -> Result<(), CertError> {
+    let key =
+        KeyPair::from_pem(key_pem).map_err(|e| CertError::Cert(format!("private key: {e}")))?;
+    let (_, der) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes())
+        .map_err(|e| CertError::Cert(format!("certificate: {e}")))?;
+    let (_, cert) = x509_parser::parse_x509_certificate(&der.contents)
+        .map_err(|e| CertError::Cert(format!("certificate: {e}")))?;
+    if cert.tbs_certificate.subject_pki.raw != key.subject_public_key_info().as_slice() {
+        return Err(invalid(
+            "the private key does not belong to the certificate",
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_password(raw: &str) -> Result<String, CertError> {
+    let password = raw.strip_suffix('\n').unwrap_or(raw);
+    let password = password.strip_suffix('\r').unwrap_or(password);
+    if password.is_empty() {
+        return Err(invalid("the PKCS#12 password must not be empty"));
+    }
+    if password.contains('\n') || password.contains('\0') {
+        return Err(invalid("the PKCS#12 password must be a single line"));
+    }
+    Ok(password.to_string())
+}
+
+fn read_password_file(path: &Path) -> Result<String, CertError> {
+    let text = std::fs::read_to_string(path).map_err(|source| CertError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    normalize_password(&text)
+}
+
+fn read_password_stdin() -> Result<String, CertError> {
+    let mut text = String::new();
+    std::io::stdin()
+        .read_line(&mut text)
+        .map_err(|e| invalid(format!("cannot read the password from standard input: {e}")))?;
+    normalize_password(&text)
+}
+
+fn read_tty_line(prompt: &str) -> Result<String, CertError> {
+    let mut stderr = std::io::stderr();
+    write!(stderr, "{prompt}").map_err(|e| invalid(format!("cannot write the prompt: {e}")))?;
+    stderr
+        .flush()
+        .map_err(|e| invalid(format!("cannot write the prompt: {e}")))?;
+    let fd = libc::STDIN_FILENO;
+    let mut term = std::mem::MaybeUninit::<libc::termios>::uninit();
+    if unsafe { libc::tcgetattr(fd, term.as_mut_ptr()) } != 0 {
+        return Err(invalid("cannot read the terminal settings"));
+    }
+    let mut term = unsafe { term.assume_init() };
+    let saved = term;
+    term.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &term) } != 0 {
+        return Err(invalid("cannot hide the password input"));
+    }
+    let mut line = String::new();
+    let read = std::io::stdin().read_line(&mut line);
+    let restored = unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &saved) };
+    let _ = writeln!(stderr);
+    if restored != 0 {
+        return Err(invalid("cannot restore the terminal settings"));
+    }
+    read.map_err(|e| invalid(format!("cannot read the password: {e}")))?;
+    normalize_password(&line)
+}
+
+/// パスワードは、ファイル、標準入力、端末のどれかからだけ読む。引数と環境変数は使わない。
+fn read_export_password(password_file: Option<&str>) -> Result<String, CertError> {
+    if let Some(path) = password_file {
+        return read_password_file(Path::new(path));
+    }
+    if !std::io::stdin().is_terminal() {
+        return read_password_stdin();
+    }
+    let first = read_tty_line("PKCS#12 password: ")?;
+    let second = read_tty_line("PKCS#12 password again: ")?;
+    if first != second {
+        return Err(invalid("the passwords do not match"));
+    }
+    Ok(first)
+}
+
+/// 証明書と鍵を PKCS#12 にまとめて、新しいファイルへ 0600 で書く。パスワードと秘密鍵は出力しない。
+pub fn export_p12(
+    name: &str,
+    cert_pem: &str,
+    key_pem: &str,
+    ca_pem: Option<&str>,
+    password: &str,
+    pbe: Pbe,
+    out_path: &Path,
+) -> Result<(), CertError> {
+    if !valid_client_name(name) {
+        return Err(invalid("name must be 1-64 characters of [A-Za-z0-9._-]"));
+    }
+    let password = normalize_password(password)?;
+    key_matches_cert(cert_pem, key_pem)?;
+    if out_path.exists() {
+        return Err(CertError::Write {
+            path: out_path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::AlreadyExists, "already exists"),
+        });
+    }
+
+    let dir = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = dir.join(format!(
+        ".{}.p12.tmp{}",
+        out_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("export"),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+
+    // 入力の PEM は、一時ファイルに 0600 で置く。openssl の引数にはパスワードを載せない
+    let cert_tmp = dir.join(format!(".toboe-cert-{}.pem", std::process::id()));
+    let key_tmp = dir.join(format!(".toboe-key-{}.pem", std::process::id()));
+    let ca_tmp = dir.join(format!(".toboe-ca-{}.pem", std::process::id()));
+    let _ = std::fs::remove_file(&cert_tmp);
+    let _ = std::fs::remove_file(&key_tmp);
+    let _ = std::fs::remove_file(&ca_tmp);
+    let cleanup = || {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&cert_tmp);
+        let _ = std::fs::remove_file(&key_tmp);
+        let _ = std::fs::remove_file(&ca_tmp);
+    };
+    if let Err(e) = write_new_bytes(&cert_tmp, cert_pem.as_bytes(), 0o600) {
+        cleanup();
+        return Err(e);
+    }
+    if let Err(e) = write_new_bytes(&key_tmp, key_pem.as_bytes(), 0o600) {
+        cleanup();
+        return Err(e);
+    }
+    if let Some(ca) = ca_pem
+        && let Err(e) = write_new_bytes(&ca_tmp, ca.as_bytes(), 0o600)
+    {
+        cleanup();
+        return Err(e);
+    }
+
+    let mut cmd = Command::new("openssl");
+    cmd.args(["pkcs12", "-export", "-inkey"])
+        .arg(&key_tmp)
+        .arg("-in")
+        .arg(&cert_tmp)
+        .arg("-out")
+        .arg(&tmp)
+        .args(["-name", name, "-passout", "stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if ca_pem.is_some() {
+        cmd.arg("-certfile").arg(&ca_tmp);
+    }
+    if pbe == Pbe::Legacy {
+        cmd.args(["-legacy", "-macalg", "sha1"]);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            cleanup();
+            return Err(CertError::Cert(format!(
+                "cannot run openssl (needed to write PKCS#12): {e}"
+            )));
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let wrote = stdin
+            .write_all(password.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"));
+        drop(stdin);
+        if let Err(e) = wrote {
+            let _ = child.kill();
+            let _ = child.wait();
+            cleanup();
+            return Err(CertError::Cert(format!(
+                "cannot pass the password to openssl: {e}"
+            )));
+        }
+    }
+    let output = match child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => {
+            cleanup();
+            return Err(CertError::Cert(format!("openssl pkcs12 failed: {e}")));
+        }
+    };
+    if !output.status.success() {
+        cleanup();
+        let err = String::from_utf8_lossy(&output.stderr);
+        let err = err.replace(&password, "[redacted]");
+        return Err(CertError::Cert(format!(
+            "openssl pkcs12 failed: {}",
+            err.trim()
+        )));
+    }
+    let bytes = match std::fs::read(&tmp) {
+        Ok(b) => b,
+        Err(e) => {
+            cleanup();
+            return Err(CertError::Read {
+                path: tmp.clone(),
+                source: e,
+            });
+        }
+    };
+    cleanup();
+    write_new_bytes(out_path, &bytes, 0o600)
+}
+
+fn export_cmd(args: &[String], out: &mut dyn Write) -> Result<(), CertError> {
+    let w = |e: std::io::Error| CertError::Write {
+        path: PathBuf::from("<stdout>"),
+        source: e,
+    };
+    // `--aes` は値を取らない。ほかの `--名前 値` と分ける
+    let mut rest = Vec::new();
+    let mut aes = false;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--aes" {
+            if aes {
+                return Err(invalid("--aes given twice"));
+            }
+            aes = true;
+        } else if a == "--password" || a.starts_with("--password=") {
+            return Err(invalid(
+                "the password is not taken from arguments; use the terminal, --password-file, or standard input",
+            ));
+        } else {
+            rest.push(a.clone());
+            if a.starts_with("--") {
+                let v = it
+                    .next()
+                    .ok_or_else(|| invalid(format!("{a} needs a value")))?;
+                rest.push(v.clone());
+            }
+        }
+    }
+    let (pos, named) = flags(&rest, &["cert", "key", "p12", "ca-cert", "password-file"])?;
+    let [name] = pos.as_slice() else {
+        return Err(invalid(
+            "usage: toboe cert export <name> --cert <pem> --key <pem> --p12 <path>",
+        ));
+    };
+    let get = |k: &str| named.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let need = |k: &str| get(k).ok_or_else(|| invalid(format!("--{k} is required")));
+    let cert_pem = read(Path::new(need("cert")?))?;
+    let key_pem = read(Path::new(need("key")?))?;
+    let ca_pem = match get("ca-cert") {
+        Some(p) => Some(read(Path::new(p))?),
+        None => None,
+    };
+    let password = read_export_password(get("password-file"))?;
+    let pbe = if aes { Pbe::Aes } else { Pbe::Legacy };
+    let path = Path::new(need("p12")?);
+    export_p12(
+        name,
+        &cert_pem,
+        &key_pem,
+        ca_pem.as_deref(),
+        &password,
+        pbe,
+        path,
+    )?;
+    writeln!(out, "pkcs12: {} (keep it secret)", path.display()).map_err(w)?;
+    writeln!(
+        out,
+        "encryption: {}",
+        match pbe {
+            Pbe::Legacy => "legacy (3DES, RC2, SHA-1)",
+            Pbe::Aes => "AES-256-CBC, PBKDF2, HMAC-SHA256",
+        }
+    )
+    .map_err(w)?;
+    Ok(())
 }

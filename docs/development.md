@@ -46,6 +46,12 @@ TOBOE_PERMS_STRICT=0 cargo run -- --config config.example.toml --check-config
 - 秘密を持つ型は `logging::Redacted` で包む。`Debug` / `Display` が値を出さない
 - `println!` / `eprintln!` は、コマンドラインツールとしての出力にだけ使う（実行時のログは `tracing`）
 
+## PKCS#12 の書き出しのテスト
+
+`tests/cert.rs` は、一時的な CA で `toboe cert issue` した証明書を `toboe cert export` し、`openssl pkcs12` で読み戻す。legacy と `--aes` の両方、違うパスワードでは読めないこと、ファイルが `0600` であること、パスワードと秘密鍵が出力に出ないことを見る。利用者の `~/.config/toboe` は使わない。
+
+変異テストで確認した: 出力を `0644` にする、legacy と AES の切り替えを逆にする、鍵と証明書の対応の検査を外す、パスワードを出力に書く。どれも、対応するテストが落ちた。
+
 ## mTLS のテスト
 
 `tests/mtls.rs` は、`rcgen` で CA と端末の証明書をその場で作り、本物の TLS 接続で確かめる。
