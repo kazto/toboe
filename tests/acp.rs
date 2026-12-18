@@ -13,7 +13,7 @@ use toboe::runtime::herdr::screen_hash;
 use toboe::runtime::sandbox::AutoHidden;
 use toboe::runtime::{
     AgentSpec, Answer, Backend, Inquiry, Key, Runtime, RuntimeError, RuntimeEvent, RuntimeHandle,
-    SessionId, Status, StopMode, StopOutcome,
+    SessionId, Snapshot, Status, StopMode, StopOutcome,
 };
 
 struct Fx {
@@ -436,6 +436,181 @@ async fn an_unreachable_host_is_reported_as_unavailable_without_the_path() {
     let rt = AcpRuntime::new(dir.path().join("none.sock"));
     let e = rt.list().await.unwrap_err();
     assert!(matches!(e, RuntimeError::Unavailable(_)), "{e:?}");
+}
+
+fn request_id(text: &str) -> String {
+    let start = text.find("(request ").expect("request id in the screen") + "(request ".len();
+    let end = text[start..].find(')').expect("closing paren") + start;
+    text[start..end].to_string()
+}
+
+async fn wait_log(f: &Fx, needle: &str) {
+    for _ in 0..100 {
+        if f.log_text().contains(needle) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("log never contained {needle:?}: {}", f.log_text());
+}
+
+async fn until_screen(rt: &dyn Runtime, id: &SessionId, needle: &str) -> Snapshot {
+    for _ in 0..100 {
+        let s = rt.snapshot(&handle(id)).await.unwrap();
+        if s.text.contains(needle) {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("screen never contained {needle:?}");
+}
+
+/// 続けて来た許可要求は、来た順に問い合わせになり、回答は、その要求の JSON-RPC の ID に返る。
+#[tokio::test]
+async fn queued_permission_requests_are_answered_in_order() {
+    let Some(f) = fx().await else { return };
+    let rt = f.rt();
+    let id = SessionId::generate();
+    rt.start(&f.spec(&id, &[])).await.unwrap();
+    rt.prompt(&handle(&id), "perms 2 order").await.unwrap();
+    until_status(&*rt, &id, Status::Blocked).await;
+    wait_log(&f, "ask:1001").await;
+
+    let first = until_screen(&*rt, &id, "Write perms 2 order #1").await;
+    let id1 = request_id(&first.text);
+    rt.answer(
+        &handle(&id),
+        &inquiry(first.hash),
+        &Answer::OptionId("allow".into()),
+    )
+    .await
+    .unwrap();
+    // まだ待ち行列が残るので、blocked のまま。次の要求が問い合わせになる
+    let second = until_screen(&*rt, &id, "Write perms 2 order #2").await;
+    assert_eq!(status_of(&*rt, &id).await, Some(Status::Blocked));
+    assert_ne!(first.hash, second.hash);
+    let id2 = request_id(&second.text);
+    assert_ne!(id1, id2);
+    // 前の問い合わせへの回答は、今の許可要求には届かない
+    let e = rt
+        .answer(
+            &handle(&id),
+            &inquiry(first.hash),
+            &Answer::OptionId("deny".into()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, RuntimeError::InquiryStale), "{e:?}");
+    rt.answer(
+        &handle(&id),
+        &inquiry(second.hash),
+        &Answer::OptionId("deny".into()),
+    )
+    .await
+    .unwrap();
+    until_status(&*rt, &id, Status::Idle).await;
+    let log = f.log_text();
+    let allow =
+        format!("rid:{id1}\noutcome:{{\"optionId\": \"allow\", \"outcome\": \"selected\"}}");
+    let deny = format!("rid:{id2}\noutcome:{{\"optionId\": \"deny\", \"outcome\": \"selected\"}}");
+    assert!(log.contains(&allow), "first answer went to {id1}: {log}");
+    assert!(log.contains(&deny), "second answer went to {id2}: {log}");
+    assert!(
+        !log.contains(r#"outcome:{"outcome": "cancelled"}"#),
+        "neither request was dropped: {log}"
+    );
+}
+
+/// 待ち行列の上限を超えた要求だけ、cancelled になる。
+#[tokio::test]
+async fn permission_requests_over_the_queue_limit_are_cancelled() {
+    let Some(f) = fx().await else { return };
+    let rt = f.rt();
+    let id = SessionId::generate();
+    rt.start(&f.spec(&id, &[])).await.unwrap();
+    rt.prompt(&handle(&id), "perms 17 cap").await.unwrap();
+    until_status(&*rt, &id, Status::Blocked).await;
+    wait_log(&f, "ask:1016").await;
+    wait_log(&f, r#"outcome:{"outcome": "cancelled"}"#).await;
+    let first = until_screen(&*rt, &id, "Write perms 17 cap #1").await;
+    assert!(first.options.iter().any(|o| o.id == "allow"));
+    for i in 1..=16 {
+        let s = rt.snapshot(&handle(&id)).await.unwrap();
+        assert!(
+            s.text.contains(&format!("Write perms 17 cap #{i}")),
+            "inquiry {i}: {}",
+            s.text
+        );
+        rt.answer(
+            &handle(&id),
+            &inquiry(s.hash),
+            &Answer::OptionId("allow".into()),
+        )
+        .await
+        .unwrap();
+    }
+    until_status(&*rt, &id, Status::Idle).await;
+    let log = f.log_text();
+    assert_eq!(
+        log.matches(r#"outcome:{"optionId": "allow", "outcome": "selected"}"#)
+            .count(),
+        16,
+        "{log}"
+    );
+    assert_eq!(
+        log.matches(r#"outcome:{"outcome": "cancelled"}"#).count(),
+        1,
+        "{log}"
+    );
+    assert!(
+        log.contains("rid:1016\noutcome:{\"outcome\": \"cancelled\"}"),
+        "{log}"
+    );
+}
+
+/// graceful な stop は、待ち行列のすべての許可要求に cancelled で答える。
+#[tokio::test]
+async fn a_graceful_stop_cancels_every_queued_permission_request() {
+    let Some(f) = fx().await else { return };
+    let rt = f.rt();
+    let id = SessionId::generate();
+    rt.start(&f.spec(&id, &[])).await.unwrap();
+    rt.prompt(&handle(&id), "perms 3 stop").await.unwrap();
+    until_status(&*rt, &id, Status::Blocked).await;
+    wait_log(&f, "ask:1002").await;
+    let first = until_screen(&*rt, &id, "Write perms 3 stop #1").await;
+    assert!(first.options.iter().any(|o| o.id == "allow"));
+    // 最後の要求が、ホストの待ち行列に入るまで待つ
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let out = rt
+        .stop(
+            &handle(&id),
+            &StopMode::Graceful { keys: vec![] },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out, StopOutcome::Gone);
+    let log = f.log_text();
+    assert_eq!(
+        log.matches(r#"outcome:{"outcome": "cancelled"}"#).count(),
+        3,
+        "{log}"
+    );
+    assert!(
+        log.contains("rid:1000\noutcome:{\"outcome\": \"cancelled\"}"),
+        "{log}"
+    );
+    assert!(
+        log.contains("rid:1001\noutcome:{\"outcome\": \"cancelled\"}"),
+        "{log}"
+    );
+    assert!(
+        log.contains("rid:1002\noutcome:{\"outcome\": \"cancelled\"}"),
+        "{log}"
+    );
+    assert!(log.contains("cancel"), "{log}");
 }
 
 /// 同じ内容の許可要求が続いても、別の問い合わせとして区別できる（JSON-RPC の ID が、画面に入る）。

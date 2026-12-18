@@ -10,7 +10,7 @@
 //! - アダプタの標準エラー出力は、捨てる（秘密を含みうる）。出力の内容は、ログに書かない
 //! - アダプタの出力は、メモリ上の直近の分（32 KiB）だけ。ディスクには書かない
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +32,8 @@ const LINE_MAX: usize = 4 * 1024 * 1024;
 /// ホストのプロトコルの番号。client は、`session.start` の前に確かめる（合わなければ、起動しない）。
 pub const PROTOCOL: u64 = 2;
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// 保留できる許可要求の上限。超えた要求だけ、`cancelled` で答える。
+const PERMISSION_QUEUE_MAX: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct HostConfig {
@@ -72,7 +74,12 @@ struct Pending {
 #[derive(Default)]
 struct St {
     tail: String,
-    pending: Option<Pending>,
+    /// 来た順の許可要求。問い合わせに見せるのは、先頭だけ。
+    pending: VecDeque<Pending>,
+    /// 上限を超えて `cancelled` にした件数。
+    dropped: u64,
+    /// `session/cancel` を送ったあと。あとから来た許可要求も `cancelled` で答える。
+    cancelling: bool,
     working: bool,
     starting: bool,
 }
@@ -105,7 +112,7 @@ impl Sess {
         let st = self.st.lock().expect("not poisoned");
         if st.starting {
             "starting"
-        } else if st.pending.is_some() {
+        } else if !st.pending.is_empty() {
             "blocked"
         } else if st.working {
             "working"
@@ -158,7 +165,7 @@ impl Sess {
     /// 今の「画面」と選択肢。許可要求が保留中なら、その内容。そうでなければ、直近の出力。
     fn render(&self) -> (String, Vec<Opt>) {
         let st = self.st.lock().expect("not poisoned");
-        match &st.pending {
+        match st.pending.front() {
             Some(p) => (p.text.clone(), p.options.clone()),
             None => (st.tail.clone(), Vec::new()),
         }
@@ -456,17 +463,33 @@ impl Host {
             })
             .unwrap_or_default();
         let text = render_permission(&rpc_id, &p["toolCall"], &options);
-        let old = {
+        let dropped = {
             let mut st = s.st.lock().expect("not poisoned");
-            st.pending.replace(Pending {
-                rpc_id,
-                options,
-                text,
-            })
+            if st.cancelling {
+                Some(None)
+            } else if st.pending.len() >= PERMISSION_QUEUE_MAX {
+                st.dropped += 1;
+                Some(Some(st.dropped))
+            } else {
+                st.pending.push_back(Pending {
+                    rpc_id: rpc_id.clone(),
+                    options,
+                    text,
+                });
+                None
+            }
         };
-        // 前の許可要求が残っていれば、取り消す（仕様では、同時に 1 つのはず）
-        if let Some(old) = old {
-            let _ = s.send(&cancelled(&old.rpc_id)).await;
+        if let Some(dropped) = dropped {
+            // 上限を超えた要求と、取り消し中に来た要求は、その要求だけ cancelled
+            if let Some(dropped) = dropped {
+                tracing::warn!(
+                    session = %s.id,
+                    dropped,
+                    "permission request queue is full"
+                );
+            }
+            let _ = s.send(&cancelled(&rpc_id)).await;
+            return;
         }
         let _ = self.tx.send(Ev::Status {
             id: s.id.clone(),
@@ -519,7 +542,7 @@ impl Host {
             let status = {
                 let mut st = s.st.lock().expect("not poisoned");
                 st.working = false;
-                if st.pending.is_some() {
+                if !st.pending.is_empty() {
                     "blocked"
                 } else {
                     "idle"
@@ -539,7 +562,7 @@ impl Host {
         let option = p["option_id"].as_str().unwrap_or_default();
         let rpc_id = {
             let mut st = s.st.lock().expect("not poisoned");
-            let Some(pend) = &st.pending else {
+            let Some(pend) = st.pending.front() else {
                 return Err(fail("stale", "no permission request is pending"));
             };
             // 画面（許可要求の内容と、JSON-RPC の ID）が、問い合わせのときと同じか
@@ -549,14 +572,19 @@ impl Host {
             if !pend.options.iter().any(|o| o.id == option) {
                 return Err(fail("invalid_option", "no such option"));
             }
-            st.pending.take().expect("checked").rpc_id
+            st.pending.pop_front().expect("checked").rpc_id
         };
         s.send(&json!({"jsonrpc":"2.0","id":rpc_id,
                 "result":{"outcome":{"outcome":"selected","optionId":option}}}))
             .await?;
+        let status = if s.st.lock().expect("not poisoned").pending.is_empty() {
+            "working"
+        } else {
+            "blocked"
+        };
         let _ = self.tx.send(Ev::Status {
             id: s.id.clone(),
-            status: "working",
+            status,
         });
         Ok(json!({}))
     }
@@ -571,9 +599,13 @@ impl Host {
         if p["mode"].as_str() == Some("force") {
             let _ = s.kill.send(());
         } else {
-            // 仕様：取り消したら、保留中の許可要求には `cancelled` で答える
-            let pending = s.st.lock().expect("not poisoned").pending.take();
-            if let Some(pend) = pending {
+            // 仕様：取り消したら、保留中の許可要求のすべてに `cancelled` で答える
+            let queued: Vec<Pending> = {
+                let mut st = s.st.lock().expect("not poisoned");
+                st.cancelling = true;
+                st.pending.drain(..).collect()
+            };
+            for pend in queued {
                 let _ = s.send(&cancelled(&pend.rpc_id)).await;
             }
             let sid = s.acp_sid.lock().expect("not poisoned").clone();
