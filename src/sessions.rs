@@ -22,6 +22,7 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::events::EventHub;
 use crate::inquiries::{ANSWER_GRACE, InquiryRec, InquiryStatus, InquiryView, KEEP_CLOSED};
+use crate::runtime::net_session::NetSession;
 use crate::runtime::{
     Key, Runtime, RuntimeAgent, RuntimeError, RuntimeHandle, SessionId, Status, StopMode,
     StopOutcome,
@@ -91,6 +92,8 @@ pub struct Sessions {
     inquiries: Mutex<HashMap<SessionId, Vec<InquiryRec>>>,
     /// セッションごとの、問い合わせの検出と回答を直列にするロック。
     locks: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+    /// セッションごとのネットワークのプロキシ（#43）。セッションが終わったら、捨てる（プロキシを止め、ソケットを消す）。
+    nets: Mutex<HashMap<SessionId, NetSession>>,
 }
 
 /// `answer` の失敗。
@@ -155,6 +158,7 @@ impl Sessions {
             hub: Arc::new(EventHub::new(1000)),
             inquiries: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
+            nets: Mutex::new(HashMap::new()),
         }
     }
 
@@ -210,6 +214,7 @@ impl Sessions {
             hub: Arc::new(EventHub::new(1000)),
             inquiries: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
+            nets: Mutex::new(HashMap::new()),
         })
     }
 
@@ -237,6 +242,7 @@ impl Sessions {
                 // 問い合わせ、ロック、イベントのバッファ（閉じた印）も、忘れる
                 self.inquiries.lock().expect("not poisoned").remove(&sid);
                 self.locks.lock().expect("not poisoned").remove(&sid);
+                self.end_net(&sid);
                 self.hub.forget(&sid);
             }
         }
@@ -362,6 +368,21 @@ impl Sessions {
         })
     }
 
+    /// セッションのプロキシを預ける（セッションが終わるまで、動かし続ける）。
+    pub fn attach_net(&self, id: &SessionId, net: NetSession) {
+        self.nets
+            .lock()
+            .expect("not poisoned")
+            .insert(id.clone(), net);
+    }
+
+    /// セッションのプロキシを止めて、ソケットを消す。
+    fn end_net(&self, id: &SessionId) {
+        // `Drop` が、ファイルを消す。ロックの外で
+        let net = self.nets.lock().expect("not poisoned").remove(id);
+        drop(net);
+    }
+
     /// 起動に成功した。
     pub fn activate(&self, id: &SessionId) {
         if let Some(r) = self.inner.lock().expect("not poisoned").get_mut(id) {
@@ -373,6 +394,7 @@ impl Sessions {
     /// 起動に失敗した。枠を返す。
     pub fn release(&self, id: &SessionId) {
         self.inner.lock().expect("not poisoned").remove(id);
+        self.end_net(id);
         if let Some(store) = &self.store
             && let Err(e) = store.delete(id.as_str())
         {
@@ -451,6 +473,7 @@ impl Sessions {
                 self.close_open_inquiries(id);
                 self.inquiries.lock().expect("not poisoned").remove(id);
                 self.locks.lock().expect("not poisoned").remove(id);
+                self.end_net(id);
                 self.hub.announce_status(id, Status::Exited.as_str(), false);
             } else {
                 self.hub
@@ -735,6 +758,10 @@ impl Sessions {
             // 終了したセッションの問い合わせは、すぐに解放する（設計 6.6）
             self.inquiries.lock().expect("not poisoned").remove(id);
             self.locks.lock().expect("not poisoned").remove(id);
+        }
+        // 終わったセッション、見失ったセッション（pane がない）に、プロキシは要らない
+        if v.status == Status::Exited.as_str() || v.status == Status::Lost.as_str() {
+            self.end_net(id);
         }
         self.hub
             .announce_status(id, v.status, v.stop_error.is_some());

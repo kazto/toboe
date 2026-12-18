@@ -85,6 +85,14 @@ pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError
         .await
         .map_err(|e| ServerError::Sandbox(e.to_string()))?;
     test.map_err(ServerError::Sandbox)?;
+    // 前の実行が残した、セッションごとのプロキシのディレクトリを消す（プロキシは、toboe と一緒に終わっている）
+    let stale = crate::runtime::net_session::remove_stale(&crate::api::net_base(&config));
+    if stale > 0 {
+        tracing::info!(
+            count = stale,
+            "removed the network proxy directories of a previous run"
+        );
+    }
 
     // シグナルは、bind（リトライで時間がかかりうる）より前に登録する
     let mut shutdown = Shutdown::new()?;

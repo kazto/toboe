@@ -43,6 +43,10 @@ pub struct HostConfig {
     pub sandbox: crate::config::Sandbox,
     /// 自動で隠すもの（設定ファイルから。ホスト自身のソケットのディレクトリを含む）。
     pub auto: crate::runtime::sandbox::AutoHidden,
+    /// セッションごとのプロキシのソケットを置く場所（ホストのソケットのディレクトリの下など。エージェントから隠れる）。
+    pub net_base: std::path::PathBuf,
+    /// サンドボックスの中で、中継（`net-bridge`）を動かす `toboe`（ふつうは、動いている `toboe` 自身）。
+    pub net_exe: std::path::PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +100,8 @@ struct Sess {
     waiters: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     acp_sid: Mutex<String>,
     kill: mpsc::UnboundedSender<()>,
+    /// このセッションのネットワークのプロキシ（#43）。セッションが終わったら、捨てる（止めて、ソケットを消す）。
+    net: Mutex<Option<crate::runtime::net_session::NetSession>>,
 }
 
 pub struct Host {
@@ -203,6 +209,9 @@ impl Host {
             }
         };
         s.waiters.lock().expect("not poisoned").clear();
+        // プロキシを止めて、ソケットを消す（ロックの外で捨てる）
+        let net = s.net.lock().expect("not poisoned").take();
+        drop(net);
         if removed {
             let _ = self.tx.send(Ev::Exited { id: s.id.clone() });
         }
@@ -271,6 +280,19 @@ impl Host {
             ));
         };
         // 必ず `bwrap` で包む。隠せないまま起動しない（パスは、ログに出さない）
+        // 外への通信は、このセッションのプロキシ経由だけ（host が、プロキシを持つ）
+        let session_net = crate::runtime::net_session::NetSession::start(
+            &self.cfg.net_base,
+            crate::runtime::net_proxy::ProxyConfig::default(),
+        )
+        .map_err(|e| {
+            tracing::error!(session = %id, error = %e, "the network proxy could not be started");
+            fail("start_failed", "the agent could not be started")
+        })?;
+        let attach = crate::runtime::sandbox::NetAttach {
+            dir: session_net.dir().to_path_buf(),
+            exe: self.cfg.net_exe.clone(),
+        };
         let wrapped = crate::runtime::sandbox::wrap_host(
             &self.cfg.sandbox,
             &cwd,
@@ -279,6 +301,7 @@ impl Host {
             &args,
             &env,
             self.cfg.auto.clone(),
+            attach,
         )
         .map_err(|e| {
             tracing::error!(session = %id, error = %e, "the sandbox could not be set up");
@@ -314,6 +337,7 @@ impl Host {
             waiters: Mutex::new(HashMap::new()),
             acp_sid: Mutex::new(String::new()),
             kill: kill_tx,
+            net: Mutex::new(Some(session_net)),
         });
         {
             let mut map = self.sessions.lock().expect("not poisoned");

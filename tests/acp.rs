@@ -80,6 +80,8 @@ async fn fx() -> Option<Fx> {
             dirs: vec![("acp host socket directory", run)],
             files: vec![],
         },
+        net_base: dir.path().join("net"),
+        net_exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
     });
     let listener = bind(&socket, 0o660).unwrap();
     let task = tokio::spawn(host.serve(listener, std::future::pending()));
@@ -699,6 +701,8 @@ async fn the_adapter_runs_inside_bwrap_and_sees_only_its_workspace() {
             ],
             files: vec![("config file", config.clone())],
         },
+        net_base: dir.path().join("net"),
+        net_exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
     });
     let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
     // `sh` は ACP を話さないので、起動そのものは失敗する。見たいのは、スクリプトの結果だけ
@@ -797,6 +801,8 @@ async fn an_adapter_that_cannot_be_hidden_for_is_not_started() {
             dirs: vec![("state", base.clone())],
             files: vec![],
         },
+        net_base: dir.path().join("net"),
+        net_exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
     });
     let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
     let spec = AgentSpec {
@@ -830,6 +836,8 @@ async fn the_host_refuses_environment_variables_that_bwrap_must_not_get() {
         allow: vec![PathBuf::from("/bin/sh")],
         sandbox: sandbox_for(&ws),
         auto: AutoHidden::default(),
+        net_base: dir.path().join("net"),
+        net_exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
     });
     let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
     for (k, v) in [
@@ -981,6 +989,8 @@ async fn an_environment_value_never_appears_in_the_bwrap_command_line() {
         allow: vec![PathBuf::from("/bin/sh")],
         sandbox: sandbox_for(&ws),
         auto: AutoHidden::default(),
+        net_base: dir.path().join("net"),
+        net_exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
     });
     let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
     let secret = "tok-0123456789-secret";

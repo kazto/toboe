@@ -1,0 +1,320 @@
+//! サンドボックスのネットワーク（#43）：実際の `bwrap --unshare-net` の中から、外への口を確かめる。
+//!
+//! 外部のネットワークには出ない。プロキシの判定・名前解決は差し替え、ホストのループバックの待ち受けを「外」に見立てる。
+//! `bwrap` か `python3` が動かない環境では、飛ばす。
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use toboe::config::Sandbox;
+use toboe::runtime::net_proxy::{LocalNets, ProxyConfig};
+use toboe::runtime::net_session::NetSession;
+use toboe::runtime::sandbox::{AutoHidden, Ctx, HostLaunch, NetAttach, wrap_host_with};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+fn usable() -> bool {
+    if toboe::runtime::sandbox::self_test().is_err() {
+        eprintln!("skipped: bwrap does not work here");
+        return false;
+    }
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: python3 not found");
+        return false;
+    }
+    true
+}
+
+/// `/tmp` は、サンドボックスの中で空になるので、`target/` の下に作る。
+fn base_dir() -> tempfile::TempDir {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/it");
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::Builder::new()
+        .prefix("net")
+        .tempdir_in(root)
+        .unwrap()
+}
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    ws: PathBuf,
+    base: PathBuf,
+}
+
+fn fx() -> Fx {
+    let dir = base_dir();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    Fx {
+        base: root.join("net"),
+        ws,
+        _dir: dir,
+    }
+}
+
+/// 実際の `toboe` を、中継に使う。
+fn launch(fx: &Fx, net: &NetSession, script: &str) -> HostLaunch {
+    let ctx = Ctx {
+        runtime_dir: fx.base.join("no-runtime"),
+        home: fx.base.join("no-home"),
+        server_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        auto: AutoHidden::default(),
+        net: NetAttach {
+            dir: net.dir().to_path_buf(),
+            exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
+        },
+    };
+    let sandbox = Sandbox {
+        hide: vec![],
+        home: None,
+        share: vec![],
+        share_ro: vec![],
+    };
+    wrap_host_with(
+        &sandbox,
+        &fx.ws,
+        &[],
+        "python3",
+        &["-c".into(), script.into()],
+        &Default::default(),
+        &ctx,
+    )
+    .unwrap()
+}
+
+async fn run(l: HostLaunch) -> (Option<i32>, String, String) {
+    tokio::task::spawn_blocking(move || {
+        let out = l.command().output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+/// 判定を、ループバックを通す形に差し替えたプロキシ（ホストのループバックの待ち受けを、「外」に見立てる）。
+fn open_proxy() -> ProxyConfig {
+    ProxyConfig {
+        is_allowed: Arc::new(|_| true),
+        local_nets: Arc::new(|| Some(LocalNets::empty())),
+        ..ProxyConfig::default()
+    }
+}
+
+/// エコーする、テスト用のサーバ。
+async fn echo_server() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sandbox_cannot_reach_abstract_sockets_or_the_hosts_loopback_or_the_network() {
+    if !usable() {
+        return;
+    }
+    use std::os::linux::net::SocketAddrExt;
+    let fx = fx();
+    // ホストの abstract ソケットと、ホストの 127.0.0.1 の待ち受け
+    let name = format!("toboe-test-{}", std::process::id());
+    let abstract_addr =
+        std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+    let _abstract = std::os::unix::net::UnixListener::bind_addr(&abstract_addr).unwrap();
+    let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = local.local_addr().unwrap().port();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let a2 = accepted.clone();
+    tokio::spawn(async move {
+        while local.accept().await.is_ok() {
+            a2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let script = format!(
+        r#"
+import socket
+def attempt(name, make):
+    try:
+        s = make()
+        s.close()
+        print(name + "=reached")
+    except OSError as e:
+        print(name + "=blocked")
+def abstract():
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(3)
+    s.connect("\0{name}")
+    return s
+def loopback():
+    return socket.create_connection(("127.0.0.1", {port}), timeout=3)
+def outside():
+    return socket.create_connection(("192.0.2.1", 80), timeout=3)
+attempt("abstract", abstract)
+attempt("loopback", loopback)
+attempt("outside", outside)
+"#
+    );
+    // 前提：ホストからは、どれも届く
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    assert!(std::os::unix::net::UnixStream::connect_addr(&abstract_addr).is_ok());
+    // 前提の確認の接続が、数えられるのを待ってから、数える
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = accepted.load(std::sync::atomic::Ordering::SeqCst);
+    let net = NetSession::start(&fx.base, open_proxy()).unwrap();
+    let (code, out, err) = run(launch(&fx, &net, &script)).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, "abstract=blocked\nloopback=blocked\noutside=blocked\n");
+    // ホストの待ち受けには、1 つもつながっていない
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_proxy_environment_is_set_and_the_exit_code_is_the_agents() {
+    if !usable() {
+        return;
+    }
+    let fx = fx();
+    let net = NetSession::start(&fx.base, open_proxy()).unwrap();
+    let script = r#"
+import os, sys
+for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"]:
+    print(k + "=" + os.environ.get(k, "unset"))
+sys.exit(7)
+"#;
+    let (code, out, err) = run(launch(&fx, &net, script)).await;
+    // 中継は、エージェントが終われば、終わる（コマンドが戻る）。終了コードは、エージェントのもの
+    assert_eq!(code, Some(7), "{err}");
+    let proxy = "http://127.0.0.1:3128";
+    assert_eq!(
+        out,
+        format!(
+            "HTTPS_PROXY={proxy}\nhttps_proxy={proxy}\nHTTP_PROXY={proxy}\nhttp_proxy={proxy}\n\
+             NO_PROXY=localhost,127.0.0.1,::1\nno_proxy=localhost,127.0.0.1,::1\n"
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_only_way_out_is_the_session_proxy_through_the_bridge() {
+    if !usable() {
+        return;
+    }
+    let fx = fx();
+    let echo = echo_server().await;
+    // 名前は何でもよい。「外」は、ホストのループバックのエコーサーバ
+    let cfg = ProxyConfig {
+        resolver: Arc::new(move |_host, _port| Box::pin(async move { Ok(vec![echo]) })),
+        ..open_proxy()
+    };
+    let net = NetSession::start(&fx.base, cfg).unwrap();
+    let script = r#"
+import os, socket, urllib.parse
+p = urllib.parse.urlparse(os.environ["HTTPS_PROXY"])
+s = socket.create_connection((p.hostname, p.port), timeout=5)
+s.sendall(b"CONNECT outside.test:443 HTTP/1.1\r\nHost: outside.test:443\r\n\r\n")
+buf = b""
+while b"\r\n\r\n" not in buf:
+    buf += s.recv(1024)
+print(buf.split(b"\r\n")[0].decode())
+s.sendall(b"ping")
+print(s.recv(4).decode())
+# 平文の HTTP は、拒否される
+t = socket.create_connection((p.hostname, p.port), timeout=5)
+t.sendall(b"GET http://outside.test/ HTTP/1.1\r\nHost: outside.test\r\n\r\n")
+print(t.recv(1024).split(b"\r\n")[0].decode())
+"#;
+    let (code, out, err) = run(launch(&fx, &net, script)).await;
+    assert_eq!(code, Some(0), "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "HTTP/1.1 200 Connection Established", "{out}");
+    assert_eq!(lines[1], "ping");
+    assert!(lines[2].starts_with("HTTP/1.1 405"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_proxy_refuses_the_hosts_loopback_even_through_the_bridge() {
+    if !usable() {
+        return;
+    }
+    let fx = fx();
+    let echo = echo_server().await;
+    // 判定は、既定のまま：ホストの 127.0.0.1 へは、プロキシ経由でも、つながない
+    let net = NetSession::start(&fx.base, ProxyConfig::default()).unwrap();
+    let script = format!(
+        r#"
+import os, socket, urllib.parse
+p = urllib.parse.urlparse(os.environ["HTTPS_PROXY"])
+s = socket.create_connection((p.hostname, p.port), timeout=5)
+s.sendall(b"CONNECT 127.0.0.1:{} HTTP/1.1\r\n\r\n")
+print(s.recv(1024).split(b"\r\n")[0].decode())
+"#,
+        echo.port()
+    );
+    let (code, out, err) = run(launch(&fx, &net, &script)).await;
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.starts_with("HTTP/1.1 403"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_the_session_stops_the_proxy_and_removes_the_socket() {
+    let fx = fx();
+    let net = NetSession::start(&fx.base, open_proxy()).unwrap();
+    let (dir, socket) = (net.dir().to_path_buf(), net.socket());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&fx.base), 0o700);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&socket), 0o600);
+    }
+    // 動いている：つながる
+    assert!(tokio::net::UnixStream::connect(&socket).await.is_ok());
+    drop(net);
+    assert!(!dir.exists(), "the session directory is removed");
+    assert!(!socket.exists());
+    // 待ち受けは、止まっている
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(tokio::net::UnixStream::connect(&socket).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_session_has_its_own_directory_and_stale_ones_are_removed_at_startup() {
+    let fx = fx();
+    let a = NetSession::start(&fx.base, open_proxy()).unwrap();
+    let b = NetSession::start(&fx.base, open_proxy()).unwrap();
+    assert_ne!(a.dir(), b.dir());
+    assert_eq!(a.dir().parent(), b.dir().parent());
+    // 前の実行の残り（プロキシは、もうない）は、起動のとき、消す
+    let stale = fx.base.join("ses_stale");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("proxy.sock"), "").unwrap();
+    assert_eq!(toboe::runtime::net_session::remove_stale(&fx.base), 3);
+    assert!(!stale.exists());
+    drop((a, b));
+    assert_eq!(toboe::runtime::net_session::remove_stale(&fx.base), 0);
+}

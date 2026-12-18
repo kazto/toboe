@@ -357,6 +357,8 @@ async fn create_session(
     // ACP のアダプタは、プロファイルの `acp_command` で決める。ほかは、エージェントごとの起動引数
     let mut pane_env = std::collections::BTreeMap::new();
     let mut acp_env = std::collections::BTreeMap::new();
+    // セッションのプロキシ（herdr のエージェント用。ACP は、host が持つ）。起動に失敗したら、捨てる（止めて、ソケットを消す）
+    let mut net = None;
     let (agent, args, backend) = if profile.backend == ProfileBackend::Acp {
         // アダプタは、host が `bwrap` で包む。host は、直接起動するので、`env`・`env_pass` の値を、そのまま渡す
         // （host の環境は、toboe とは別なので、`env_pass` は、ここで、toboe の環境から取る）
@@ -387,6 +389,28 @@ async fn create_session(
             )
         };
         let sb = state.config.sandbox.as_ref().ok_or_else(internal)?;
+        // 外への通信は、このセッションのプロキシ経由だけ。ソケットは、toboe の状態のディレクトリの下（エージェントから隠れる）
+        let start_failed = || {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "start_failed",
+                "the agent could not be started",
+            )
+        };
+        let session_net = crate::runtime::net_session::NetSession::start(
+            &net_base(&state.config),
+            crate::runtime::net_proxy::ProxyConfig::default(),
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "the network proxy could not be started");
+            start_failed()
+        })?;
+        let attach =
+            crate::runtime::sandbox::NetAttach::current(session_net.dir()).map_err(|e| {
+                tracing::error!(error = %e, "the sandbox could not be set up");
+                start_failed()
+            })?;
+        net = Some(session_net);
         let w = crate::runtime::sandbox::wrap(
             sb,
             &resolved.path,
@@ -398,6 +422,7 @@ async fn create_session(
                 pass: &profile.env_pass,
             },
             crate::runtime::sandbox::auto_hidden(&state.config),
+            attach,
         )
         .map_err(|e| {
             // 隠せないまま起動しない（パスは、ログに出さない）
@@ -459,6 +484,10 @@ async fn create_session(
         return Err(runtime_error(e));
     }
     state.sessions.activate(&id);
+    // プロキシは、セッションが終わるまで動かし続ける
+    if let Some(net) = net {
+        state.sessions.attach_net(&id, net);
+    }
     tracing::info!(client = %who.name, session = %id, profile = %spec.agent, "session started");
     let view = state
         .sessions
@@ -1386,4 +1415,15 @@ async fn idempotency(
         )
         .into_response()
     })
+}
+
+/// セッションごとのプロキシのソケットを置く場所（`sessions.db_path` と同じディレクトリの下）。
+/// そのディレクトリは、エージェントから常に隠れる（自動で隠すもの）。
+pub fn net_base(config: &crate::config::Config) -> std::path::PathBuf {
+    config
+        .sessions
+        .db_path
+        .parent()
+        .unwrap_or(std::path::Path::new("/"))
+        .join("net")
 }

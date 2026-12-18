@@ -40,6 +40,18 @@ fn resolve_hide(p: &Path, what: &'static str) -> Result<Option<PathBuf>, Sandbox
     Ok(r.filter(|r| r.is_dir()))
 }
 
+/// 必須のパス。ないものも、解決できないものも、失敗（起動しない）。
+fn resolve_required(p: &Path, what: &'static str) -> Result<PathBuf, SandboxError> {
+    match resolve(p) {
+        Ok(Some(r)) => Ok(r),
+        Ok(None) => Err(SandboxError {
+            what,
+            kind: std::io::ErrorKind::NotFound,
+        }),
+        Err(kind) => Err(SandboxError { what, kind }),
+    }
+}
+
 /// 戻すもの・ルート。解決できなければ、警告を出して飛ばす（見えなくなる側の失敗なので、安全）。
 fn resolve_lenient(p: &Path, what: &'static str, dirs_only: bool) -> Option<PathBuf> {
     match resolve(p) {
@@ -179,12 +191,44 @@ pub struct Ctx {
     pub server_env: Vec<(String, String)>,
     /// 自動で隠すもの（設定から）。
     pub auto: AutoHidden,
+    /// ネットワーク（プロキシのソケットと、中継を動かす `toboe`）。エージェントは、必ず、ネットワークの名前空間を分ける（#43）。
+    pub net: NetAttach,
+}
+
+/// サンドボックスの中の、プロキシのソケットのディレクトリ（`/tmp` は、`--tmpfs`）。
+pub const NET_DIR_IN: &str = "/tmp/.toboe-net";
+/// サンドボックスの中の、プロキシのソケット。
+pub const NET_SOCKET_IN: &str = "/tmp/.toboe-net/proxy.sock";
+/// サンドボックスの中の、中継が待ち受けるポート（ネットワークの名前空間は、サンドボックスごとなので、固定でよい）。
+pub const NET_PORT: u16 = 3128;
+
+/// サンドボックスへつなぐ、ネットワークの口。
+#[derive(Debug, Clone)]
+pub struct NetAttach {
+    /// プロキシのソケット（`proxy.sock`）を置いたディレクトリ（ホスト側）。`NET_DIR_IN` に、読み取り専用で bind する。
+    pub dir: PathBuf,
+    /// 中継（`toboe net-bridge`）を動かす `toboe` の実行ファイル。中から実行できるよう、同じパスに、読み取り専用で bind する。
+    pub exe: PathBuf,
+}
+
+impl NetAttach {
+    /// 動いている `toboe` 自身を、中継に使う。
+    pub fn current(dir: &Path) -> Result<Self, SandboxError> {
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            exe: std::env::current_exe().map_err(|e| SandboxError {
+                what: "toboe executable",
+                kind: e.kind(),
+            })?,
+        })
+    }
 }
 
 impl Ctx {
-    pub fn current(auto: AutoHidden) -> Result<Self, SandboxError> {
+    pub fn current(auto: AutoHidden, net: NetAttach) -> Result<Self, SandboxError> {
         Ok(Self {
             auto,
+            net,
             runtime_dir: current_runtime_dir(),
             home: real_home().ok_or(SandboxError {
                 what: "home",
@@ -303,6 +347,14 @@ fn allowed_env(
             out.insert(k.clone(), v.clone());
         }
     }
+    // 外への通信は、プロキシ経由だけ（直接つなぐ道は、ネットワークの名前空間で塞いでいる）。中継は、`NET_PORT` で待つ
+    let proxy = format!("http://127.0.0.1:{NET_PORT}");
+    for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        out.insert(k.into(), proxy.clone());
+    }
+    for k in ["NO_PROXY", "no_proxy"] {
+        out.insert(k.into(), "localhost,127.0.0.1,::1".into());
+    }
     for (k, v) in env.explicit {
         out.insert(k.clone(), v.clone());
     }
@@ -321,6 +373,7 @@ fn allowed_env(
 /// シンボリックリンクは解決先を使う（`workspace_roots` の扱いと同じ）。
 ///
 /// 存在しない `hide` は飛ばすので、あとからできたディレクトリは、見えてしまう（`docs/deployment.md`）。
+#[allow(clippy::too_many_arguments)] // 起動の仕方を型で絞るため、必須の引数を省略可能にしない（net も必須）
 pub fn wrap(
     cfg: &Sandbox,
     workspace: &Path,
@@ -329,6 +382,7 @@ pub fn wrap(
     args: &[String],
     env: &EnvSpec,
     auto: AutoHidden,
+    net: NetAttach,
 ) -> Result<PaneLaunch, SandboxError> {
     wrap_with(
         cfg,
@@ -337,7 +391,7 @@ pub fn wrap(
         agent,
         args,
         env,
-        &Ctx::current(auto)?,
+        &Ctx::current(auto, net)?,
     )
 }
 
@@ -361,6 +415,7 @@ pub fn wrap_with(
 
 /// `toboe acp-host` 用の `wrap`。環境変数は、`bwrap` の引数ではなく、`HostLaunch`（起動は `HostLaunch::command`。`bwrap` のプロセスの環境になる）で返す。
 /// 値（`env_pass` の API トークンなど）が、`/proc/<pid>/cmdline` や `ps` に出ないようにするため。端末はないので、`TERM` は設定しない。
+#[allow(clippy::too_many_arguments)] // 起動の仕方を型で絞るため、必須の引数を省略可能にしない（net も必須）
 pub fn wrap_host(
     cfg: &Sandbox,
     workspace: &Path,
@@ -369,6 +424,7 @@ pub fn wrap_host(
     args: &[String],
     env: &std::collections::BTreeMap<String, String>,
     auto: AutoHidden,
+    net: NetAttach,
 ) -> Result<HostLaunch, SandboxError> {
     wrap_host_with(
         cfg,
@@ -377,7 +433,7 @@ pub fn wrap_host(
         agent,
         args,
         env,
-        &Ctx::current(auto)?,
+        &Ctx::current(auto, net)?,
     )
 }
 
@@ -495,6 +551,8 @@ fn wrap_mode(
         // 呼び出し側で解決ずみ。念のため、もう一度（なければ、そのまま）
         workspace: resolve_lenient(workspace, "workspace", false)
             .unwrap_or_else(|| workspace.to_path_buf()),
+        net_dir: resolve_required(&ctx.net.dir, "net proxy socket directory")?,
+        net_exe: resolve_required(&ctx.net.exe, "toboe executable")?,
         env: setenv,
         clearenv: mode == EnvMode::Pane,
         hide_files,
@@ -532,6 +590,10 @@ pub struct Resolved {
     pub share_ro: Vec<PathBuf>,
     /// ファイルごと隠すもの（`/dev/null` を上に bind する）。
     pub hide_files: Vec<PathBuf>,
+    /// プロキシのソケットのディレクトリ（ホスト側。解決ずみ）。
+    pub net_dir: PathBuf,
+    /// 中継を動かす `toboe`（解決ずみ）。
+    pub net_exe: PathBuf,
     pub workspace: PathBuf,
     /// `--setenv` する変数（`--clearenv` のあと）。
     pub env: Vec<(String, String)>,
@@ -607,6 +669,9 @@ pub fn bwrap_args(r: &Resolved, agent: &str, args: &[String]) -> Vec<String> {
     push(&["--tmpfs", "/tmp"]);
     // ほかのプロセス（herdr、toboe）が見えない・触れない
     push(&["--unshare-pid", "--unshare-ipc"]);
+    // ネットワークの名前空間を分ける（常に。逃げ道はない）。abstract ソケット、ホストの localhost、LAN、tailnet に、届かない。
+    // 外へは、プロキシ（Unix ソケット）経由だけ
+    push(&["--unshare-net"]);
     // 環境変数は、許可したものだけ（`SSH_AUTH_SOCK` や、API トークンを、引き継がない）
     if r.clearenv {
         push(&["--clearenv"]);
@@ -627,6 +692,10 @@ pub fn bwrap_args(r: &Resolved, agent: &str, args: &[String]) -> Vec<String> {
     for s in &r.share_ro {
         push(&["--ro-bind", &p(s), &p(s)]);
     }
+    // 中継（`toboe net-bridge`）を動かす `toboe` と、プロキシのソケット。ホームの tmpfs のあとで、隠すもの（ランタイムの
+    // ディレクトリなど）より前に bind する（bind したものは、あとから隠しても、残る）。ソケットへの connect は、読み取り専用でもできる
+    push(&["--ro-bind", &p(&r.net_exe), &p(&r.net_exe)]);
+    push(&["--ro-bind", &p(&r.net_dir), NET_DIR_IN]);
     // 起動するワークスペースだけを、書き込める形で戻す。bind mount なので、判定のあとに
     // パスを差し替えられても、エージェントには、ここで bind したものが見える（設計 5.3）
     push(&["--bind", &p(&r.workspace), &p(&r.workspace)]);
@@ -637,7 +706,19 @@ pub fn bwrap_args(r: &Resolved, agent: &str, args: &[String]) -> Vec<String> {
         push(&["--ro-bind", "/dev/null", &p(f)]);
     }
     push(&["--chdir", &p(&r.workspace)]);
-    push(&["--", agent]);
+    // 中継を先に待ち受けさせてから、エージェントを起動する。エージェントが終われば、中継も終わる
+    let port = NET_PORT.to_string();
+    push(&[
+        "--",
+        &p(&r.net_exe),
+        "net-bridge",
+        "--listen",
+        &format!("127.0.0.1:{port}"),
+        "--socket",
+        NET_SOCKET_IN,
+        "--",
+        agent,
+    ]);
     a.extend(args.iter().cloned());
     a
 }
@@ -662,6 +743,7 @@ mod tests {
         run: &Path,
     ) -> Result<(String, Vec<String>), SandboxError> {
         let ctx = Ctx {
+            net: test_net(),
             runtime_dir: run.to_path_buf(),
             home: c.home.clone().unwrap_or_else(|| run.join("no-home")),
             server_env: vec![],
@@ -673,6 +755,15 @@ mod tests {
             pass: &[],
         };
         wrap_with(c, ws, roots, agent, args, &env, &ctx).map(|w| (w.command, w.args))
+    }
+
+    /// テスト用のネットワークの口：偽の中継（`--` のあとを実行するだけ）と、存在するディレクトリ。
+    fn test_net() -> NetAttach {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        NetAttach {
+            exe: fixtures.join("fake_net_bridge.sh"),
+            dir: fixtures,
+        }
     }
 
     fn bwrap_usable() -> bool {
@@ -690,6 +781,8 @@ mod tests {
     #[test]
     fn mounts_are_ordered_and_the_command_comes_last() {
         let r = Resolved {
+            net_dir: PathBuf::from("/run/net"),
+            net_exe: PathBuf::from("/usr/bin/toboe"),
             hide: vec!["/run/toboe-herdr".into()],
             home: Some("/var/lib/toboe-agent".into()),
             roots: vec!["/var/lib/toboe-agent/src".into()],
@@ -906,6 +999,7 @@ mod tests {
         };
         let none = std::collections::BTreeMap::new();
         let ctx = Ctx {
+            net: test_net(),
             runtime_dir: base.join("no-runtime"),
             home: base.join("no-home"),
             server_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
@@ -1121,6 +1215,7 @@ mod tests {
 
     fn ctx(env: &[(&str, &str)]) -> Ctx {
         Ctx {
+            net: test_net(),
             runtime_dir: "/nonexistent-runtime".into(),
             home: "/home/agent".into(),
             auto: AutoHidden::default(),
@@ -1154,7 +1249,22 @@ mod tests {
             true,
         );
         let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(names, ["HOME", "LANG", "LC_ALL", "PATH", "TERM"]);
+        assert_eq!(
+            names,
+            [
+                "HOME",
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "LANG",
+                "LC_ALL",
+                "NO_PROXY",
+                "PATH",
+                "TERM",
+                "http_proxy",
+                "https_proxy",
+                "no_proxy"
+            ]
+        );
         let get = |n: &str| env.iter().find(|(k, _)| k == n).unwrap().1.clone();
         assert_eq!(
             get("HOME"),
@@ -1251,6 +1361,7 @@ mod tests {
             share_ro: vec![],
         };
         let server = Ctx {
+            net: test_net(),
             auto: AutoHidden::default(),
             runtime_dir: base.join("none"),
             home: base.join("home-none"),
@@ -1326,6 +1437,7 @@ mod tests {
             share_ro: vec![],
         };
         let ctx = Ctx {
+            net: test_net(),
             runtime_dir: base.join("no-runtime"),
             home: base.join("no-home"),
             server_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
@@ -1407,6 +1519,7 @@ mod tests {
         std::fs::create_dir_all(&free).unwrap();
         let go = |name: &'static str| {
             let ctx = Ctx {
+                net: test_net(),
                 runtime_dir: base.join("no-runtime"),
                 home: base.join("no-home"),
                 server_env: vec![],
@@ -1446,6 +1559,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(d.path()).unwrap();
         let ctx = Ctx {
+            net: test_net(),
             runtime_dir: base.join("no-runtime"),
             home: base.join("no-home"),
             server_env: vec![("PATH".into(), "/usr/bin".into())],
@@ -1557,6 +1671,7 @@ mod tests {
         let none = std::collections::BTreeMap::new();
         let go = |c: &Sandbox, ws: &Path, auto: AutoHidden| {
             let ctx = Ctx {
+                net: test_net(),
                 runtime_dir: base.join("no-runtime"),
                 home: base.join("no-home"),
                 server_env: vec![],

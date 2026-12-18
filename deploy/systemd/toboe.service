@@ -16,6 +16,8 @@ ExecStart=%h/.local/bin/toboe --config %h/.config/toboe/config.toml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
+# セッションごとのプロキシが開く fd（1 セッション最大 約 257、docs/deployment.md）に足りるように
+LimitNOFILE=65536
 
 NoNewPrivileges=yes
 PrivateTmp=yes

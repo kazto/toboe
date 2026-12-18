@@ -6,6 +6,7 @@
 
 pub mod herdr;
 pub mod net_proxy;
+pub mod net_session;
 pub mod router;
 pub mod sandbox;
 pub mod shell;

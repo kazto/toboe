@@ -58,15 +58,17 @@ usage: toboe acp-host --config <path> --socket <path> --allow <adapter> [--allow
 ";
 
 const NET_BRIDGE_USAGE: &str = "\
-usage: toboe net-bridge --listen 127.0.0.1:<port> --socket <path>
+usage: toboe net-bridge --listen 127.0.0.1:<port> --socket <path> [-- <command> [args]...]
 
   --listen <addr>   loopback address to listen on (inside the sandbox)
   --socket <path>   Unix socket of toboe's CONNECT proxy
+  -- <command>      start the command after listening, and exit when it exits (with its status)
 ";
 
 /// `toboe net-bridge`: サンドボックスの中で `127.0.0.1:<port>` を待ち受け、toboe のプロキシの Unix ソケットへ中継する（#43）。
-async fn net_bridge(args: &[String]) -> Result<(), String> {
+async fn net_bridge(args: &[String]) -> Result<u8, String> {
     let (mut listen, mut socket) = (None, None);
+    let mut command: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("{a} needs a value"));
@@ -82,6 +84,10 @@ async fn net_bridge(args: &[String]) -> Result<(), String> {
                 listen = Some(addr);
             }
             "--socket" => socket = Some(PathBuf::from(value()?)),
+            "--" => {
+                command = it.by_ref().cloned().collect();
+                break;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -90,6 +96,10 @@ async fn net_bridge(args: &[String]) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    // コマンドを付けたときは、エージェントの端末（pane）に出るので、ログは出さない
+    if !command.is_empty() {
+        return net_bridge_with_command(listener, socket, command).await;
+    }
     toboe::logging::init();
     tracing::info!(port = listen.port(), "net bridge listening");
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -106,7 +116,59 @@ async fn net_bridge(args: &[String]) -> Result<(), String> {
         },
     )
     .await;
-    Ok(())
+    Ok(0)
+}
+
+/// 待ち受けを始めてから、コマンド（エージェント）を起動する。コマンドが終わったら、終わる（その終了コードで）。
+/// `SIGTERM`・`SIGHUP` は、コマンドへ渡す（`SIGINT` は、端末が、コマンドにも直接送る）。
+async fn net_bridge_with_command(
+    listener: tokio::net::TcpListener,
+    socket: PathBuf,
+    command: Vec<String>,
+) -> Result<u8, String> {
+    use std::os::unix::process::ExitStatusExt;
+    use tokio::signal::unix::{SignalKind, signal};
+    let sig = |k| signal(k).map_err(|e| e.to_string());
+    let (mut term, mut hup, mut int) = (
+        sig(SignalKind::terminate())?,
+        sig(SignalKind::hangup())?,
+        sig(SignalKind::interrupt())?,
+    );
+    let mut child = tokio::process::Command::new(&command[0])
+        .args(&command[1..])
+        .spawn()
+        .map_err(|e| format!("cannot start the command: {e}"))?;
+    let pid = child.id().and_then(|p| i32::try_from(p).ok());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let bridge = tokio::spawn(toboe::runtime::net_proxy::serve_bridge(
+        listener,
+        socket,
+        toboe::runtime::net_proxy::BridgeConfig::default(),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let forward = |s: i32| {
+        if let Some(pid) = pid {
+            // SAFETY: `kill` は、プロセス ID とシグナル番号を渡すだけ（メモリには触れない）
+            unsafe { libc::kill(pid, s) };
+        }
+    };
+    let status = loop {
+        tokio::select! {
+            s = child.wait() => break s.map_err(|e| e.to_string())?,
+            _ = term.recv() => forward(libc::SIGTERM),
+            _ = hup.recv() => forward(libc::SIGHUP),
+            _ = int.recv() => {}
+        }
+    };
+    let _ = stop.send(());
+    let _ = bridge.await;
+    Ok(match (status.code(), status.signal()) {
+        (Some(c), _) => c as u8,
+        (None, Some(s)) => 128u8.saturating_add(s as u8),
+        _ => 1,
+    })
 }
 
 /// `toboe acp-host`: ACP のアダプタを持つ常駐プロセス（設計 7 章）。
@@ -159,10 +221,19 @@ async fn acp_host(args: &[String]) -> Result<(), String> {
     let listener = toboe::acp::host::bind(&socket, mode)
         .map_err(|e| format!("cannot listen on {}: {e}", socket.display()))?;
     tracing::info!(socket = %socket.display(), adapters = allow.len(), "acp host listening");
+    // セッションごとのプロキシのソケットは、ホストのソケットのディレクトリの下（隠れている）に置く。前の実行の残りは、消す
+    let net_base = socket
+        .parent()
+        .unwrap_or(std::path::Path::new("/"))
+        .join("net");
+    toboe::runtime::net_session::remove_stale(&net_base);
     let host = toboe::acp::host::Host::new(toboe::acp::host::HostConfig {
         allow,
         sandbox,
         auto,
+        net_base,
+        net_exe: std::env::current_exe()
+            .map_err(|e| format!("cannot find the toboe executable: {e}"))?,
     });
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
@@ -199,7 +270,7 @@ async fn main() -> ExitCode {
     }
     if argv.first().map(String::as_str) == Some("net-bridge") {
         return match net_bridge(&argv[1..]).await {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(code) => ExitCode::from(code),
             Err(e) => {
                 eprintln!("toboe net-bridge: {e}\n\n{NET_BRIDGE_USAGE}");
                 ExitCode::FAILURE
