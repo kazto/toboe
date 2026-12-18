@@ -226,7 +226,7 @@ async fn acp_host(args: &[String]) -> Result<(), String> {
         .parent()
         .unwrap_or(std::path::Path::new("/"))
         .join("net");
-    toboe::runtime::net_session::remove_stale(&net_base);
+    toboe::runtime::net_session::remove_stale(&net_base, &Default::default());
     let host = toboe::acp::host::Host::new(toboe::acp::host::HostConfig {
         allow,
         sandbox,

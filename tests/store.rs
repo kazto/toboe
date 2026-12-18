@@ -109,7 +109,7 @@ fn rows_with_an_unknown_state_are_skipped_not_fatal() {
     let c = rusqlite::Connection::open(&path).unwrap();
     c.execute_batch(
         "PRAGMA ignore_check_constraints = ON;
-         INSERT INTO sessions VALUES ('ses_cccccccc', NULL, 'p', 'w', 'u', '2026-01-01T00:00:00Z', 'weird', 0, NULL);",
+         INSERT INTO sessions VALUES ('ses_cccccccc', NULL, 'p', 'w', 'u', '2026-01-01T00:00:00Z', 'weird', 0, NULL, NULL);",
     )
     .unwrap();
     let all = s.load_all().unwrap();
@@ -301,4 +301,48 @@ fn an_existing_parent_directory_keeps_its_mode() {
         std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
         0o750
     );
+}
+
+#[test]
+fn the_proxy_directory_of_a_session_is_recorded_and_only_live_ones_are_listed() {
+    let s = Store::open_in_memory().unwrap();
+    s.insert(&session("ses_aaaaaaaa", StoredState::Active))
+        .unwrap();
+    s.insert(&session("ses_bbbbbbbb", StoredState::Active))
+        .unwrap();
+    s.insert(&session("ses_cccccccc", StoredState::Active))
+        .unwrap();
+    s.set_net_dir("ses_aaaaaaaa", "dir-a").unwrap();
+    s.set_net_dir("ses_bbbbbbbb", "dir-b").unwrap();
+    s.set_state("ses_bbbbbbbb", StoredState::Exited, false)
+        .unwrap();
+    // 記録のないもの（前の版が作ったもの）と、終わったものは、載らない
+    assert_eq!(
+        s.live_net_dirs().unwrap(),
+        [("ses_aaaaaaaa".to_string(), "dir-a".to_string())]
+    );
+}
+
+#[test]
+fn a_version_2_database_is_migrated_without_a_proxy_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2.db");
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, name TEXT, profile TEXT NOT NULL, workspace TEXT NOT NULL,
+                created_by TEXT NOT NULL, created_at TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('starting','active','stopping','exited','lost')),
+                stop_failed INTEGER NOT NULL DEFAULT 0, ended_at TEXT) STRICT;
+             INSERT INTO sessions VALUES ('ses_old00001', NULL, 'claude', 'w', 'phone', '2025-01-01T00:00:00Z', 'active', 0, NULL);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.load_all().unwrap().len(), 1);
+    assert!(s.live_net_dirs().unwrap().is_empty());
+    s.set_net_dir("ses_old00001", "d").unwrap();
+    assert_eq!(s.live_net_dirs().unwrap().len(), 1);
 }

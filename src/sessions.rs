@@ -370,10 +370,53 @@ impl Sessions {
 
     /// セッションのプロキシを預ける（セッションが終わるまで、動かし続ける）。
     pub fn attach_net(&self, id: &SessionId, net: NetSession) {
+        // toboe を再起動したあと、同じディレクトリでプロキシを作り直せるよう、名前を記録する
+        if let Some(store) = &self.store
+            && let Err(e) = store.set_net_dir(id.as_str(), &net.name())
+        {
+            tracing::error!(session = %id, error = %e, "cannot record the network proxy directory");
+        }
         self.nets
             .lock()
             .expect("not poisoned")
             .insert(id.clone(), net);
+    }
+
+    /// 起動のとき：前の実行のプロキシのディレクトリを片付け、生きているセッションのプロキシを、同じディレクトリで作り直す
+    /// （サンドボックスは、ディレクトリの inode を bind しているので、ディレクトリは消さない）。
+    /// 対応するセッションがないディレクトリだけを消す。作り直せなかった数は、警告に出す。tokio のランタイムの中で呼ぶ。
+    pub fn restore_nets(&self, base: &std::path::Path) -> (usize, usize) {
+        let live = match &self.store {
+            Some(s) => s.live_net_dirs().unwrap_or_else(|e| {
+                tracing::error!(error = %e, "cannot read the network proxy directories");
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
+        let keep: std::collections::HashSet<String> = live.iter().map(|(_, n)| n.clone()).collect();
+        let removed = crate::runtime::net_session::remove_stale(base, &keep);
+        let mut resumed = 0;
+        for (id, name) in live {
+            let Some(sid) = SessionId::parse(&id) else {
+                continue;
+            };
+            match NetSession::resume(
+                base,
+                &name,
+                crate::runtime::net_proxy::ProxyConfig::default(),
+            ) {
+                Ok(net) => {
+                    self.nets.lock().expect("not poisoned").insert(sid, net);
+                    resumed += 1;
+                }
+                Err(e) => tracing::warn!(
+                    session = %id,
+                    error = %e,
+                    "cannot resume the network proxy of a session; it has no network"
+                ),
+            }
+        }
+        (resumed, removed)
     }
 
     /// セッションのプロキシを止めて、ソケットを消す。
@@ -845,5 +888,16 @@ fn view(id: &SessionId, rec: &mut Record, agents: &[RuntimeAgent]) -> SessionVie
         created_by: rec.created_by.clone(),
         stop_error: (rec.local == Local::Stopping && rec.stop_failed)
             .then_some("could not confirm that the session ended"),
+    }
+}
+
+impl Drop for Sessions {
+    /// toboe の終了：生きているセッションのプロキシのディレクトリは、残す（次の起動で、同じディレクトリに作り直す）。
+    fn drop(&mut self) {
+        if let Ok(mut nets) = self.nets.lock() {
+            for net in nets.values_mut() {
+                net.persist();
+            }
+        }
     }
 }

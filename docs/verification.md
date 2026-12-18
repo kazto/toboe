@@ -207,7 +207,7 @@ fi
 
 `StateDirectory=toboe` は、user manager の状態ディレクトリ（既定は `~/.local/state/toboe`）を `0700` で作る。unit の `ReadWritePaths=` は `%h/.local/state/toboe` 固定である。user manager の `XDG_STATE_HOME` がこれと違うと、書き込みに失敗しうる。journal は `cannot open the session database`。
 
-`bwrap` が PATH にあり、`bwrap --ro-bind / / true` が成功すること。失敗すると手順 2 が `toboe: refusing to start: the sandbox does not work here:` で終わる。
+`bwrap` が PATH にあり、`bwrap --ro-bind / / --unshare-net true` が成功すること。失敗すると手順 2 が `toboe: refusing to start: the sandbox does not work here:` で終わる。
 
 `enable` と `enable-linger` は手順 10 で、確認前の値を見てから行う。
 

@@ -85,13 +85,13 @@ pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError
         .await
         .map_err(|e| ServerError::Sandbox(e.to_string()))?;
     test.map_err(ServerError::Sandbox)?;
-    // 前の実行が残した、セッションごとのプロキシのディレクトリを消す（プロキシは、toboe と一緒に終わっている）
-    let stale = crate::runtime::net_session::remove_stale(&crate::api::net_base(&config));
-    if stale > 0 {
-        tracing::info!(
-            count = stale,
-            "removed the network proxy directories of a previous run"
-        );
+    // 中継を動かす toboe の実行ファイルは、ここで一度だけ解決する。隠す範囲の下にあれば、起動しない
+    if let Some(sb) = &config.sandbox {
+        crate::runtime::sandbox::check_toboe_exe(
+            sb,
+            &crate::runtime::sandbox::auto_hidden(&config),
+        )
+        .map_err(ServerError::Sandbox)?;
     }
 
     // シグナルは、bind（リトライで時間がかかりうる）より前に登録する
@@ -134,6 +134,13 @@ pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError
         Sessions::with_store(runtime, config.limits.max_sessions as usize, store)
             .map_err(ServerError::Store)?
             .with_event_buffer(config.limits.event_buffer as usize),
+    );
+    // 前の実行のプロキシを片付け、生きているセッションのプロキシを、同じディレクトリに作り直す
+    let (resumed, removed) = sessions.restore_nets(&crate::api::net_base(&config));
+    tracing::info!(
+        resumed,
+        removed,
+        "restored the network proxies of the sessions"
     );
     let _monitor = sessions.spawn_monitor(Duration::from_secs(3));
     let _retention = sessions.spawn_retention(Duration::from_secs(

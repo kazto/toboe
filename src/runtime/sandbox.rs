@@ -211,17 +211,67 @@ pub struct NetAttach {
     pub exe: PathBuf,
 }
 
+static TOBOE_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// 動いている `toboe` の実行ファイルのパスを、**一度だけ**解決して持つ（起動時に呼ぶ）。
+/// 起動したあとに、パッケージの更新などで、ファイルが置き換えられても（`/proc/self/exe` が `(deleted)` になる）、
+/// 同じパスの新しい実行ファイルを使う。
+pub fn toboe_exe() -> Result<&'static Path, SandboxError> {
+    once_path(&TOBOE_EXE, std::env::current_exe)
+}
+
+/// `cell` が空のときだけ、`resolve` を呼ぶ（呼ぶのは、一度だけ）。
+fn once_path(
+    cell: &std::sync::OnceLock<PathBuf>,
+    resolve: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<&Path, SandboxError> {
+    if let Some(p) = cell.get() {
+        return Ok(p);
+    }
+    let p = resolve().map_err(|e| SandboxError {
+        what: "toboe executable",
+        kind: e.kind(),
+    })?;
+    Ok(cell.get_or_init(|| p))
+}
+
 impl NetAttach {
-    /// 動いている `toboe` 自身を、中継に使う。
+    /// 動いている `toboe` 自身を、中継に使う（実行ファイルは、起動時に解決したもの）。
     pub fn current(dir: &Path) -> Result<Self, SandboxError> {
         Ok(Self {
             dir: dir.to_path_buf(),
-            exe: std::env::current_exe().map_err(|e| SandboxError {
-                what: "toboe executable",
-                kind: e.kind(),
-            })?,
+            exe: toboe_exe()?.to_path_buf(),
         })
     }
+}
+
+/// 起動時の検査：中継を動かす `toboe` の実行ファイルが、エージェントから隠す範囲の下にない。
+/// 下にあると、サンドボックスの中から実行できず、すべてのセッションが起動に失敗する。
+pub fn check_toboe_exe(cfg: &Sandbox, auto: &AutoHidden) -> Result<(), String> {
+    let exe = toboe_exe().map_err(|e| e.to_string())?;
+    let exe = std::fs::canonicalize(exe).map_err(|e| {
+        format!(
+            "the toboe executable ({}) cannot be found; restart toboe from an installed binary",
+            e.kind()
+        )
+    })?;
+    let ctx = Ctx::current(
+        auto.clone(),
+        NetAttach {
+            dir: PathBuf::new(),
+            exe: exe.clone(),
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let (hide, hide_files) = hidden_paths(cfg, &ctx).map_err(|e| e.to_string())?;
+    if hide.iter().chain(&hide_files).any(|h| exe.starts_with(h)) {
+        return Err(format!(
+            "the toboe executable ({}) is under a path hidden from the agent ([sandbox].hide or an automatic one); \
+             the sandbox could not run it. Install toboe somewhere else (for example ~/.local/bin)",
+            exe.display()
+        ));
+    }
+    Ok(())
 }
 
 impl Ctx {
@@ -461,17 +511,9 @@ pub fn wrap_host_with(
         ctx,
         EnvMode::Process,
     )?;
-    // `--unshare-pid` だけでは、外側の `bwrap` が終わっても、内側の `bwrap` とアダプタの子孫が残る。
-    // `--die-with-parent` は、`bwrap` か、その親（host）が終わると、サンドボックスを止める。
-    // pane の起動には付けない（herdr のエージェントの親は、pane のシェル）。
-    let mut bwrap = b.args;
-    // `bwrap_args` の末尾は `--`、アダプタ、その引数。`--` の直前に足す
-    let sep = bwrap.len() - args.len() - 2;
-    assert_eq!(bwrap[sep], "--");
-    bwrap.insert(sep, "--die-with-parent".into());
     Ok(HostLaunch {
         command: "bwrap".into(),
-        args: bwrap,
+        args: b.args,
         process_env: b.process_env,
     })
 }
@@ -487,6 +529,17 @@ fn wrap_mode(
     ctx: &Ctx,
     mode: EnvMode,
 ) -> Result<Built, SandboxError> {
+    let (hide, hide_files) = hidden_paths(cfg, ctx)?;
+    // ホームは、設定ではなく、実際のものを、常に覆う（解決できなければ失敗）
+    let home = resolve_hide(&ctx.home, "home")?;
+    // 以下、`hide_files` を使う
+    wrap_resolved(
+        cfg, workspace, roots, agent, args, env, ctx, mode, hide, hide_files, home,
+    )
+}
+
+/// 隠すディレクトリと、ファイルごと隠すもの（解決ずみ）。**どれも、解決できなければ失敗**（隠せないまま起動しない）。
+fn hidden_paths(cfg: &Sandbox, ctx: &Ctx) -> Result<(Vec<PathBuf>, Vec<PathBuf>), SandboxError> {
     let mut hide = Vec::new();
     // 設定の `hide` と、常に隠すランタイムディレクトリ。どちらも、解決できなければ失敗
     for h in cfg
@@ -524,8 +577,23 @@ fn wrap_mode(
     hide_files.dedup();
     // 隠すディレクトリの中にあるファイルは、すでに隠れている（空の tmpfs の中に、mount 先がない）
     hide_files.retain(|f| !hide.iter().any(|d| f.starts_with(d)));
-    // ホームは、設定ではなく、実際のものを、常に覆う（解決できなければ失敗）
-    let home = resolve_hide(&ctx.home, "home")?;
+    Ok((hide, hide_files))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_resolved(
+    cfg: &Sandbox,
+    workspace: &Path,
+    roots: &[PathBuf],
+    agent: &str,
+    args: &[String],
+    env: &EnvSpec,
+    ctx: &Ctx,
+    mode: EnvMode,
+    hide: Vec<PathBuf>,
+    hide_files: Vec<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<Built, SandboxError> {
     let (allowed, pane_env) = allowed_env(ctx, env, mode == EnvMode::Pane);
     let (setenv, process_env) = match mode {
         EnvMode::Pane => (allowed, Default::default()),
@@ -553,12 +621,18 @@ fn wrap_mode(
             .unwrap_or_else(|| workspace.to_path_buf()),
         net_dir: resolve_required(&ctx.net.dir, "net proxy socket directory")?,
         net_exe: resolve_required(&ctx.net.exe, "toboe executable")?,
+        // `--unshare-pid` だけでは、外側の `bwrap` が終わっても、内側の `bwrap` とアダプタの子孫が残る。
+        // host（ACP）の起動だけが、`bwrap` か、その親（host）が終わると、サンドボックスを止める。
+        // pane の起動には付けない（herdr のエージェントの親は、pane のシェル）
+        die_with_parent: mode == EnvMode::Process,
         env: setenv,
         clearenv: mode == EnvMode::Pane,
         hide_files,
     };
     // 隠すものの上に、ワークスペースや共有を戻せない（隠すものは、最後に mount する）。黙って隠れるより、失敗にする
+    // 中継を動かす `toboe` の実行ファイルも、同じ（隠す範囲の下にあると、中から実行できない）
     let kept = std::iter::once(&resolved.workspace)
+        .chain(std::iter::once(&resolved.net_exe))
         .chain(&resolved.share)
         .chain(&resolved.share_ro);
     for k in kept {
@@ -594,6 +668,8 @@ pub struct Resolved {
     pub net_dir: PathBuf,
     /// 中継を動かす `toboe`（解決ずみ）。
     pub net_exe: PathBuf,
+    /// `--die-with-parent` を付けるか（ACP の host の起動）。
+    pub die_with_parent: bool,
     pub workspace: PathBuf,
     /// `--setenv` する変数（`--clearenv` のあと）。
     pub env: Vec<(String, String)>,
@@ -610,7 +686,7 @@ pub fn self_test() -> Result<(), String> {
 fn self_test_with(program: &str) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let mut child = Command::new(program)
-        .args(["--ro-bind", "/", "/", "true"])
+        .args(["--ro-bind", "/", "/", "--unshare-net", "true"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -645,7 +721,7 @@ fn self_test_with(program: &str) -> Result<(), String> {
         let _ = e.by_ref().take(2000).read_to_string(&mut msg);
     }
     Err(format!(
-        "`bwrap --ro-bind / / true` failed ({status}): {}. Unprivileged user namespaces may be \
+        "`bwrap --ro-bind / / --unshare-net true` failed ({status}): {}. Unprivileged user namespaces may be \
          restricted (on Ubuntu 24.04: kernel.apparmor_restrict_unprivileged_userns, or an AppArmor \
          profile for bwrap)",
         msg.trim()
@@ -669,6 +745,9 @@ pub fn bwrap_args(r: &Resolved, agent: &str, args: &[String]) -> Vec<String> {
     push(&["--tmpfs", "/tmp"]);
     // ほかのプロセス（herdr、toboe）が見えない・触れない
     push(&["--unshare-pid", "--unshare-ipc"]);
+    if r.die_with_parent {
+        push(&["--die-with-parent"]);
+    }
     // ネットワークの名前空間を分ける（常に。逃げ道はない）。abstract ソケット、ホストの localhost、LAN、tailnet に、届かない。
     // 外へは、プロキシ（Unix ソケット）経由だけ
     push(&["--unshare-net"]);
@@ -692,8 +771,10 @@ pub fn bwrap_args(r: &Resolved, agent: &str, args: &[String]) -> Vec<String> {
     for s in &r.share_ro {
         push(&["--ro-bind", &p(s), &p(s)]);
     }
-    // 中継（`toboe net-bridge`）を動かす `toboe` と、プロキシのソケット。ホームの tmpfs のあとで、隠すもの（ランタイムの
-    // ディレクトリなど）より前に bind する（bind したものは、あとから隠しても、残る）。ソケットへの connect は、読み取り専用でもできる
+    // 中継（`toboe net-bridge`）を動かす `toboe` と、プロキシのソケット。ホームの tmpfs のあとに bind する（ホームの下に
+    // あっても、見える）。**隠すものの下には、置けない**（隠すものは最後に mount するので、あとから隠れる。`toboe` の実行ファイルが
+    // 隠す範囲の下にあれば、`wrap` が失敗にする）。ソケットのディレクトリは、別のパス（`NET_DIR_IN`）に bind するので、
+    // 隠すものの下にあるホスト側のディレクトリでも、見える。ソケットへの connect は、読み取り専用でもできる
     push(&["--ro-bind", &p(&r.net_exe), &p(&r.net_exe)]);
     push(&["--ro-bind", &p(&r.net_dir), NET_DIR_IN]);
     // 起動するワークスペースだけを、書き込める形で戻す。bind mount なので、判定のあとに
@@ -783,6 +864,7 @@ mod tests {
         let r = Resolved {
             net_dir: PathBuf::from("/run/net"),
             net_exe: PathBuf::from("/usr/bin/toboe"),
+            die_with_parent: false,
             hide: vec!["/run/toboe-herdr".into()],
             home: Some("/var/lib/toboe-agent".into()),
             roots: vec!["/var/lib/toboe-agent/src".into()],
@@ -1320,6 +1402,23 @@ mod tests {
     }
 
     #[test]
+    fn the_self_test_also_creates_a_network_namespace() {
+        // `--unshare-net` を渡さない `bwrap` は、失敗扱い（ネットワークの名前空間を作れない環境では、起動しない）
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake-bwrap");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = --unshare-net ] && exit 0; done\necho 'no unshare-net' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        assert!(self_test_with(fake.to_str().unwrap()).is_ok());
+        let e = self_test_with("false").unwrap_err();
+        assert!(e.contains("--unshare-net"), "{e}");
+    }
+
+    #[test]
     fn the_self_test_reports_a_missing_or_failing_bwrap() {
         assert!(self_test_with("true").is_ok());
         let e = self_test_with("false").unwrap_err();
@@ -1587,8 +1686,19 @@ mod tests {
         );
         assert!(!w.args.contains(&"--clearenv".to_string()));
         assert!(w.args.contains(&"--die-with-parent".to_string()));
+        // フラグは、`--unshare-pid` の近くにあり、アダプタや中継の引数には混ざらない
         let sep = w.args.iter().position(|a| a == "--").unwrap();
-        assert_eq!(w.args[sep - 1], "--die-with-parent");
+        let flag = w
+            .args
+            .iter()
+            .position(|a| a == "--die-with-parent")
+            .unwrap();
+        assert_eq!(w.args[flag - 1], "--unshare-ipc");
+        assert!(flag < sep);
+        assert_eq!(
+            w.args.iter().filter(|a| *a == "--die-with-parent").count(),
+            1
+        );
         assert_eq!(
             w.process_env.get("API_TOKEN").map(String::as_str),
             Some("s3cret-value")
@@ -1793,5 +1903,75 @@ mod tests {
             .map(|(i, _)| &a[i + 1])
             .collect();
         assert_eq!(tmpfs, ["/tmp"]);
+    }
+
+    #[test]
+    fn a_toboe_executable_under_a_hidden_path_is_refused_with_a_clear_error() {
+        // 隠すものは最後に mount するので、実行ファイルが下にあると、中から実行できない。起動前に断る
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let base = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR"))
+            .unwrap()
+            .join("target");
+        let ws = tempfile::Builder::new()
+            .prefix("exe")
+            .tempdir_in(&base)
+            .unwrap();
+        let ws = std::fs::canonicalize(ws.path()).unwrap();
+        let c = Sandbox {
+            hide: vec![fixtures.clone()],
+            home: None,
+            share: vec![],
+            share_ro: vec![],
+        };
+        let e = tw(&c, &ws, &[], "agent", &[], &ws.join("no-run")).unwrap_err();
+        assert_eq!(
+            e.what,
+            "overlap of a hidden path with the workspace or a share"
+        );
+        // 隠さなければ、組める
+        let c = Sandbox { hide: vec![], ..c };
+        assert!(tw(&c, &ws, &[], "agent", &[], &ws.join("no-run")).is_ok());
+    }
+
+    #[test]
+    fn the_startup_check_names_the_executable_under_a_hidden_path() {
+        let exe = std::fs::canonicalize(toboe_exe().unwrap()).unwrap();
+        let mut c = Sandbox {
+            hide: vec![],
+            home: None,
+            share: vec![],
+            share_ro: vec![],
+        };
+        assert!(check_toboe_exe(&c, &AutoHidden::default()).is_ok());
+        c.hide = vec![exe.parent().unwrap().to_path_buf()];
+        let msg = check_toboe_exe(&c, &AutoHidden::default()).unwrap_err();
+        assert!(msg.contains("hidden from the agent"), "{msg}");
+        assert!(msg.contains(&exe.display().to_string()), "{msg}");
+        // 自動で隠すものの下でも、同じ
+        let auto = AutoHidden {
+            dirs: vec![("state", exe.parent().unwrap().to_path_buf())],
+            files: vec![],
+        };
+        let c = Sandbox { hide: vec![], ..c };
+        assert!(check_toboe_exe(&c, &auto).is_err());
+    }
+
+    #[test]
+    fn the_toboe_executable_is_resolved_once() {
+        // 起動時に一度だけ解決して持つ（あとで置き換えられて `(deleted)` になっても、同じパスを使う）
+        let cell = std::sync::OnceLock::new();
+        let first = once_path(&cell, || Ok(PathBuf::from("/usr/bin/toboe"))).unwrap();
+        assert_eq!(first, Path::new("/usr/bin/toboe"));
+        // 2 回目からは、解決しない（`(deleted)` になった実行ファイルを、読み直さない）
+        let again = once_path(&cell, || panic!("resolved twice")).unwrap();
+        assert_eq!(again, first);
+        // 失敗は、覚えない
+        let empty = std::sync::OnceLock::new();
+        assert!(once_path(&empty, || Err(std::io::ErrorKind::NotFound.into())).is_err());
+        assert!(empty.get().is_none());
+        assert_eq!(
+            NetAttach::current(Path::new("/x")).unwrap().exe,
+            toboe_exe().unwrap()
+        );
     }
 }

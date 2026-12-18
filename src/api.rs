@@ -466,6 +466,11 @@ async fn create_session(
             ),
         })?;
 
+    // プロキシは、セッションが終わるまで動かし続ける。ディレクトリ名は、起動の前に DB へ記録する
+    // （toboe を再起動したとき、同じディレクトリに作り直せるように）。起動に失敗すれば、`release` が片付ける
+    if let Some(net) = net {
+        state.sessions.attach_net(&id, net);
+    }
     let spec = AgentSpec {
         session_id: id.clone(),
         agent,
@@ -484,10 +489,6 @@ async fn create_session(
         return Err(runtime_error(e));
     }
     state.sessions.activate(&id);
-    // プロキシは、セッションが終わるまで動かし続ける
-    if let Some(net) = net {
-        state.sessions.attach_net(&id, net);
-    }
     tracing::info!(client = %who.name, session = %id, profile = %spec.agent, "session started");
     let view = state
         .sessions

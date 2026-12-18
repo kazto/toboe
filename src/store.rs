@@ -71,7 +71,7 @@ pub enum StoreError {
     NewerSchema(i64),
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -139,6 +139,12 @@ impl Store {
             )?;
             tx.pragma_update(None, "user_version", 2)?;
         }
+        if version < 3 {
+            // セッションごとのプロキシのソケットのディレクトリ名（#43）。toboe を再起動したあと、
+            // 生きているセッションのプロキシを、同じディレクトリに作り直すための対応
+            tx.execute_batch("ALTER TABLE sessions ADD COLUMN net_dir TEXT;")?;
+            tx.pragma_update(None, "user_version", 3)?;
+        }
         tx.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -190,6 +196,27 @@ impl Store {
             .query_map(params![cutoff], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(ids)
+    }
+
+    /// セッションのプロキシのソケットのディレクトリ名を記録する。
+    pub fn set_net_dir(&self, id: &str, name: &str) -> Result<(), StoreError> {
+        self.conn.lock().expect("not poisoned").execute(
+            "UPDATE sessions SET net_dir = ?2 WHERE id = ?1",
+            params![id, name],
+        )?;
+        Ok(())
+    }
+
+    /// 終わっていないセッションの、プロキシのディレクトリ名（セッション ID、名前）。
+    pub fn live_net_dirs(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.conn.lock().expect("not poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, net_dir FROM sessions WHERE net_dir IS NOT NULL AND state <> 'exited'",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn delete(&self, id: &str) -> Result<(), StoreError> {

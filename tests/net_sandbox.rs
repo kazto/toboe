@@ -313,8 +313,109 @@ async fn each_session_has_its_own_directory_and_stale_ones_are_removed_at_startu
     let stale = fx.base.join("ses_stale");
     std::fs::create_dir_all(&stale).unwrap();
     std::fs::write(stale.join("proxy.sock"), "").unwrap();
-    assert_eq!(toboe::runtime::net_session::remove_stale(&fx.base), 3);
+    assert_eq!(
+        toboe::runtime::net_session::remove_stale(&fx.base, &Default::default()),
+        3
+    );
     assert!(!stale.exists());
     drop((a, b));
-    assert_eq!(toboe::runtime::net_session::remove_stale(&fx.base), 0);
+    assert_eq!(
+        toboe::runtime::net_session::remove_stale(&fx.base, &Default::default()),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_session_reaches_the_proxy_again_after_toboe_restarts() {
+    if !usable() {
+        return;
+    }
+    let fx = fx();
+    let echo = echo_server().await;
+    let cfg = || ProxyConfig {
+        resolver: Arc::new(move |_host, _port| Box::pin(async move { Ok(vec![echo]) })),
+        ..open_proxy()
+    };
+    let net = NetSession::start(&fx.base, cfg()).unwrap();
+    let (name, dir) = (net.name(), net.dir().to_path_buf());
+    // 中のエージェント：CONNECT をして、合図（ws/ready）を出し、合図（ws/go）を待って、もう一度 CONNECT をする
+    let script = r#"
+import os, socket, time, urllib.parse
+p = urllib.parse.urlparse(os.environ["HTTPS_PROXY"])
+def once():
+    try:
+        s = socket.create_connection((p.hostname, p.port), timeout=5)
+        s.sendall(b"CONNECT outside.test:443 HTTP/1.1\r\n\r\n")
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(1024)
+            if not chunk:
+                break
+            buf += chunk
+        if not buf.startswith(b"HTTP/1.1 200"):
+            return "refused"
+        s.sendall(b"ping")
+        return s.recv(4).decode()
+    except OSError as e:
+        return "error"
+print("before=" + once(), flush=True)
+open("ready", "w").close()
+for _ in range(100):
+    if os.path.exists("go"):
+        break
+    time.sleep(0.1)
+print("after=" + once(), flush=True)
+"#;
+    let launch = launch(&fx, &net, script);
+    let agent = tokio::task::spawn_blocking(move || launch.command().output().unwrap());
+    for _ in 0..100 {
+        if fx.ws.join("ready").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(fx.ws.join("ready").exists(), "the agent started");
+    // toboe の再起動：終了では、ディレクトリを残す。次の起動で、同じディレクトリに、ソケットを作り直す
+    let inode = |p: &Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap());
+    let before = inode(&dir);
+    let mut net = net;
+    net.persist();
+    drop(net);
+    assert!(dir.exists(), "the directory stays");
+    assert!(
+        !dir.join("proxy.sock").exists(),
+        "the socket goes with the proxy"
+    );
+    let net = NetSession::resume(&fx.base, &name, cfg()).unwrap();
+    assert_eq!(net.dir(), dir);
+    assert_eq!(inode(&dir), before, "the same directory, not a new one");
+    std::fs::write(fx.ws.join("go"), "").unwrap();
+    let out = agent.await.unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "before=ping\nafter=ping\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    drop(net);
+    assert!(!dir.exists(), "the end of the session removes it");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_refuses_names_that_leave_the_base_and_missing_directories() {
+    let fx = fx();
+    std::fs::create_dir_all(&fx.base).unwrap();
+    for bad in ["", ".", "..", "a/b", "/etc", "../x"] {
+        assert!(
+            NetSession::resume(&fx.base, bad, open_proxy()).is_err(),
+            "{bad:?}"
+        );
+    }
+    assert!(NetSession::resume(&fx.base, "ses_none", open_proxy()).is_err());
+    // ファイルや、リンクも、ディレクトリとして使わない
+    std::fs::write(fx.base.join("file"), "").unwrap();
+    assert!(NetSession::resume(&fx.base, "file", open_proxy()).is_err());
+    std::os::unix::fs::symlink("/", fx.base.join("link")).unwrap();
+    assert!(NetSession::resume(&fx.base, "link", open_proxy()).is_err());
 }

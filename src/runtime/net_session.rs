@@ -3,9 +3,14 @@
 //! セッションの開始のとき、`NetSession::start` が、Unix ソケット（`0600`）を持つプロキシを動かす。
 //! ソケットは、セッションごとのディレクトリ（`0700`）の中に作り、そのディレクトリだけを、サンドボックスへ
 //! bind する（`sandbox::NetAttach`）。ほかのセッションのソケットは見えない。
-//! `NetSession` を捨てると（セッションの終了、起動の失敗、toboe の終了）、プロキシを止めて、ディレクトリごと消す。
+//! `NetSession` を捨てると（セッションの終了、起動の失敗）、プロキシを止めて、ディレクトリごと消す。
 //!
-//! 置き場所（`base`）は、`$XDG_RUNTIME_DIR` の下。エージェントからは、常に隠れている（`sandbox::runtime_dir`）。
+//! toboe の再起動では、ディレクトリを消さない：サンドボックスは、ディレクトリの inode を bind しているので、
+//! 消して作り直すと、中から見えなくなる。`persist` を呼んだ `NetSession` は、捨てても、プロキシを止めるだけで、
+//! ディレクトリを残す。起動時に、`resume` が、同じディレクトリでソケットを作り直す（対応するセッションは、DB に残す）。
+//!
+//! 置き場所（`base`）は、toboe では `sessions.db_path` の親の `net/`、`toboe acp-host` ではソケットの親の `net/`。
+//! どちらも、エージェントからは、常に隠れている（自動で隠すパス）。
 
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -24,6 +29,8 @@ pub struct NetSession {
     dir: PathBuf,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
+    /// 捨てるとき、ディレクトリを残す（toboe の終了。次の起動で、`resume` する）。
+    keep_dir: bool,
 }
 
 impl NetSession {
@@ -33,13 +40,35 @@ impl NetSession {
         // 推測されにくい名前（セッション ID と同じ作り）。ほかのセッションの口を、名前から探せないように
         let dir = base.join(SessionId::generate().as_str());
         mkdir_private(&dir)?;
-        let listener = match bind_unix(&dir.join(SOCKET_NAME)) {
-            Ok(l) => l,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(e);
-            }
-        };
+        Self::serve(dir.clone(), cfg).inspect_err(|_| {
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+    }
+
+    /// 前の toboe が作ったディレクトリ（`base/<name>`）で、ソケットを作り直して、プロキシを動かす。
+    /// ディレクトリは、作り直さない（サンドボックスが、同じ inode を bind している）。ディレクトリがなければ、失敗する。
+    pub fn resume(base: &Path, name: &str, cfg: ProxyConfig) -> io::Result<Self> {
+        // DB の値でも、ほかの場所を指させない（名前の 1 要素だけ）
+        let one = Path::new(name).components().count() == 1
+            && Path::new(name)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !one {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a directory name",
+            ));
+        }
+        let dir = base.join(name);
+        let meta = std::fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "not a directory"));
+        }
+        Self::serve(dir, cfg)
+    }
+
+    fn serve(dir: PathBuf, cfg: ProxyConfig) -> io::Result<Self> {
+        let listener = bind_unix(&dir.join(SOCKET_NAME))?;
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(serve_proxy(listener, cfg, async move {
             let _ = stopped.await;
@@ -48,7 +77,21 @@ impl NetSession {
             dir,
             stop: Some(stop),
             task,
+            keep_dir: false,
         })
+    }
+
+    /// ディレクトリの名前（`base` の下。DB に記録する）。
+    pub fn name(&self) -> String {
+        self.dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// 捨てるとき、ディレクトリを残す（toboe の終了のとき。セッションは、続く）。
+    pub fn persist(&mut self) {
+        self.keep_dir = true;
     }
 
     /// ソケットを置いたディレクトリ（`sandbox::NetAttach::dir`）。
@@ -69,19 +112,25 @@ impl Drop for NetSession {
         }
         // 待ち受けを止める（受け付けずみの接続は、エージェントが終われば、閉じる）
         self.task.abort();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if self.keep_dir {
+            // ソケットだけ消す（次の起動で、同じディレクトリに作り直す）
+            let _ = std::fs::remove_file(self.dir.join(SOCKET_NAME));
+        } else {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
-/// 起動のとき、前の toboe が残したディレクトリを消す（プロキシは、toboe と一緒に終わっているので、使えない）。
+/// 起動のとき、前の toboe が残したディレクトリのうち、`keep`（生きているセッションのもの）以外を消す。
 /// 消した数を返す。
-pub fn remove_stale(base: &Path) -> usize {
+pub fn remove_stale(base: &Path, keep: &std::collections::HashSet<String>) -> usize {
     let Ok(entries) = std::fs::read_dir(base) else {
         return 0;
     };
     entries
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| !keep.contains(&e.file_name().to_string_lossy().into_owned()))
         .filter(|e| std::fs::remove_dir_all(e.path()).is_ok())
         .count()
 }

@@ -359,6 +359,14 @@ impl App {
         self.boot()
     }
 
+    /// 起動のときと同じく、前のプロキシのディレクトリを片付け、生きているセッションのプロキシを作り直す。
+    fn restart_restoring_nets(self) -> App {
+        let net = toboe::api::net_base(&config(&self.extra.0, &self.extra.1));
+        let a = self.boot();
+        a.sessions.as_ref().unwrap().restore_nets(&net);
+        a
+    }
+
     /// `boot` に、モニタを足したもの。
     fn restart_with_monitor(self) -> App {
         let mut cfg = config(&self.extra.0, &self.extra.1);
@@ -3206,4 +3214,43 @@ async fn the_session_proxy_goes_when_the_agent_exits_on_its_own() {
     a.fake.set(&id, Status::Exited);
     assert_eq!(status_of(&a, &id).await["status"], "exited");
     assert_eq!(entries(&net), 0);
+}
+
+#[tokio::test]
+async fn a_restart_of_toboe_keeps_the_proxy_directory_of_a_live_session() {
+    let (_keep, net, extra) = own_state();
+    let a = app_with(&extra, "");
+    let live = a.create().await;
+    let gone = a.create().await;
+    let spec = a.fake.specs.lock().unwrap().clone();
+    let dir_of = |s: &AgentSpec| {
+        let i = s.args.iter().position(|x| x == "/tmp/.toboe-net").unwrap();
+        std::path::PathBuf::from(&s.args[i - 1])
+    };
+    let (live_dir, gone_dir) = (dir_of(&spec[0]), dir_of(&spec[1]));
+    let inode =
+        |p: &std::path::Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap());
+    let before = inode(&live_dir);
+    // 前の実行の残り（対応するセッションがない）
+    let orphan = net.join("ses_orphan");
+    std::fs::create_dir_all(&orphan).unwrap();
+    // 2 つ目は、toboe が止まっている間に終わった（DB では、まだ終わっていない）
+    a.fake.set(&gone, Status::Exited);
+    let a = a.restart_restoring_nets();
+    // 生きているセッションは、同じディレクトリ（同じ inode）で、ソケットを作り直す
+    assert_eq!(inode(&live_dir), before);
+    assert!(
+        tokio::net::UnixStream::connect(live_dir.join("proxy.sock"))
+            .await
+            .is_ok()
+    );
+    assert!(!orphan.exists(), "a directory without a session is removed");
+    // 終わっていたセッションは、最初の問い合わせで片付く
+    assert_eq!(status_of(&a, &gone).await["status"], "exited");
+    assert!(!gone_dir.exists());
+    assert!(live_dir.exists());
+    // セッションが終われば、復元したプロキシも片付く
+    a.fake.set(&live, Status::Exited);
+    assert_eq!(status_of(&a, &live).await["status"], "exited");
+    assert!(!live_dir.exists());
 }
