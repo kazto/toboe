@@ -103,7 +103,7 @@ impl Drop for Running {
 }
 
 fn empty_local_nets() -> LocalNetsFn {
-    Arc::new(LocalNets::empty)
+    Arc::new(|| Some(LocalNets::empty()))
 }
 
 fn with_safe_dial() -> ProxyConfig {
@@ -780,6 +780,85 @@ fn net_bridge_rejects_bad_arguments() {
 }
 
 #[tokio::test]
+async fn relay_keeps_a_one_way_stream_past_the_idle_timeout() {
+    let (client, mut client_peer) = tokio::io::duplex(1024);
+    let (upstream, mut upstream_peer) = tokio::io::duplex(1024);
+    let finished = tokio::spawn(async move {
+        relay(client, upstream, Duration::from_millis(300)).await;
+    });
+    let reader = tokio::spawn(async move {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 16];
+        loop {
+            match client_peer.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        got
+    });
+    for _ in 0..30 {
+        upstream_peer.write_all(&[1, 2, 3, 4]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(upstream_peer);
+    let got = tokio::time::timeout(Duration::from_secs(2), reader)
+        .await
+        .expect("the one-way stream did not finish")
+        .unwrap();
+    assert_eq!(
+        got.len(),
+        120,
+        "received {} of 120 bytes; the one-way stream was cut",
+        got.len()
+    );
+    tokio::time::timeout(Duration::from_secs(2), finished)
+        .await
+        .expect("relay did not return")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn relay_keeps_a_one_way_stream_after_the_other_side_closes() {
+    let (client, mut client_peer) = tokio::io::duplex(1024);
+    let (upstream, mut upstream_peer) = tokio::io::duplex(1024);
+    let finished = tokio::spawn(async move {
+        relay(client, upstream, Duration::from_millis(300)).await;
+    });
+    client_peer.shutdown().await.unwrap();
+    let reader = tokio::spawn(async move {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 16];
+        loop {
+            match client_peer.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        got
+    });
+    for _ in 0..30 {
+        upstream_peer.write_all(&[1, 2, 3, 4]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(upstream_peer);
+    let got = tokio::time::timeout(Duration::from_secs(2), reader)
+        .await
+        .expect("the stream after the half-close did not finish")
+        .unwrap();
+    assert_eq!(
+        got.len(),
+        120,
+        "received {} of 120 bytes after the other side closed",
+        got.len()
+    );
+    tokio::time::timeout(Duration::from_secs(2), finished)
+        .await
+        .expect("relay did not return")
+        .unwrap();
+}
+
+#[tokio::test]
 async fn relay_ends_when_the_peer_never_reads() {
     let (a, mut a_peer) = tokio::io::duplex(1024);
     let (b, _b_peer) = tokio::io::duplex(1024);
@@ -939,7 +1018,7 @@ async fn on_link_prefix_is_rejected_without_connecting() {
                 TcpStream::connect(addr).await
             }
         }),
-        local_nets: Arc::new(move || nets.clone()),
+        local_nets: Arc::new(move || Some(nets.clone())),
         connect_timeout: Duration::from_secs(2),
         ..ProxyConfig::default()
     })
@@ -957,6 +1036,47 @@ async fn on_link_prefix_is_rejected_without_connecting() {
     assert!(
         !dialled.load(Ordering::SeqCst),
         "dialled an on-link address"
+    );
+}
+
+#[tokio::test]
+async fn missing_local_nets_are_rejected_with_503() {
+    let dialled = Arc::new(AtomicBool::new(false));
+    let dialled_in_dial = Arc::clone(&dialled);
+    let resolved = Arc::new(AtomicBool::new(false));
+    let running = Running::start(ProxyConfig {
+        resolver: resolve_marked(
+            Arc::clone(&resolved),
+            vec!["203.0.113.50:443".parse().unwrap()],
+        ),
+        dial: dial_fn(move |_addr| {
+            dialled_in_dial.store(true, Ordering::SeqCst);
+            async move {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "test dial should not run",
+                ))
+            }
+        }),
+        local_nets: Arc::new(|| None),
+        connect_timeout: Duration::from_secs(2),
+        ..ProxyConfig::default()
+    })
+    .await;
+    let mut client = connect_unix(&running.path).await;
+    client
+        .write_all(connect_req("outside.example:443").as_bytes())
+        .await
+        .unwrap();
+    let head = read_head(&mut client).await;
+    assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
+    assert!(
+        !resolved.load(Ordering::SeqCst),
+        "resolved while the interface list was missing"
+    );
+    assert!(
+        !dialled.load(Ordering::SeqCst),
+        "dialled while the interface list was missing"
     );
 }
 

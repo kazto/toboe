@@ -12,10 +12,13 @@
 //!   IP リテラルも同じ判定にかける。変則的な IP の書き方は、名前解決のあとで同じ判定にかける
 //! - 宛先のポート 25（SMTP）は拒否する
 //! - このホストのインターフェースのアドレスと、その on-link のプレフィックスも拒否する。
-//!   ルータの先の LAN など、このホストに on-link でない範囲は拒否できない（既知の制限）
+//!   NAT64、6to4、IPv4 互換、IPv4 変換、IPv4 射影に埋め込まれた IPv4 も同じ判定にかける。
+//!   ルータの先の LAN など、このホストに on-link でない範囲は拒否できない（既知の制限）。
+//!   インターフェースの一覧が一度も取れないときは、その接続を拒否する
 //! - 接続には、判定に使った解決済みアドレスをそのまま使う（名前を引き直さない。DNS rebinding 対策）
 //! - ヘッダの読み取り、名前解決、接続、無通信、同時接続数に上限がある。
-//!   トンネルの書き込みにも無通信の上限を掛け、片方が終わったらもう片方も閉じる
+//!   トンネルの書き込みにも無通信の上限を掛ける。読み取りの待ちが切れても、
+//!   反対の向きでデータが流れていれば続ける
 //! - ログに宛先のホスト名・IP・URL を出さない（結果と、拒否の理由の種類、件数だけ）
 
 use std::future::Future;
@@ -64,8 +67,9 @@ pub type ResolveFn = Arc<
 pub type DialFn = Arc<
     dyn Fn(SocketAddr) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>> + Send + Sync,
 >;
-/// このホストのアドレスと on-link の範囲。テストは空の一覧に差し替える。
-pub type LocalNetsFn = Arc<dyn Fn() -> LocalNets + Send + Sync>;
+/// このホストのアドレスと on-link の範囲。`None` は、一覧が一度も取れていないこと。
+/// テストは空の一覧に差し替える。
+pub type LocalNetsFn = Arc<dyn Fn() -> Option<LocalNets> + Send + Sync>;
 
 /// プロキシの設定。テストでは `is_allowed` / `resolver` / `dial` / `local_nets` を差し替え、
 /// ローカルの待ち受けを「外」に見立てる。
@@ -163,7 +167,7 @@ impl LocalNets {
         match ip {
             IpAddr::V4(v4) => self.blocks_v4(v4),
             IpAddr::V6(v6) => {
-                if v6.to_ipv4_mapped().is_some_and(|v4| self.blocks_v4(v4)) {
+                if embedded_v4(v6).is_some_and(|v4| self.blocks_v4(v4)) {
                     return true;
                 }
                 self.blocks_v6(v6)
@@ -253,6 +257,7 @@ fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
 }
 
 struct LocalNetCache {
+    fetch: Arc<dyn Fn() -> io::Result<LocalNets> + Send + Sync>,
     inner: Mutex<LocalNetCacheInner>,
 }
 
@@ -262,8 +267,9 @@ struct LocalNetCacheInner {
 }
 
 impl LocalNetCache {
-    fn new() -> Self {
+    fn new(fetch: Arc<dyn Fn() -> io::Result<LocalNets> + Send + Sync>) -> Self {
         Self {
+            fetch,
             inner: Mutex::new(LocalNetCacheInner {
                 refreshed: None,
                 nets: LocalNets::empty(),
@@ -271,34 +277,34 @@ impl LocalNetCache {
         }
     }
 
-    fn get(&self) -> LocalNets {
+    /// 一覧。一度も取れていなければ `None`。失敗しても `refreshed` は進めない。
+    fn get(&self) -> Option<LocalNets> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(at) = guard.refreshed
             && at.elapsed() < LOCAL_NETS_TTL
         {
-            return guard.nets.clone();
+            return Some(guard.nets.clone());
         }
-        match read_local_nets() {
+        match (self.fetch)() {
             Ok(nets) => {
                 guard.refreshed = Some(Instant::now());
                 guard.nets = nets.clone();
-                nets
+                Some(nets)
             }
             Err(_) => {
-                // 一覧が取れなくても、固定の内部範囲の判定は続ける。
                 tracing::warn!(
                     reason = "local_nets_unavailable",
                     "net proxy could not list interfaces"
                 );
-                guard.refreshed = Some(Instant::now());
-                guard.nets.clone()
+                // 一度でも取れていれば、前回の一覧を使う。取れていなければ拒否する。
+                guard.refreshed.map(|_| guard.nets.clone())
             }
         }
     }
 }
 
 fn default_local_nets() -> LocalNetsFn {
-    let cache = Arc::new(LocalNetCache::new());
+    let cache = Arc::new(LocalNetCache::new(Arc::new(read_local_nets)));
     Arc::new(move || cache.get())
 }
 
@@ -401,6 +407,31 @@ fn v4_from(hi: u16, lo: u16) -> Ipv4Addr {
     let [a, b] = hi.to_be_bytes();
     let [c, d] = lo.to_be_bytes();
     Ipv4Addr::new(a, b, c, d)
+}
+
+/// IPv6 に埋め込まれた IPv4。射影、互換、変換、よく知られた NAT64、6to4。
+fn embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let seg = v6.segments();
+    // IPv4 互換（::a.b.c.d）
+    if seg[..6] == [0, 0, 0, 0, 0, 0] {
+        return Some(v4_from(seg[6], seg[7]));
+    }
+    // IPv4 変換（::ffff:0:a.b.c.d）
+    if seg[..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0 {
+        return Some(v4_from(seg[6], seg[7]));
+    }
+    // 64:ff9b::/96
+    if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return Some(v4_from(seg[6], seg[7]));
+    }
+    // 2002::/16
+    if seg[0] == 0x2002 {
+        return Some(v4_from(seg[1], seg[2]));
+    }
+    None
 }
 
 /// Unix ソケットを `0600` で作って待ち受ける。既存のソケットファイルだけ置き換える。
@@ -550,6 +581,15 @@ async fn handle_client(mut client: UnixStream, cfg: &ProxyConfig) {
         return;
     }
 
+    let Some(nets) = (cfg.local_nets)() else {
+        tracing::warn!(
+            reason = "local_nets_unavailable",
+            "net proxy rejected request"
+        );
+        let _ = client.write_all(STATUS_UNAVAILABLE).await;
+        return;
+    };
+
     // IP リテラルは名前解決しない。名前は、渡された resolver で 1 回だけ引く。
     let resolved: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
@@ -584,7 +624,6 @@ async fn handle_client(mut client: UnixStream, cfg: &ProxyConfig) {
         return;
     }
 
-    let nets = (cfg.local_nets)();
     let local = resolved
         .iter()
         .filter(|addr| nets.blocks(addr.ip()))
@@ -629,9 +668,10 @@ async fn handle_client(mut client: UnixStream, cfg: &ProxyConfig) {
 
 /// 双方向に中継する。
 ///
-/// 読み取りにも書き込みにも、無通信の上限を掛ける。エラーか時間切れで片方が終わったら、
-/// もう片方もすぐ閉じる。EOF のときは、その向きの書き込みを閉じ、もう片方は無通信の上限の
-/// あいだだけ続ける。どちらの場合も `relay` は戻る。
+/// 読み取りにも書き込みにも、無通信の上限を掛ける。読み取りの待ちが切れても、
+/// 反対の向きでデータが流れていれば続ける。エラーか、書き込みの時間切れで片方が終わったら、
+/// もう片方もすぐ閉じる。EOF のときは、その向きの書き込みを閉じ、もう片方は
+/// 最後にデータが流れてから無通信の上限まで続ける。どちらの場合も `relay` は戻る。
 pub async fn relay<A, B>(a: A, b: B, idle: Duration)
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -641,7 +681,6 @@ where
     let state = Arc::new(RelayState {
         start: Instant::now(),
         last: AtomicU64::new(0),
-        eof_at: AtomicU64::new(u64::MAX),
         stop: stop_tx,
     });
     let (mut ar, mut aw) = tokio::io::split(a);
@@ -653,11 +692,10 @@ where
     );
 }
 
-/// 最後にデータが届いた時刻と、最初の EOF の時刻（開始からのミリ秒）。
+/// 最後にデータが届いた時刻（開始からのミリ秒）。
 struct RelayState {
     start: Instant,
     last: AtomicU64,
-    eof_at: AtomicU64,
     stop: watch::Sender<bool>,
 }
 
@@ -670,18 +708,11 @@ impl RelayState {
         self.last.store(self.now(), Ordering::Release);
     }
 
-    fn mark_eof(&self) {
-        let now = self.now();
-        let _ = self
-            .eof_at
-            .compare_exchange(u64::MAX, now, Ordering::AcqRel, Ordering::Acquire);
-    }
-
     fn halt(&self) {
         let _ = self.stop.send(true);
     }
 
-    /// 次の読み書きに使える時間。無通信、または EOF からの猶予を超えていれば `None`。
+    /// 次の読み書きに使える時間。最後にデータが流れてから `idle` を超えていれば `None`。
     fn budget(&self, idle: Duration) -> Option<Duration> {
         let idle_ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
         let now = self.now();
@@ -689,16 +720,7 @@ impl RelayState {
         if since_data >= idle_ms {
             return None;
         }
-        let mut left = idle_ms - since_data;
-        let eof = self.eof_at.load(Ordering::Acquire);
-        if eof != u64::MAX {
-            let since_eof = now.saturating_sub(eof);
-            if since_eof >= idle_ms {
-                return None;
-            }
-            left = left.min(idle_ms - since_eof);
-        }
-        Some(Duration::from_millis(left.max(1)))
+        Some(Duration::from_millis((idle_ms - since_data).max(1)))
     }
 }
 
@@ -725,7 +747,6 @@ async fn pump<R, W>(
         };
         match read {
             Ok(Ok(0)) => {
-                state.mark_eof();
                 shutdown_bounded(writer).await;
                 return;
             }
@@ -747,8 +768,7 @@ async fn pump<R, W>(
                 state.touch();
             }
             Err(_) => {
-                state.halt();
-                return;
+                // 反対の向きでデータが流れていれば、次の周で budget を計算し直す。
             }
         }
     }
@@ -1090,7 +1110,7 @@ mod tests {
                 Box::pin(async { Ok(vec!["10.9.8.7:443".parse().unwrap()]) })
             }),
             dial: Arc::new(|_addr| Box::pin(async { Err(io::Error::other("no dial")) })),
-            local_nets: Arc::new(LocalNets::empty),
+            local_nets: Arc::new(|| Some(LocalNets::empty())),
             ..ProxyConfig::default()
         };
 
@@ -1168,6 +1188,50 @@ mod tests {
         );
         assert!(host.blocks("2001:db8:9::1".parse().unwrap()));
         assert!(!host.blocks("2001:db8:9::2".parse().unwrap()));
+    }
+
+    #[test]
+    fn embedded_host_addresses_are_blocked() {
+        let mut nets = LocalNets::empty();
+        nets.include(
+            "203.0.113.10".parse().unwrap(),
+            Some("255.255.255.255".parse().unwrap()),
+        );
+        // 203.0.113.10 = cb00:710a
+        for addr in [
+            "::ffff:203.0.113.10",
+            "::203.0.113.10",
+            "::ffff:0:203.0.113.10",
+            "64:ff9b::cb00:710a",
+            "2002:cb00:710a::1",
+        ] {
+            assert!(nets.blocks(addr.parse().unwrap()), "{addr}");
+        }
+        assert!(!nets.blocks("64:ff9b::808:808".parse().unwrap()));
+        assert!(!nets.blocks("2002:0808:0808::".parse().unwrap()));
+    }
+
+    #[test]
+    fn local_nets_are_retried_until_the_first_success() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_in_fetch = Arc::clone(&calls);
+        let cache = LocalNetCache::new(Arc::new(move || {
+            let n = calls_in_fetch.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Err(io::Error::other("no list"))
+            } else {
+                let mut nets = LocalNets::empty();
+                nets.include("203.0.113.10".parse().unwrap(), None);
+                Ok(nets)
+            }
+        }));
+        assert!(
+            cache.get().is_none(),
+            "a failed first read must not look empty"
+        );
+        let nets = cache.get().expect("the next read should retry");
+        assert!(nets.blocks("203.0.113.10".parse().unwrap()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
