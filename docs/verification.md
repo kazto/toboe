@@ -628,9 +628,16 @@ systemctl --user is-enabled toboe.service toboe-herdr.service toboe-acp-host.ser
 
 成功は、`Linger=yes` であることと、`enable` した unit が `enabled` であることである。確認前から `yes` だった場合も、結果は `yes` のままである。`enable` しなかった unit は、確認前の値のままかを手で確かめる。
 
+「手で確かめる」と出た unit があるときは、手順 11 の再起動へ進む前に、どちらかにする。
+
+- その unit を、自分で `enabled` にする。`enabled-runtime` は再起動で消えるので、再起動のあと自動では上がらない。自分で `enabled` にした場合、手順 14 はその unit を `disable` しない。確認前の値へ戻すのも、自分で行う
+- あるいは、その unit を手順 12 の自動起動の判定から外す。外した unit が `active` でなくても、手順の失敗にはしない。toboe の不具合とは分けて、外した unit の名前を記録する
+
 - [ ] `Linger=yes`（確認前が yes なら、enable-linger は実行していない）
 - [ ] `enable` は確認前が `disabled` か `not-found` の unit だけ。それ以外は手で確かめた
+- [ ] 「手で確かめる」と出た unit は、再起動の前に自分で `enabled` にしたか、手順 12 の判定から外した
 - 確認前の linger と、いまの `show-user`:
+- 自分で `enabled` にした unit、または手順 12 から外した unit:
 
 ## 11. マシンを再起動する
 
@@ -661,7 +668,7 @@ stat -c '%a %n' "${XDG_RUNTIME_DIR}/toboe/herdr.sock" "${XDG_RUNTIME_DIR}/toboe-
 journalctl --user -u toboe.service -b --no-pager
 ```
 
-自動起動の成功は、手で `start` していないのに 3 つが `active` で、ソケットが `600` で、journal に `listening (mTLS required)` があることである。
+自動起動の成功は、手で `start` していないのに、手順 10 で判定に残した unit が `active` で、ソケットが `600` で、journal に `listening (mTLS required)` があることである。手順 10 で判定から外した unit は、ここには含めない。
 
 `NRestarts` の読み方:
 
@@ -750,7 +757,7 @@ find "${HOME}/.config/herdr" \( -name session.json -o -name herdr-server.log -o 
 `UMask=0077` なら、ファイルは `600`、`session-snapshots` は `700`。
 
 - [ ] サービスの MainPID 以外の `herdr` が無い
-- [ ] 手で start せずに 3 つが `active`、ソケットが `600`
+- [ ] 手で start せずに、手順 10 で判定に残した unit が `active`、ソケットが `600`。外した unit は含めない
 - [ ] `listening (mTLS required)` がある。`NRestarts` と `cannot bind` の有無を記録した
 - [ ] `label` が `verify-25` の pane が 1 つだけあり、`agent` が `claude`、`restore_error` が null
 - [ ] `agent_session` が再起動前と同じ
