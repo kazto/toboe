@@ -514,7 +514,7 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
     );
     let (cmd, args) = (w.command, w.args);
     // herdr の pane の環境：`PASSME`（渡す）と、`LEAK`（渡さない）
-    let mut pane_env = w.pane_env;
+    let mut pane_env = w.env;
     pane_env.insert("LEAK".into(), "leaked".into());
     let rt = HerdrRuntime::connect(h.socket()).await.unwrap();
     let id = SessionId::generate();

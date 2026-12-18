@@ -203,21 +203,52 @@ pub struct EnvSpec<'a> {
     pub pass: &'a [String],
 }
 
-/// 包んだあとの起動の指定。
-#[derive(Debug)]
-pub struct Wrapped {
+/// herdr の pane に入力する起動の指定（`wrap` の結果）。
+///
+/// `wrap_host` の結果（[`HostLaunch`]）とは、型が違う：どちらの起動の仕方も、もう一方の結果には使えない（コンパイルできない）。
+pub struct PaneLaunch {
     /// 起動するコマンド（PATH から探す `bwrap`）。
     pub command: String,
     pub args: Vec<String>,
     /// pane の環境に足す変数（`pass` の値）。`args` の中から、`$NAME` で参照される。
-    pub pane_env: std::collections::BTreeMap<String, String>,
-    /// `bwrap` のプロセス自身の環境にする変数（`wrap_host` のとき。`Command::env_clear().envs(..)` で渡す）。
-    /// 値を `bwrap` の引数（`/proc/<pid>/cmdline`、`ps` で、見える）に載せないため。空なら、`bwrap` の環境は、そのまま。
-    pub process_env: std::collections::BTreeMap<String, String>,
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
-impl Wrapped {
-    /// `bwrap` を起動する `Command`（`process_env` の `wrap_host` の結果用）。**環境を空にしてから、許可した変数だけを入れる**。
+/// `Debug` は、変数の値（API トークンなど）を出さない（名前だけ）。
+impl std::fmt::Debug for PaneLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaneLaunch")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// `toboe acp-host` が起動する `bwrap` の指定（`wrap_host` の結果）。
+///
+/// **フィールドは、非公開**：`bwrap` を、環境を引き継いだまま（サーバの API トークンなどが、エージェントへ漏れる形で）
+/// 起動できないように、起動は [`HostLaunch::command`] だけにする。
+pub struct HostLaunch {
+    command: String,
+    args: Vec<String>,
+    /// `bwrap` のプロセス自身の環境にする変数。値を `bwrap` の引数（`/proc/<pid>/cmdline`、`ps` で、見える）に載せないため。
+    process_env: std::collections::BTreeMap<String, String>,
+}
+
+/// `Debug` は、変数の値を出さない（名前だけ）。
+impl std::fmt::Debug for HostLaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostLaunch")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env", &self.process_env.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl HostLaunch {
+    /// `bwrap` を起動する `Command`。**環境を空にしてから、許可した変数だけを入れる**。
     /// 呼び出し側が環境の扱いを忘れても、サーバの環境（API トークンなど）が、エージェントへ漏れない形にするため、
     /// `bwrap` の起動は、これを通す。
     pub fn command(&self) -> std::process::Command {
@@ -227,8 +258,15 @@ impl Wrapped {
     }
 }
 
+/// `wrap_mode` の結果（公開しない。`PaneLaunch` か `HostLaunch` に、仕立てる）。
+struct Built {
+    args: Vec<String>,
+    pane_env: std::collections::BTreeMap<String, String>,
+    process_env: std::collections::BTreeMap<String, String>,
+}
+
 /// 環境変数の渡し方。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EnvMode {
     /// herdr の pane：`--clearenv` と `--setenv`。`TERM` は pane の端末の参照。値は、pane の環境から。
     Pane,
@@ -291,7 +329,7 @@ pub fn wrap(
     args: &[String],
     env: &EnvSpec,
     auto: AutoHidden,
-) -> Result<Wrapped, SandboxError> {
+) -> Result<PaneLaunch, SandboxError> {
     wrap_with(
         cfg,
         workspace,
@@ -312,11 +350,16 @@ pub fn wrap_with(
     args: &[String],
     env: &EnvSpec,
     ctx: &Ctx,
-) -> Result<Wrapped, SandboxError> {
-    wrap_mode(cfg, workspace, roots, agent, args, env, ctx, EnvMode::Pane)
+) -> Result<PaneLaunch, SandboxError> {
+    let b = wrap_mode(cfg, workspace, roots, agent, args, env, ctx, EnvMode::Pane)?;
+    Ok(PaneLaunch {
+        command: "bwrap".into(),
+        args: b.args,
+        env: b.pane_env,
+    })
 }
 
-/// `toboe acp-host` 用の `wrap`。環境変数は、`bwrap` の引数ではなく、`Wrapped::process_env`（`bwrap` のプロセスの環境）で返す。
+/// `toboe acp-host` 用の `wrap`。環境変数は、`bwrap` の引数ではなく、`HostLaunch`（起動は `HostLaunch::command`。`bwrap` のプロセスの環境になる）で返す。
 /// 値（`env_pass` の API トークンなど）が、`/proc/<pid>/cmdline` や `ps` に出ないようにするため。端末はないので、`TERM` は設定しない。
 pub fn wrap_host(
     cfg: &Sandbox,
@@ -326,7 +369,7 @@ pub fn wrap_host(
     args: &[String],
     env: &std::collections::BTreeMap<String, String>,
     auto: AutoHidden,
-) -> Result<Wrapped, SandboxError> {
+) -> Result<HostLaunch, SandboxError> {
     wrap_host_with(
         cfg,
         workspace,
@@ -347,12 +390,12 @@ pub fn wrap_host_with(
     args: &[String],
     env: &std::collections::BTreeMap<String, String>,
     ctx: &Ctx,
-) -> Result<Wrapped, SandboxError> {
+) -> Result<HostLaunch, SandboxError> {
     let spec = EnvSpec {
         explicit: env,
         pass: &[],
     };
-    wrap_mode(
+    let b = wrap_mode(
         cfg,
         workspace,
         roots,
@@ -361,7 +404,12 @@ pub fn wrap_host_with(
         &spec,
         ctx,
         EnvMode::Process,
-    )
+    )?;
+    Ok(HostLaunch {
+        command: "bwrap".into(),
+        args: b.args,
+        process_env: b.process_env,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -374,7 +422,7 @@ fn wrap_mode(
     env: &EnvSpec,
     ctx: &Ctx,
     mode: EnvMode,
-) -> Result<Wrapped, SandboxError> {
+) -> Result<Built, SandboxError> {
     let mut hide = Vec::new();
     // 設定の `hide` と、常に隠すランタイムディレクトリ。どちらも、解決できなければ失敗
     for h in cfg
@@ -460,8 +508,7 @@ fn wrap_mode(
             });
         }
     }
-    Ok(Wrapped {
-        command: "bwrap".into(),
+    Ok(Built {
         args: bwrap_args(&resolved, agent, args),
         pane_env,
         process_env,
@@ -1447,16 +1494,14 @@ mod tests {
         )
         .unwrap();
         assert!(p.args.contains(&"--clearenv".to_string()));
-        assert!(p.process_env.is_empty());
     }
 
-    /// `Wrapped::command` は、呼び出し側が何もしなくても、環境を空にして、許可した変数だけを渡す。
+    /// `HostLaunch::command` は、呼び出し側が何もしなくても、環境を空にして、許可した変数だけを渡す。
     #[test]
     fn the_command_of_a_wrapped_agent_starts_with_only_the_allowed_environment() {
-        let w = Wrapped {
+        let w = HostLaunch {
             command: "/usr/bin/env".into(),
             args: vec![],
-            pane_env: Default::default(),
             process_env: [("ONLY".to_string(), "1".to_string())]
                 .into_iter()
                 .collect(),
@@ -1465,6 +1510,29 @@ mod tests {
         assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
         let out = w.command().output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ONLY=1\n");
+    }
+
+    /// `Debug` は、値（API トークンなど）を出さない。
+    #[test]
+    fn debug_output_of_a_launch_never_shows_a_value() {
+        let secret = "tok-very-secret";
+        let m: std::collections::BTreeMap<String, String> =
+            [("API_TOKEN".to_string(), secret.to_string())]
+                .into_iter()
+                .collect();
+        let pane = PaneLaunch {
+            command: "bwrap".into(),
+            args: vec![],
+            env: m.clone(),
+        };
+        let host = HostLaunch {
+            command: "bwrap".into(),
+            args: vec![],
+            process_env: m,
+        };
+        for s in [format!("{pane:?}"), format!("{host:?}")] {
+            assert!(s.contains("API_TOKEN") && !s.contains(secret), "{s}");
+        }
     }
 
     #[test]

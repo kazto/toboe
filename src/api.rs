@@ -408,7 +408,7 @@ async fn create_session(
                 "the agent could not be started",
             )
         })?;
-        pane_env = w.pane_env;
+        pane_env = w.env;
         (w.command, w.args, Backend::Herdr)
     };
 
