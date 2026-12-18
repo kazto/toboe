@@ -847,3 +847,267 @@ async fn an_environment_value_never_appears_in_the_bwrap_command_line() {
     start.abort();
     task.abort();
 }
+
+fn heartbeat_moving(path: &Path) -> bool {
+    let Ok(before) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::read_to_string(path).is_ok_and(|after| after != before)
+}
+
+async fn wait_file(path: &Path) {
+    for _ in 0..80 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{} did not appear", path.display());
+}
+
+/// テストが落ちても、偽アダプタの子孫を残さない。
+struct KillByMarker(PathBuf);
+impl Drop for KillByMarker {
+    fn drop(&mut self) {
+        let marker = self.0.to_string_lossy().into_owned();
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-u", &nix_uid(), "-o", "pid=,cmd="])
+            .output()
+        else {
+            return;
+        };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if !line.contains(&marker) {
+                continue;
+            }
+            if let Some(pid) = line.split_whitespace().next() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", pid])
+                    .status();
+            }
+        }
+    }
+}
+
+fn nix_uid() -> String {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "0".into())
+}
+
+struct DescFx {
+    _dir: tempfile::TempDir,
+    _guard: KillByMarker,
+    ws: PathBuf,
+    socket: PathBuf,
+    adapter: PathBuf,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn desc_fx() -> Option<DescFx> {
+    if toboe::runtime::sandbox::self_test().is_err() {
+        eprintln!("skipped: bwrap does not work here");
+        return None;
+    }
+    let dir = base_dir();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let (run, ws) = (base.join("run"), base.join("ws"));
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let socket = run.join("acp.sock");
+    let adapter =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_acp_descendants.sh");
+    let host = Host::new(HostConfig {
+        allow: vec![adapter.clone()],
+        sandbox: sandbox_for(&ws),
+        auto: AutoHidden {
+            dirs: vec![("acp host socket directory", run)],
+            files: vec![],
+        },
+    });
+    let listener = bind(&socket, 0o600).unwrap();
+    let (stop, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(host.serve(listener, async move {
+        let _ = rx.await;
+    }));
+    Some(DescFx {
+        _guard: KillByMarker(base),
+        _dir: dir,
+        ws,
+        socket,
+        adapter,
+        stop: Some(stop),
+        task,
+    })
+}
+
+impl DescFx {
+    fn spec(&self, id: &SessionId, stay: bool) -> AgentSpec {
+        let mut args = vec![self.ws.to_str().unwrap().to_string()];
+        if stay {
+            args.push("stay".into());
+        }
+        AgentSpec {
+            session_id: id.clone(),
+            agent: self.adapter.to_str().unwrap().into(),
+            args,
+            cwd: self.ws.clone(),
+            env: Default::default(),
+            backend: Backend::Acp,
+            roots: vec![],
+        }
+    }
+}
+
+async fn assert_descendants_stopped(ws: &Path) {
+    wait_file(&ws.join("alive-bg")).await;
+    wait_file(&ws.join("alive-setsid")).await;
+    assert!(heartbeat_moving(&ws.join("alive-bg")));
+    assert!(heartbeat_moving(&ws.join("alive-setsid")));
+}
+
+fn assert_descendants_gone(ws: &Path) {
+    assert!(
+        !heartbeat_moving(&ws.join("alive-bg")),
+        "background descendant still running"
+    );
+    assert!(
+        !heartbeat_moving(&ws.join("alive-setsid")),
+        "setsid descendant still running"
+    );
+}
+
+/// セッションを終えると、アダプタの子孫（setsid したものも含む）も終わる。
+#[tokio::test]
+async fn stopping_a_session_kills_adapter_descendants() {
+    let Some(f) = desc_fx().await else { return };
+    let rt = f.rt_like();
+    let id = SessionId::generate();
+    rt.start(&f.spec(&id, false)).await.unwrap();
+    assert_descendants_stopped(&f.ws).await;
+    let out = rt
+        .stop(
+            &handle(&id),
+            &StopMode::Graceful { keys: vec![] },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out, StopOutcome::Gone);
+    assert_descendants_gone(&f.ws);
+
+    let id = SessionId::generate();
+    rt.start(&f.spec(&id, true)).await.unwrap();
+    // 前の心拍ファイルが残っている。一度消して、新しい子孫を待つ
+    let _ = std::fs::remove_file(f.ws.join("alive-bg"));
+    let _ = std::fs::remove_file(f.ws.join("alive-setsid"));
+    assert_descendants_stopped(&f.ws).await;
+    let out = rt
+        .stop(&handle(&id), &StopMode::Force, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(out, StopOutcome::Gone);
+    assert_descendants_gone(&f.ws);
+}
+
+impl DescFx {
+    fn rt_like(&self) -> Arc<AcpRuntime> {
+        AcpRuntime::new(&self.socket)
+    }
+}
+
+/// host が終わると、アダプタの子孫も終わる。
+#[tokio::test]
+async fn stopping_the_host_kills_adapter_descendants() {
+    let Some(mut f) = desc_fx().await else { return };
+    let rt = f.rt_like();
+    let id = SessionId::generate();
+    rt.start(&f.spec(&id, true)).await.unwrap();
+    assert_descendants_stopped(&f.ws).await;
+    let _ = f.stop.take().unwrap().send(());
+    (&mut f.task).await.unwrap();
+    assert_descendants_gone(&f.ws);
+}
+
+/// host を SIGKILL しても、アダプタの子孫は残らない。
+#[tokio::test]
+async fn killing_the_host_process_kills_adapter_descendants() {
+    if toboe::runtime::sandbox::self_test().is_err() {
+        eprintln!("skipped: bwrap does not work here");
+        return;
+    }
+    let dir = base_dir();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let _guard = KillByMarker(base.clone());
+    let (run, ws) = (base.join("run"), base.join("ws"));
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let config = base.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\nlisten = \"127.0.0.1:9\"\ntls_cert = \"{d}/server.crt\"\n\
+             tls_key = \"{d}/server.key\"\nclient_ca = \"{d}/ca.crt\"\n\
+             [runtime.herdr]\nsocket = \"/run/toboe-herdr/herdr.sock\"\n\
+             [sandbox]\nshare = [\"{ws}\"]\nshare_ro = [\"{fx}\"]\n",
+            d = base.display(),
+            ws = ws.display(),
+            fx = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .display(),
+        ),
+    )
+    .unwrap();
+    let socket = run.join("acp.sock");
+    let adapter =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_acp_descendants.sh");
+    let mut host = std::process::Command::new(env!("CARGO_BIN_EXE_toboe"))
+        .args([
+            "acp-host",
+            "--config",
+            config.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+            "--allow",
+            adapter.to_str().unwrap(),
+            "--mode",
+            "600",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..80 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(socket.exists(), "host socket");
+    let rt = AcpRuntime::new(&socket);
+    let id = SessionId::generate();
+    rt.start(&AgentSpec {
+        session_id: id,
+        agent: adapter.to_str().unwrap().into(),
+        args: vec![ws.to_str().unwrap().into(), "stay".into()],
+        cwd: ws.clone(),
+        env: Default::default(),
+        backend: Backend::Acp,
+        roots: vec![],
+    })
+    .await
+    .unwrap();
+    assert_descendants_stopped(&ws).await;
+    host.kill().unwrap();
+    let _ = host.wait();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_descendants_gone(&ws);
+}

@@ -405,9 +405,17 @@ pub fn wrap_host_with(
         ctx,
         EnvMode::Process,
     )?;
+    // `--unshare-pid` だけでは、外側の `bwrap` が終わっても、内側の `bwrap` とアダプタの子孫が残る。
+    // `--die-with-parent` は、`bwrap` か、その親（host）が終わると、サンドボックスを止める。
+    // pane の起動には付けない（herdr のエージェントの親は、pane のシェル）。
+    let mut bwrap = b.args;
+    // `bwrap_args` の末尾は `--`、アダプタ、その引数。`--` の直前に足す
+    let sep = bwrap.len() - args.len() - 2;
+    assert_eq!(bwrap[sep], "--");
+    bwrap.insert(sep, "--die-with-parent".into());
     Ok(HostLaunch {
         command: "bwrap".into(),
-        args: b.args,
+        args: bwrap,
         process_env: b.process_env,
     })
 }
@@ -718,6 +726,8 @@ mod tests {
         assert!(home < root && root < share && share < ws && ro > root && ws < hide);
         assert!(pos(&a, &["--chdir", "/var/lib/toboe-agent/src/proj"]) > hide);
         assert!(has(&a, &["--unshare-pid"]));
+        // pane は、herdr の子のままにする。host だけが `--die-with-parent` を足す
+        assert!(!a.iter().any(|x| x == "--die-with-parent"));
         assert_eq!(&a[a.len() - 4..], ["--", "claude", "--x", "a b"]);
     }
 
@@ -1462,6 +1472,9 @@ mod tests {
             w.args
         );
         assert!(!w.args.contains(&"--clearenv".to_string()));
+        assert!(w.args.contains(&"--die-with-parent".to_string()));
+        let sep = w.args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(w.args[sep - 1], "--die-with-parent");
         assert_eq!(
             w.process_env.get("API_TOKEN").map(String::as_str),
             Some("s3cret-value")
