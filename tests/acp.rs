@@ -357,6 +357,35 @@ async fn a_stubborn_adapter_survives_a_graceful_stop_and_is_killed_by_force() {
     assert!(rt.list().await.unwrap().is_empty());
 }
 
+/// graceful な stop を始めたあとに届いた許可要求は、待ち行列に入れない（`blocked` にならず、画面も置き換わらない）。
+/// 標準入力はもう閉じているので、アダプタに答えは届かない。host の状態の側で確かめる。
+#[tokio::test]
+async fn a_permission_request_after_a_graceful_stop_does_not_block_the_session() {
+    let Some(f) = fx().await else { return };
+    let rt = f.rt();
+    let id = SessionId::generate();
+    rt.start(&f.spec(&id, &["askoncancel"])).await.unwrap();
+    let out = rt
+        .stop(
+            &handle(&id),
+            &StopMode::Graceful { keys: vec![] },
+            Duration::from_millis(600),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out, StopOutcome::StillPresent);
+    // host はアダプタの出力を順に処理するので、目印が画面に出たときには、許可要求の処理は終わっている。
+    // 待ち行列に入っていれば、画面はその要求になり、目印は出ない
+    until_screen(&*rt, &id, "after-ask").await;
+    assert!(f.log_text().contains("ask:5000"), "{}", f.log_text());
+    assert_ne!(status_of(&*rt, &id).await, Some(Status::Blocked));
+    let out = rt
+        .stop(&handle(&id), &StopMode::Force, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(out, StopOutcome::Gone);
+}
+
 #[tokio::test]
 async fn an_adapter_that_exits_by_itself_disappears() {
     let Some(f) = fx().await else { return };

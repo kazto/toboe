@@ -3,6 +3,7 @@
 
 usage: fake_acp_agent.py <log-file> [mode]
   mode: (なし) 普通 / noauth: session/new を失敗させる / stubborn: 標準入力が閉じても終わらない
+        askoncancel: session/cancel を受けたら許可要求を 1 つ送り、続けて "after-ask" を出力する。標準入力が閉じても終わらない
 プロンプトの文字列で動きを決める:
   perm...   許可要求を 1 つ送る（選択肢 allow / always / deny）。答えが来たら、続きを送る
   perms N   許可要求を N 個、続けて送る。すべてに答えが来たら、ターンを終える
@@ -80,6 +81,13 @@ for line in sys.stdin:
                 send({"jsonrpc": "2.0", "id": m["id"], "result": {"stopReason": "end_turn"}})
         elif meth == "session/cancel":
             rec("cancel")
+            if mode == "askoncancel":
+                send({"jsonrpc": "2.0", "id": 5000, "method": "session/request_permission", "params": {
+                    "sessionId": "sess_fake",
+                    "toolCall": {"toolCallId": "t-late", "title": "Write late", "kind": "edit"},
+                    "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}]}})
+                rec("ask:5000")
+                chunk("after-ask")
     elif "result" in m or "error" in m:
         rid = m["id"]
         out = m.get("result", {}).get("outcome", {})
@@ -95,6 +103,6 @@ for line in sys.stdin:
                 send({"jsonrpc": "2.0", "id": pid, "result": {
                     "stopReason": "cancelled" if pid in cancelled_turn else "end_turn"}})
 
-if mode == "stubborn":
+if mode in ("stubborn", "askoncancel"):
     rec("stdin closed, staying alive")
     time.sleep(60)

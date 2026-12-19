@@ -455,7 +455,7 @@ ACP（Agent Client Protocol）は、エディタとコーディングエージ�
 - 許可要求以外の、アダプタからのリクエスト（ファイル読み書き、端末など）は、`-32601` で断る。toboe は、`fs` と `terminal` の機能を宣言しない
 - アダプタからの許可要求は、来た順に待ち行列へ入れる。問い合わせとして見せるのは、先頭の 1 つだけ。それに回答したら、次の要求が新しい問い合わせになる。待ち行列の上限は 16。超えた要求には、その要求だけ `cancelled` で答え、件数をログに出す
 - 画面（`screen`）は、待ち行列の先頭の許可要求を文章にしたもの（JSON-RPC の ID、ツールの題名・種類・入力（2000 文字まで）、選択肢）。待ち行列が空なら、出力の末尾（32 KiB まで。メモリにだけ持つ）
-- `stop`：`graceful` は、待ち行列のすべての許可要求に `cancelled` で答え、`session/cancel` を送り、標準入力を閉じて、終了を待つ。待っても終わらなければ `still_present`（`force` で `kill`）。ACP v1 の仕様では、`session/cancel` を送ったクライアントは、保留中の `session/request_permission` のすべてに `cancelled` で答える（MUST）。取り消しを始めたあとで届いた許可要求の扱いは、仕様に書かれていない。toboe は、待ち行列に入れずに `cancelled` で答えると決めた。ただし、`session/cancel` を送ったあとすぐに標準入力を閉じるので、そのあとにアダプタが送った許可要求には応答しない（アダプタは標準入力の EOF で終わる）。`$/cancel_request` は扱わない（仕様では、`$/` で始まる通知は受けた側が無視してよく（free to ignore）、すべてのクライアントやエージェントで実装できるとは限らない（might not be implementable）とされている）
+- `stop`：`graceful` は、待ち行列のすべての許可要求に `cancelled` で答え、`session/cancel` を送り、標準入力を閉じて、終了を待つ。待っても終わらなければ `still_present`（`force` で `kill`）。ACP v1 の仕様では、`session/cancel` を送ったクライアントは、保留中の `session/request_permission` のすべてに `cancelled` で答える（MUST）。取り消しを始めたあとで届いた許可要求の扱いは、仕様に書かれていない。toboe は、待ち行列に入れずに `cancelled` で答えると決めた。ただし、`session/cancel` を送ったあとすぐに標準入力を閉じるので、そのあとにアダプタが送った許可要求には応答しない（アダプタは標準入力の EOF で終わる）。待ち行列にも入れないので、`blocked` にはならない（テストあり）。`$/cancel_request` は扱わない（仕様では、`$/` で始まる通知は受けた側が無視してよく（free to ignore）、すべてのクライアントやエージェントで実装できるとは限らない（might not be implementable）とされている）
 - アダプタは `bwrap` の中で動く。`--unshare-pid` はあるが、それだけでは、アダプタが終わっても内側の `bwrap` と子孫（別セッションにしたものも含む）が残る。host の起動には `--die-with-parent` を付ける。セッションの終了と host の終了（`SIGKILL` を含む）で、子孫も終わる
 
 **問い合わせと回答**:
