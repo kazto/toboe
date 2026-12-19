@@ -2,6 +2,8 @@
 
 [Issue #39](https://github.com/kazto/toboe/issues/39) の「実機での確認」と、[Issue #25](https://github.com/kazto/toboe/issues/25)（マシン再起動後の herdr の復元）の手順です。上から順に実行します。各手順のあとにある欄へ、結果を書きます。
 
+最後の節「エージェントのネットワークと、実際のアダプタ（#43、#22）」は、[Issue #43](https://github.com/kazto/toboe/issues/43)（エージェントごとのネットワークの要件）と [Issue #22](https://github.com/kazto/toboe/issues/22)（実際のアダプタでの確認）の手順です。手順 0 から 14 とは別に、普段の構成で行います。
+
 マシンの再起動と、実行者の systemd user unit を使います。root は要りません。設定の置き方の全体は [docs/deployment.md](deployment.md) にあります。
 
 コードブロックに `exit` は無い。失敗のときは `echo` で「次の手順に進まない」と出す。その文が出たら、そこから先のブロックは実行しない。
@@ -919,3 +921,224 @@ fi
 - [ ] `verify-25-pane` を消した。`~/.local/bin/herdr` は作っていない
 - 戻したあとの `loginctl show-user "$USER" -p Linger`:
 - 戻したあとの `systemctl --user is-enabled` 3 行:
+
+## エージェントのネットワークと、実際のアダプタ（#43、#22）
+
+[Issue #43](https://github.com/kazto/toboe/issues/43) の「エージェントごとの要件」と、[Issue #22](https://github.com/kazto/toboe/issues/22) の「実際のアダプタでの確認」を、一緒に行う手順です。所有者が、実機で、本物の認証情報を使って行います（2026-12-19、所有者の判断）。
+
+手順 0 から 14 とは別に行います。[docs/deployment.md](deployment.md) のとおりに、`toboe-herdr.service`・`toboe.service`（ACP を確かめるときは `toboe-acp-host.service` も）が動いていることが前提です。`toboe ctl` が使える端末（クライアント証明書）も要ります。
+
+この節は、コード（`src/runtime/net_proxy.rs`・`src/runtime/sandbox.rs`・`src/main.rs` の `net-bridge`）と、設計 5.5「ネットワークの分離（#43）」から読み取れる範囲で書いています。「予想」と書いたものは、まだ確かめていません。
+
+### 分離の中で、エージェントから見えるもの
+
+- ネットワークの名前空間はセッション専用です。中にあるのは `lo` だけで、外へ直接は出られません。DNS も直接は引けません
+- 外への口は、`127.0.0.1:3128` の中継（`toboe net-bridge`）だけです。中継は、セッションごとの CONNECT プロキシ（toboe の中で動きます。ACP では acp-host の中）へつながります
+- 環境変数：`HTTPS_PROXY`・`https_proxy`・`HTTP_PROXY`・`http_proxy` は `http://127.0.0.1:3128` です。`NO_PROXY`・`no_proxy` は `localhost,127.0.0.1,::1` です
+- プロキシが通すのは `CONNECT host:port` だけです。名前解決はプロキシの側で行い、解決したアドレスで判定します
+- プロキシが拒むもの
+  - 平文の HTTP（`GET http://...` など、CONNECT 以外）：`405`
+  - 25 番ポート：`403`
+  - 内部のアドレス（ループバック、プライベート、リンクローカル、ユニークローカル、`100.64.0.0/10`（tailnet を含む）など）と、ホスト自身・同じリンクのアドレス：`403`
+- 宛先のドメインは絞りません（[#58](https://github.com/kazto/toboe/issues/58) で扱います）
+- ホームは空の tmpfs です。`~/.gitconfig`・`~/.ssh`・`~/.npmrc`・`~/.config/gh` などは、`[sandbox].share`・`share_ro` に書かない限り見えません。環境変数は、`PATH`・`LANG`・`LC_*`・`TERM`・`HOME` と、プロファイルの `env`・`env_pass` だけが渡ります
+
+### 確かめること
+
+各エージェント（claude、gemini、codex）について、次を確かめます。
+
+| # | 項目 | 確かめ方 | 予想 |
+|---|------|----------|------|
+| N1 | エージェント自身の API | ログインし、短いプロンプトに答えが返る | `HTTPS_PROXY` を見るなら届く。見ないなら名前解決か接続で失敗する |
+| N2 | 認証（初回のログイン） | 専用の設定ディレクトリで、ブラウザやデバイスコードの手順を終える | ブラウザで開く URL は端末の外で開く。手順の最後に localhost へ戻す形（OAuth のリダイレクト）は、分離の中の `127.0.0.1` に戻るので、届かない見込み |
+| N3 | MCP サーバ（stdio） | エージェントの設定に stdio の MCP サーバを 1 つ足し、ツールを呼ぶ | 子プロセスなので環境変数を受け継ぐ。その MCP サーバが外へ出るなら、`HTTPS_PROXY` を見るかどうか次第 |
+| N4 | MCP サーバ（HTTP、外） | HTTPS の URL の MCP サーバを足し、ツールを呼ぶ | エージェントが `HTTPS_PROXY` を見るなら届く |
+| N5 | MCP サーバ（HTTP、ホストの localhost） | ホストの `127.0.0.1` で待ち受ける MCP サーバを足す | **届かない**（`NO_PROXY` で分離の中の `lo` に向き、そこには何もない） |
+| N6 | git の取得・push（https） | テスト用のリポジトリに、https で clone・push する | git は `https_proxy` を見るので、取得は届く。push は、認証情報（`env_pass` のトークン、または `share` に置いた credential helper の設定）がなければ認証で失敗する |
+| N7 | git の push（ssh） | `git@host:...` へ push する | **届かない**（ssh は CONNECT を通らない。`~/.ssh` も見えない）。`ProxyCommand` で CONNECT を通す形（例：`nc -X connect -x 127.0.0.1:3128 %h %p`）なら、22 番は拒まないので届く見込み。ただし、鍵を分離の中に置くことになるので、確かめるだけにする |
+| N8 | パッケージの取得 | `npm install`・`pip install`（`uv`・`cargo` なども、使うなら）を、作業ディレクトリの中で行う | npm と pip は `https_proxy` を見るので届く見込み。レジストリを内部のアドレスに向けていれば `403` |
+| N9 | Web 検索・Web の取得のツール | エージェントの組み込みのツールで、外のページを取る | エージェントの API の側で動くものは N1 と同じ。エージェントの手元で取るものは、`HTTPS_PROXY` を見るかどうか次第 |
+| N10 | 拒まれるべき宛先 | ホストの `127.0.0.1` のサービス、LAN・tailnet のアドレス、`http://`（平文）を取らせる | すべて届かない。`403`・`405`、または接続の失敗 |
+| A1 | ACP の許可要求（#22） | `backend = "acp"` のプロファイルで、ファイルを書く指示を出す | 許可要求が問い合わせ（`toboe ctl inquiries`）として届く。届かないアダプタは、`acp_verified = true` にしない |
+| A2 | ACP の取り消し（#22） | 問い合わせが出ているあいだに `toboe ctl stop` | 保留中の許可要求に `cancelled` が返り、セッションが終わる |
+
+Node.js で動くツールは、組み込みの `fetch` が `HTTPS_PROXY` を見ないことがあります（予想。版と設定による）。その場合は、N1・N3・N4・N9 のどれかが、プロキシのログを残さずに失敗します（下の「見分け方」）。
+
+### 準備：退避する
+
+本物の認証情報とホームの設定に触るのは、次の 3 つです。始める前に、それぞれを退避します。
+
+1. toboe の設定（`~/.config/toboe/config.toml`）：プロファイルや `[sandbox].share` を足すため
+2. エージェント専用の設定ディレクトリ（例：`~/.local/share/toboe/agents/claude`）：ログインすると、認証情報が入るため
+3. acp-host の unit の `--allow`（ACP を確かめるときだけ）：`systemctl --user edit toboe-acp-host.service` の drop-in
+
+運用者の `~/.claude` などは、分離の中からは見えないので、この手順では変わりません。
+
+```sh
+VSTATE="${HOME}/.local/state/toboe-verify-net"
+if [ -e "${VSTATE}" ]; then
+  echo "${VSTATE} が既にある。前の確認の退避が残っているかもしれない。中を見てから進む。次の手順に進まない"
+else
+  ( umask 077
+    mkdir -p "${VSTATE}"
+    cp -a "${HOME}/.config/toboe/config.toml" "${VSTATE}/config.toml"
+    for a in claude gemini codex; do
+      d="${HOME}/.local/share/toboe/agents/${a}"
+      if [ -e "$d" ]; then
+        tar -C "$(dirname "$d")" -cpf "${VSTATE}/agent-${a}.tar" "${a}"
+        echo "agent_${a}=present" >> "${VSTATE}/prior.env"
+      else
+        echo "agent_${a}=absent" >> "${VSTATE}/prior.env"
+      fi
+    done
+    if [ -d "${HOME}/.config/systemd/user/toboe-acp-host.service.d" ]; then
+      cp -a "${HOME}/.config/systemd/user/toboe-acp-host.service.d" "${VSTATE}/acp-dropin"
+      echo "acp_dropin=present" >> "${VSTATE}/prior.env"
+    else
+      echo "acp_dropin=absent" >> "${VSTATE}/prior.env"
+    fi
+  )
+  ls -l "${VSTATE}"
+fi
+```
+
+退避には、認証情報が入ります。`VSTATE` は `0700`、中身は `0600` のまま扱い、ほかの場所へ写しません。
+
+エージェント専用のディレクトリの場所は、自分の設定の `[sandbox].share` と、プロファイルの `env`（`CLAUDE_CONFIG_DIR` など）に合わせて読み替えます。gemini と codex の、設定の置き場所を切り替える環境変数は、未確認です（設計 5.5）。確かめたら、結果の欄に書きます。
+
+git の push（N6・N7）は、普段のリポジトリではなく、テスト用のリポジトリとブランチで行います。トークンを使うなら、そのリポジトリだけに書ける、期限の短いものにします。
+
+### 設定を変えて、toboe を起動し直す
+
+プロファイルと `[sandbox]` の変更は、`SIGHUP`（`reload`）では反映されません（再読み込みは許可リストだけ）。`toboe.service` を再起動します。`[sandbox]` を変えたときは、acp-host も再起動します。
+
+```sh
+"${HOME}/.local/bin/toboe" --config "${HOME}/.config/toboe/config.toml" --check-config \
+  && systemctl --user restart toboe.service \
+  || echo "--check-config が失敗した。次の手順に進まない"
+```
+
+toboe を再起動しても、動いているセッションのプロキシは、同じディレクトリで作り直されます（設計 5.5）。acp-host を再起動すると、ACP のセッションは失われます。
+
+### セッションを起動する
+
+1 回に動かすセッションは、1 つだけにします（ほかのセッションも止めておきます）。プロキシのログにはセッション ID が入らないので、時刻で突き合わせるためです。
+
+```sh
+date --iso-8601=seconds          # 始めた時刻を控える（ログの --since に使う）
+toboe ctl profiles
+toboe ctl start claude verify-net --name verify-net
+ID=ses_xxxxxxxx                  # 上で出たセッション ID に書き換える
+toboe ctl screen "$ID"
+```
+
+`<workspace>`（ここでは `verify-net`）は、プロファイルの `workspace_roots` の下の相対パスです。先に作っておきます。初回は、エージェント専用の設定ディレクトリでログインが要ります（N2）。そのあと、`toboe ctl prompt "$ID" '...'` で、表の項目を 1 つずつ指示します。許可の問い合わせが出たら、`toboe ctl inquiries "$ID"` と `toboe ctl answer` で答えます。終わったら、`toboe ctl stop "$ID"` で止めます。
+
+ACP（A1・A2）では、プロファイルを `backend = "acp"` にし、`acp_command` と同じ絶対パスを acp-host の `--allow` に足します（[docs/deployment.md](deployment.md) の ACP の節）。`acp_verified = true` は、A1 で許可要求が届くことを確かめてから書きます。それまでは、そのプロファイルは設定として読み込めません。
+
+### ログの見方
+
+プロキシのログは、herdr のセッションでは `toboe.service`、ACP のセッションでは `toboe-acp-host.service` の journal に出ます。サンドボックスの中の中継（`net-bridge -- <agent>`）は、エージェントの端末に出るので、ログを出しません。
+
+```sh
+journalctl --user -u toboe.service --since '<控えた時刻>' -o cat | grep 'net proxy'
+journalctl --user -u toboe-acp-host.service --since '<控えた時刻>' -o cat | grep 'net proxy'
+```
+
+ログに書くのは理由（`reason`）と件数だけです。宛先の名前・アドレス・セッション ID は書きません（設計 5.4 のログの方針）。どの宛先だったかは、エージェントの画面（エラーの文）と時刻で突き合わせます。
+
+| ログ | 意味 | エージェントに返るもの |
+|------|------|------------------------|
+| `net proxy tunnel established`（`result=connected`） | CONNECT が通った | `200 Connection Established` |
+| `net proxy rejected request`（`reason=method_not_allowed`） | 平文の HTTP など、CONNECT 以外 | `405` |
+| `net proxy rejected destination`（`reason=smtp_port`） | 25 番ポート | `403` |
+| `net proxy blocked destination`（`reason=internal_address`、`addresses`、`blocked`） | 解決したアドレスに、内部のアドレスがある | `403` |
+| `net proxy blocked destination`（`reason=local_network`） | ホストと同じリンクのアドレス | `403` |
+| `net proxy rejected request`（`reason=resolve_failed`・`resolve_timeout`） | 名前を引けない | `502`・`504` |
+| `net proxy upstream error`（`reason=connect_failed`・`connect_timeout`） | 宛先につながらない | `502`・`504` |
+| `net proxy rejected request`（`reason=bad_request`・`bad_target`・`header_timeout`） | 要求の形が正しくない | `400`・`408` |
+| `net proxy rejected connection`（`reason=concurrency_limit`） | 同時接続が 128 を超えた | `503` |
+| `net proxy could not list interfaces`・`local_nets_unavailable` | ホストのインターフェースを読めない | `503` |
+
+ログのレベルを上げても（`TOBOE_LOG`）、宛先は出ません。
+
+**見分け方**
+
+- プロキシのログが出て、`403`・`405` なら：プロキシが拒んだ。表の「意味」の欄を見る
+- プロキシのログが出ずに、エージェントの側で「名前を解決できない」「ネットワークに届かない」（`ENOTFOUND`・`EAI_AGAIN`・`ENETUNREACH`・`Network is unreachable` など）なら：そのツールは `HTTPS_PROXY` を見ずに、直接つなごうとした
+- `tunnel established` は出たのに失敗するなら：プロキシは通っている。TLS や認証など、宛先の側の問題
+
+### 結果を書く表
+
+「届いた」「拒まれた」「未確認」のどれかと、拒まれたときはログの `reason` か、エージェントのエラーの文を書きます。
+
+| 項目 | claude | gemini | codex |
+|------|--------|--------|-------|
+| 版（`--version`） | | | |
+| N1 エージェントの API | | | |
+| N2 初回のログイン | | | |
+| N3 MCP（stdio） | | | |
+| N4 MCP（HTTP、外） | | | |
+| N5 MCP（HTTP、ホストの localhost） | | | |
+| N6 git（https）取得 / push | | | |
+| N7 git（ssh）push | | | |
+| N8 npm / pip | | | |
+| N9 Web 検索・取得 | | | |
+| N10 拒まれるべき宛先 | | | |
+| A1 ACP の許可要求（ACP で動かすものだけ） | | | |
+| A2 ACP の取り消し（同上） | | | |
+| 設定ディレクトリを切り替える環境変数 | `CLAUDE_CONFIG_DIR` | | |
+
+結果は、次に書きます。
+
+- [Issue #43](https://github.com/kazto/toboe/issues/43)：表をそのまま、コメントとして貼る。「エージェントごとの要件」の欄を、結果に合わせて閉じる
+- [Issue #58](https://github.com/kazto/toboe/issues/58)：エージェントごとに必要だった宛先（ドメイン）。ログには宛先が出ないので、エージェントの文書と画面から分かった範囲で書く
+- [Issue #22](https://github.com/kazto/toboe/issues/22)：A1・A2 の結果と、`acp_verified = true` にしたアダプタ
+- `HTTPS_PROXY` を見ないために使えなかったツールがあれば、その名前と回避の方法を、設計 5.5 の「既知の限界」に足す（PR で）
+
+### 戻す
+
+```sh
+VSTATE="${HOME}/.local/state/toboe-verify-net"
+if [ ! -f "${VSTATE}/prior.env" ]; then
+  echo "${VSTATE}/prior.env が無い。手で戻す対象を確かめる。次を実行しない"
+else
+  . "${VSTATE}/prior.env"
+  toboe ctl ls     # 確認で起動したセッションが残っていれば、先に toboe ctl stop で止める
+  cp -a "${VSTATE}/config.toml" "${HOME}/.config/toboe/config.toml"
+  for a in claude gemini codex; do
+    d="${HOME}/.local/share/toboe/agents/${a}"
+    eval "st=\${agent_${a}}"
+    if [ "$st" = present ]; then
+      if [ -e "$d" ]; then mv "$d" "${d}.verify-result"; fi
+      tar -C "$(dirname "$d")" -xpf "${VSTATE}/agent-${a}.tar"
+      echo "${a}：確認前の中身に戻した。確認中のものは ${d}.verify-result"
+    elif [ -e "$d" ]; then
+      mv "$d" "${d}.verify-result"
+      echo "${a}：確認前は無かった。確認中のものを ${d}.verify-result に移した"
+    fi
+  done
+  if [ "${acp_dropin}" = present ]; then
+    rm -rf "${HOME}/.config/systemd/user/toboe-acp-host.service.d"
+    cp -a "${VSTATE}/acp-dropin" "${HOME}/.config/systemd/user/toboe-acp-host.service.d"
+  else
+    rm -rf "${HOME}/.config/systemd/user/toboe-acp-host.service.d"
+  fi
+  systemctl --user daemon-reload
+  "${HOME}/.local/bin/toboe" --config "${HOME}/.config/toboe/config.toml" --check-config \
+    && systemctl --user restart toboe.service \
+    || echo "--check-config が失敗した。設定を手で確かめる"
+  if systemctl --user is-active --quiet toboe-acp-host.service; then
+    systemctl --user restart toboe-acp-host.service
+  fi
+  echo "戻した。${VSTATE} には、退避（認証情報を含む）が残っている。結果を書き終えたら、中を見てから rm -rf ${VSTATE}"
+fi
+```
+
+- `*.verify-result` には、確認中にログインした認証情報が入ります。続けて使わないなら、エージェントの側でログアウト（またはトークンの取り消し）をしてから消します
+- git の push に使ったトークンは、確認が終わったら取り消します。テスト用のリポジトリとブランチも、要らなければ消します
+
+- [ ] 退避した（`VSTATE` に `config.toml`、エージェントのディレクトリ、acp-host の drop-in）
+- [ ] 結果の表を埋め、#43・#58・#22 に書いた
+- [ ] 戻した（設定、エージェントのディレクトリ、drop-in）。トークンを取り消した
+- 確認した日時と、toboe のコミット:
