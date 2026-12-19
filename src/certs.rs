@@ -410,11 +410,27 @@ fn normalize_password(raw: &str) -> Result<String, CertError> {
     Ok(password.to_string())
 }
 
+/// パスワードのファイルが、グループやほかの利用者にも開ける権限なら、その警告を返す。
+fn password_file_warning(path: &Path, mode: u32) -> Option<String> {
+    (mode & 0o077 != 0).then(|| {
+        format!(
+            "warning: {} is accessible by group or others (mode {:03o}); use chmod 600",
+            path.display(),
+            mode & 0o777
+        )
+    })
+}
+
 fn read_password_file(path: &Path) -> Result<String, CertError> {
     let text = std::fs::read_to_string(path).map_err(|source| CertError::Read {
         path: path.to_path_buf(),
         source,
     })?;
+    if let Ok(meta) = std::fs::metadata(path)
+        && let Some(w) = password_file_warning(path, meta.mode())
+    {
+        eprintln!("{w}");
+    }
     normalize_password(&text)
 }
 
@@ -424,6 +440,70 @@ fn read_password_stdin() -> Result<String, CertError> {
         .read_line(&mut text)
         .map_err(|e| invalid(format!("cannot read the password from standard input: {e}")))?;
     normalize_password(&text)
+}
+
+/// エコーを切る前の端末の設定。シグナルのハンドラから読むので、Mutex は使えない。
+struct SavedTerm(std::cell::UnsafeCell<std::mem::MaybeUninit<libc::termios>>);
+// 書くのは、ハンドラを置く前（`TERM_ARMED` が偽のあいだ）だけ
+unsafe impl Sync for SavedTerm {}
+static SAVED_TERM: SavedTerm =
+    SavedTerm(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()));
+static TERM_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 入力中に受けたら、端末の設定を戻してから終わるシグナル。
+const RESTORE_ON: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+/// 端末の設定を戻し、既定の動きでシグナルを受け直す（tcsetattr・signal・raise は async-signal-safe）。
+extern "C" fn restore_term_and_reraise(sig: libc::c_int) {
+    unsafe {
+        if TERM_ARMED.load(std::sync::atomic::Ordering::SeqCst) {
+            libc::tcsetattr(
+                libc::STDIN_FILENO,
+                libc::TCSANOW,
+                (*SAVED_TERM.0.get()).as_ptr(),
+            );
+        }
+        libc::signal(sig, libc::SIG_DFL);
+        // ハンドラの中ではこのシグナルは止められている。戻ったところで、既定の動き（終了）になる
+        libc::raise(sig);
+    }
+}
+
+/// エコーを切っているあいだだけ、シグナルで終わっても端末の設定を戻すハンドラを置く。
+struct RestoreOnSignal {
+    old: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl RestoreOnSignal {
+    fn arm(saved: &libc::termios) -> Self {
+        unsafe {
+            (*SAVED_TERM.0.get()).write(*saved);
+        }
+        TERM_ARMED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut old = Vec::new();
+        for sig in RESTORE_ON {
+            unsafe {
+                let mut act: libc::sigaction = std::mem::zeroed();
+                act.sa_sigaction = restore_term_and_reraise as *const () as libc::sighandler_t;
+                libc::sigemptyset(&mut act.sa_mask);
+                let mut prev: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, &act, &mut prev) == 0 {
+                    old.push((sig, prev));
+                }
+            }
+        }
+        Self { old }
+    }
+}
+
+impl Drop for RestoreOnSignal {
+    fn drop(&mut self) {
+        for (sig, prev) in &self.old {
+            unsafe {
+                libc::sigaction(*sig, prev, std::ptr::null_mut());
+            }
+        }
+        TERM_ARMED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 fn read_tty_line(prompt: &str) -> Result<String, CertError> {
@@ -440,12 +520,15 @@ fn read_tty_line(prompt: &str) -> Result<String, CertError> {
     let mut term = unsafe { term.assume_init() };
     let saved = term;
     term.c_lflag &= !libc::ECHO;
+    // エコーを切る前に置く。Ctrl-C などで終わっても、エコーが切れたまま残らない
+    let guard = RestoreOnSignal::arm(&saved);
     if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &term) } != 0 {
         return Err(invalid("cannot hide the password input"));
     }
     let mut line = String::new();
     let read = std::io::stdin().read_line(&mut line);
     let restored = unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &saved) };
+    drop(guard);
     let _ = writeln!(stderr);
     if restored != 0 {
         return Err(invalid("cannot restore the terminal settings"));
@@ -470,6 +553,18 @@ fn read_export_password(password_file: Option<&str>) -> Result<String, CertError
     Ok(first)
 }
 
+/// 親の側では close-on-exec のパイプを作る。読む側は、子（openssl）でだけ close-on-exec を外す。
+fn cloexec_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let r = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+    let w = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+    Ok((r, w))
+}
+
 /// 証明書と鍵を PKCS#12 にまとめて、新しいファイルへ 0600 で書く。パスワードと秘密鍵は出力しない。
 pub fn export_p12(
     name: &str,
@@ -480,6 +575,39 @@ pub fn export_p12(
     pbe: Pbe,
     out_path: &Path,
 ) -> Result<(), CertError> {
+    export_p12_with(
+        Path::new("openssl"),
+        name,
+        cert_pem,
+        key_pem,
+        ca_pem,
+        password,
+        pbe,
+        out_path,
+    )
+}
+
+/// `export_p12` の本体。`openssl` は、テストで差し替える。
+///
+/// 秘密鍵も証明書も、ファイルには書かない。openssl へは、すべてパイプで渡す：
+/// 証明書は標準入力（`-in /dev/stdin`）、鍵と CA は別のパイプ（`/dev/fd/N`）、
+/// パスワードも別のパイプ（`-passout fd:N`）。openssl は鍵と証明書を別々に読み直すので、
+/// 鍵と証明書を 1 つの入力にまとめることはしない。出来上がった PKCS#12 は標準出力で受け取り、
+/// 出力先には、最後に 1 回だけ（0600、上書きしない）書く。途中で止まっても、出力先には何も残らない。
+#[allow(clippy::too_many_arguments)]
+fn export_p12_with(
+    openssl: &Path,
+    name: &str,
+    cert_pem: &str,
+    key_pem: &str,
+    ca_pem: Option<&str>,
+    password: &str,
+    pbe: Pbe,
+    out_path: &Path,
+) -> Result<(), CertError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
     if !valid_client_name(name) {
         return Err(invalid("name must be 1-64 characters of [A-Za-z0-9._-]"));
     }
@@ -492,97 +620,94 @@ pub fn export_p12(
         });
     }
 
-    let dir = out_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let tmp = dir.join(format!(
-        ".{}.p12.tmp{}",
-        out_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("export"),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&tmp);
-
-    // 入力の PEM は、一時ファイルに 0600 で置く。openssl の引数にはパスワードを載せない
-    let cert_tmp = dir.join(format!(".toboe-cert-{}.pem", std::process::id()));
-    let key_tmp = dir.join(format!(".toboe-key-{}.pem", std::process::id()));
-    let ca_tmp = dir.join(format!(".toboe-ca-{}.pem", std::process::id()));
-    let _ = std::fs::remove_file(&cert_tmp);
-    let _ = std::fs::remove_file(&key_tmp);
-    let _ = std::fs::remove_file(&ca_tmp);
-    let cleanup = || {
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(&cert_tmp);
-        let _ = std::fs::remove_file(&key_tmp);
-        let _ = std::fs::remove_file(&ca_tmp);
+    let pipe_err = |e: std::io::Error| CertError::Cert(format!("cannot make a pipe: {e}"));
+    let (key_r, key_w) = cloexec_pipe().map_err(pipe_err)?;
+    let (pw_r, pw_w) = cloexec_pipe().map_err(pipe_err)?;
+    let ca = match ca_pem {
+        Some(ca) => Some((cloexec_pipe().map_err(pipe_err)?, ca)),
+        None => None,
     };
-    if let Err(e) = write_new_bytes(&cert_tmp, cert_pem.as_bytes(), 0o600) {
-        cleanup();
-        return Err(e);
-    }
-    if let Err(e) = write_new_bytes(&key_tmp, key_pem.as_bytes(), 0o600) {
-        cleanup();
-        return Err(e);
-    }
-    if let Some(ca) = ca_pem
-        && let Err(e) = write_new_bytes(&ca_tmp, ca.as_bytes(), 0o600)
-    {
-        cleanup();
-        return Err(e);
-    }
+    let mut child_fds = vec![key_r.as_raw_fd(), pw_r.as_raw_fd()];
 
-    let mut cmd = Command::new("openssl");
-    cmd.args(["pkcs12", "-export", "-inkey"])
-        .arg(&key_tmp)
-        .arg("-in")
-        .arg(&cert_tmp)
-        .arg("-out")
-        .arg(&tmp)
-        .args(["-name", name, "-passout", "stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+    let mut cmd = Command::new(openssl);
+    cmd.args(["pkcs12", "-export", "-in", "/dev/stdin", "-inkey"])
+        .arg(format!("/dev/fd/{}", key_r.as_raw_fd()))
+        .args(["-name", name, "-passout"])
+        .arg(format!("fd:{}", pw_r.as_raw_fd()));
+    if let Some(((ca_r, _), _)) = &ca {
+        cmd.arg("-certfile")
+            .arg(format!("/dev/fd/{}", ca_r.as_raw_fd()));
+        child_fds.push(ca_r.as_raw_fd());
+    }
+    match pbe {
+        Pbe::Legacy => {
+            cmd.args(["-legacy", "-macalg", "sha1"]);
+        }
+        // 既定に頼らない。OpenSSL 1.1 の既定は legacy で、黙って違う方式になる
+        Pbe::Aes => {
+            cmd.args([
+                "-keypbe",
+                "AES-256-CBC",
+                "-certpbe",
+                "AES-256-CBC",
+                "-macalg",
+                "sha256",
+            ]);
+        }
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if ca_pem.is_some() {
-        cmd.arg("-certfile").arg(&ca_tmp);
+    // 子の側でだけ、読む側のパイプの close-on-exec を外す（fcntl は async-signal-safe）
+    unsafe {
+        cmd.pre_exec(move || {
+            for &fd in &child_fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
     }
-    if pbe == Pbe::Legacy {
-        cmd.args(["-legacy", "-macalg", "sha1"]);
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            cleanup();
-            return Err(CertError::Cert(format!(
-                "cannot run openssl (needed to write PKCS#12): {e}"
-            )));
+    let mut child = cmd.spawn().map_err(|e| {
+        CertError::Cert(format!("cannot run openssl (needed to write PKCS#12): {e}"))
+    })?;
+    // 親の側の読む口は閉じる（openssl が終われば、書く側は EPIPE で止まる）
+    drop(key_r);
+    drop(pw_r);
+    let (ca_w, ca_pem) = match ca {
+        Some(((ca_r, ca_w), pem)) => {
+            drop(ca_r);
+            (Some(ca_w), Some(pem))
         }
+        None => (None, None),
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let wrote = stdin
-            .write_all(password.as_bytes())
-            .and_then(|_| stdin.write_all(b"\n"));
-        drop(stdin);
-        if let Err(e) = wrote {
-            let _ = child.kill();
-            let _ = child.wait();
-            cleanup();
-            return Err(CertError::Cert(format!(
-                "cannot pass the password to openssl: {e}"
-            )));
+    let stdin = child.stdin.take();
+
+    // openssl がどの順で読んでも詰まらないよう、入力はそれぞれ別のスレッドで書く
+    let (output, wrote) = std::thread::scope(|sc| {
+        let feed = |mut w: Box<dyn Write + Send>, bytes: Vec<u8>| {
+            sc.spawn(move || w.write_all(&bytes).and_then(|()| w.flush()))
+        };
+        let mut writers = Vec::new();
+        if let Some(stdin) = stdin {
+            writers.push(feed(Box::new(stdin), cert_pem.as_bytes().to_vec()));
         }
-    }
-    let output = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => {
-            cleanup();
-            return Err(CertError::Cert(format!("openssl pkcs12 failed: {e}")));
+        writers.push(feed(Box::new(key_w), key_pem.as_bytes().to_vec()));
+        writers.push(feed(Box::new(pw_w), format!("{password}\n").into_bytes()));
+        if let (Some(w), Some(pem)) = (ca_w, ca_pem) {
+            writers.push(feed(Box::new(w), pem.as_bytes().to_vec()));
         }
-    };
+        let output = child.wait_with_output();
+        // 途中で止めても、残りのスレッドは scope の終わりで待たれる
+        let wrote = writers.into_iter().try_for_each(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("writer panicked")))
+        });
+        (output, wrote)
+    });
+    let output = output.map_err(|e| CertError::Cert(format!("openssl pkcs12 failed: {e}")))?;
     if !output.status.success() {
-        cleanup();
         let err = String::from_utf8_lossy(&output.stderr);
         let err = err.replace(&password, "[redacted]");
         return Err(CertError::Cert(format!(
@@ -590,18 +715,15 @@ pub fn export_p12(
             err.trim()
         )));
     }
-    let bytes = match std::fs::read(&tmp) {
-        Ok(b) => b,
-        Err(e) => {
-            cleanup();
-            return Err(CertError::Read {
-                path: tmp.clone(),
-                source: e,
-            });
-        }
-    };
-    cleanup();
-    write_new_bytes(out_path, &bytes, 0o600)
+    if let Err(e) = wrote {
+        return Err(CertError::Cert(format!(
+            "cannot pass the inputs to openssl: {e}"
+        )));
+    }
+    if output.stdout.is_empty() {
+        return Err(CertError::Cert("openssl pkcs12 wrote nothing".into()));
+    }
+    write_new_bytes(out_path, &output.stdout, 0o600)
 }
 
 fn export_cmd(args: &[String], out: &mut dyn Write) -> Result<(), CertError> {
@@ -670,4 +792,161 @@ fn export_cmd(args: &[String], out: &mut dyn Write) -> Result<(), CertError> {
     )
     .map_err(w)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ca() -> (String, String) {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "test CA");
+        let key = KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    fn have_openssl() -> bool {
+        Command::new("openssl").arg("version").output().is_ok()
+    }
+
+    /// 本物の openssl の前に、出力先のディレクトリの中身と引数を記録する包み。
+    /// openssl が動いているあいだ（実行の前と後）に、出力先に何があるかを書き残す。
+    fn recording_openssl(dir: &Path, out_dir: &Path) -> (PathBuf, PathBuf) {
+        let record = dir.join("record");
+        let script = dir.join("openssl");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 printf 'args:%s\\n' \"$*\" >> '{rec}'\n\
+                 printf 'before:%s\\n' \"$(ls -A '{out}')\" >> '{rec}'\n\
+                 openssl \"$@\"\n\
+                 st=$?\n\
+                 printf 'after:%s\\n' \"$(ls -A '{out}')\" >> '{rec}'\n\
+                 exit $st\n",
+                rec = record.display(),
+                out = out_dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (script, record)
+    }
+
+    fn export_recorded(pbe: Pbe) -> Option<(String, PathBuf, tempfile::TempDir)> {
+        if !have_openssl() {
+            eprintln!("skipped: openssl not found");
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+        let (script, record) = recording_openssl(dir.path(), &out_dir);
+        let (ca_cert, ca_key) = ca();
+        let i = issue("phone", &ca_cert, &ca_key, 30).unwrap();
+        let p12 = out_dir.join("phone.p12");
+        export_p12_with(
+            &script,
+            "phone",
+            &i.cert_pem,
+            &i.key_pem,
+            Some(&ca_cert),
+            "correct horse",
+            pbe,
+            &p12,
+        )
+        .unwrap();
+        Some((std::fs::read_to_string(record).unwrap(), p12, dir))
+    }
+
+    /// 秘密鍵も証明書も、出力先のディレクトリには一度も置かない。すべてパイプで渡す。
+    #[test]
+    fn export_never_puts_a_file_in_the_output_directory_while_openssl_runs() {
+        let Some((rec, p12, dir)) = export_recorded(Pbe::Legacy) else {
+            return;
+        };
+        assert!(rec.contains("before:\n"), "{rec}");
+        assert!(rec.contains("after:\n"), "{rec}");
+        let args = rec.lines().find(|l| l.starts_with("args:")).unwrap();
+        // 引数に、ディスク上のファイルの名前（一時ファイル）も、パスワードも載らない
+        assert!(!args.contains(dir.path().to_str().unwrap()), "{args}");
+        assert!(!args.contains("correct horse"), "{args}");
+        assert!(args.contains("-in /dev/stdin"), "{args}");
+        assert!(args.contains("-inkey /dev/fd/"), "{args}");
+        assert!(args.contains("-certfile /dev/fd/"), "{args}");
+        assert!(args.contains("-passout fd:"), "{args}");
+        assert!(!args.contains("-out"), "{args}");
+        assert!(args.contains("-legacy -macalg sha1"), "{args}");
+        // 出来上がったのは、出力先の 1 つだけ
+        let names: Vec<_> = std::fs::read_dir(p12.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["phone.p12"]);
+        assert_eq!(
+            std::fs::metadata(&p12).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    /// `--aes` は、openssl の既定に頼らず、方式を明示する（OpenSSL 1.1 の既定は legacy）。
+    #[test]
+    fn export_aes_names_every_algorithm_explicitly() {
+        let Some((rec, _, _dir)) = export_recorded(Pbe::Aes) else {
+            return;
+        };
+        let args = rec.lines().find(|l| l.starts_with("args:")).unwrap();
+        assert!(
+            args.contains("-keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha256"),
+            "{args}"
+        );
+        assert!(!args.contains("-legacy"), "{args}");
+    }
+
+    /// openssl が失敗しても、出力先には何も残らない。
+    #[test]
+    fn a_failing_openssl_leaves_nothing_in_the_output_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+        let script = dir.path().join("openssl");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'boom correct horse' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (ca_cert, ca_key) = ca();
+        let i = issue("phone", &ca_cert, &ca_key, 30).unwrap();
+        let err = export_p12_with(
+            &script,
+            "phone",
+            &i.cert_pem,
+            &i.key_pem,
+            None,
+            "correct horse",
+            Pbe::Legacy,
+            &out_dir.join("phone.p12"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("boom [redacted]"), "{err}");
+        assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_password_file_readable_by_others_is_warned_about() {
+        let p = Path::new("/x/pw");
+        assert!(password_file_warning(p, 0o100600).is_none());
+        assert!(password_file_warning(p, 0o100400).is_none());
+        let w = password_file_warning(p, 0o100644).unwrap();
+        assert!(w.contains("/x/pw") && w.contains("644"), "{w}");
+        assert!(password_file_warning(p, 0o100640).is_some());
+        assert!(password_file_warning(p, 0o100604).is_some());
+    }
 }

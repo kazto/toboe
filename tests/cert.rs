@@ -520,3 +520,64 @@ fn a_certificate_that_is_not_a_ca_cannot_issue() {
         .unwrap();
     assert!(err.to_string().contains("not a CA"), "{err}");
 }
+
+/// パスワードの入力中に Ctrl-C で止めても、端末のエコーは戻っている（本物の端末で確かめる）。
+#[test]
+fn ctrl_c_at_the_password_prompt_restores_the_terminal_echo() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: python3 not found");
+        return;
+    }
+    let e = Env::new();
+    issue_phone(&e);
+    let script = r#"
+import os, select, signal, sys, termios, time
+bin, cert, key, p12 = sys.argv[1:5]
+master, slave = os.openpty()
+pid = os.fork()
+if pid == 0:
+    os.close(master)
+    os.login_tty(slave)
+    os.execv(bin, [bin, "cert", "export", "phone", "--cert", cert, "--key", key, "--p12", p12])
+buf = b""
+deadline = time.time() + 20
+while b"password: " not in buf:
+    if time.time() > deadline:
+        print("no prompt:", buf); sys.exit(2)
+    r, _, _ = select.select([master], [], [], 0.2)
+    if r:
+        buf += os.read(master, 1024)
+# プロンプトのあとにエコーを切るので、切れるまで待つ
+while termios.tcgetattr(slave)[3] & termios.ECHO:
+    if time.time() > deadline:
+        print("echo was never turned off"); sys.exit(2)
+    time.sleep(0.02)
+os.write(master, b"\x03")
+_, status = os.waitpid(pid, 0)
+if not (os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGINT):
+    print("not killed by SIGINT:", status); sys.exit(2)
+if not termios.tcgetattr(slave)[3] & termios.ECHO:
+    print("echo is still off"); sys.exit(1)
+print("ok")
+"#;
+    let out = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_toboe"))
+        .arg(e.path("out/phone.crt"))
+        .arg(e.path("out/phone.key"))
+        .arg(e.path("phone.p12"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!e.dir.path().join("phone.p12").exists());
+}
