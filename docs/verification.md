@@ -1022,37 +1022,6 @@ MCP の TypeScript SDK の stdio のクライアントは、`process.env` を st
 - `nc -X connect -x 127.0.0.1:3128 %h %p` は、OpenBSD 版の netcat の書き方です。Arch では `openbsd-netcat` が要り、GNU 版の `nc` にはありません。サンドボックスの中で使う `nc` は、ホストの `/usr` のものです
 - 代わりに、`socat - PROXY:127.0.0.1:%h:%p,proxyport=3128` も使えます
 
-### トークンを渡す（N2・N6 で使うときだけ）
-
-`env_pass` の値は、toboe のプロセスの環境から取ります（[docs/deployment.md](deployment.md) の「環境変数」）。**ACP のセッションでも、acp-host ではなく toboe が自分の環境から取り出して、ホストへ渡します**（`src/api.rs` の `create_session`。値が無い名前は、何も言わずに飛ばします）。そのため、トークンは `toboe.service` の側に置きます。acp-host の環境に置いても、アダプタには届きません。この確認では、置き場所を次の 1 つに決め、戻すときに消します。
-
-- トークンのファイル：`~/.config/toboe/verify-net.env`（`0600`。`GH_TOKEN=...` のような行）
-- それを読む drop-in：`~/.config/systemd/user/toboe.service.d/verify-net.conf`（herdr でも ACP でも、これ 1 つ）。中身は `[Service]` と `EnvironmentFile=%h/.config/toboe/verify-net.env` の 2 行だけ
-- プロファイルには、`env_pass = ["GH_TOKEN"]` のように名前だけを書く
-
-unit の `Environment=` や `systemctl --user edit` の `override.conf` には、トークンを書きません。
-
-作り方：トークンは、端末から読みます。コマンドの引数や `echo` に書くと、シェルの履歴に残ります。ファイルは `umask 077` の中で作るので、最初から `0600` です。
-
-```sh
-( umask 077
-  printf 'GH_TOKEN の値（画面には出ない）: ' >&2
-  stty -echo
-  IFS= read -r t
-  stty echo
-  printf '\n' >&2
-  printf 'GH_TOKEN=%s\n' "$t" > "${HOME}/.config/toboe/verify-net.env"
-)
-mkdir -p "${HOME}/.config/systemd/user/toboe.service.d"
-printf '[Service]\nEnvironmentFile=%%h/.config/toboe/verify-net.env\n' \
-  > "${HOME}/.config/systemd/user/toboe.service.d/verify-net.conf"
-ls -l "${HOME}/.config/toboe/verify-net.env"
-```
-
-入力の途中で Ctrl-C で止めたときは、`stty echo` で端末のエコーを戻します。そのあと、下の「設定を変えて、toboe を起動し直す」で、toboe を再起動します。
-
-git の push では、トークンを `.git/config` や URL に書かずに、その場の credential helper で渡します。例：`git -c credential.helper='!f() { echo username=x-access-token; echo "password=${GH_TOKEN}"; }; f' push`。トークンは、テスト用のリポジトリだけに書ける、期限の短いものにします。
-
 ### 準備：退避する
 
 本物の認証情報とホームの設定に触るのは、次のものです。始める前に、それぞれを退避します。
@@ -1072,6 +1041,9 @@ VSTATE="${HOME}/.local/state/toboe-verify-net"
 WS="/path/to/workspace_root/verify-net"
 if [ -e "${VSTATE}" ]; then
   echo "${VSTATE} が既にある。前の確認の退避が残っているかもしれない。中を見てから進む。次の手順に進まない"
+elif [ -e "${HOME}/.config/systemd/user/toboe.service.d/verify-net.conf" ] \
+  || [ -e "${HOME}/.config/toboe/verify-net.env" ]; then
+  echo "verify-net.conf か verify-net.env が既にある。前の確認の残り。消してからやり直す。次の手順に進まない"
 elif [ ! -d "$(dirname "${WS}")" ]; then
   echo "WS の親（workspace_roots）が無い。WS を書き換える。次の手順に進まない"
 else
@@ -1115,6 +1087,51 @@ fi
 退避に失敗したときは、途中で止まり、`present` は書きません（`set -e`）。退避には、認証情報が入ります。`VSTATE` は `0700`、中身は `0600` のまま扱い、ほかの場所へ写しません。
 
 codex を使うなら、`CODEX_HOME` のディレクトリを、ここで作っておきます（`mkdir -m 700 ~/.local/share/toboe/agents/codex` など）。作業用のワークスペースが無ければ、`mkdir -m 700 "${WS}"` で作ります。
+
+### トークンを渡す（N2・N6 で使うときだけ）
+
+`env_pass` の値は、toboe のプロセスの環境から取ります（[docs/deployment.md](deployment.md) の「環境変数」）。**ACP のセッションでも、acp-host ではなく toboe が自分の環境から取り出して、ホストへ渡します**（`src/api.rs` の `create_session`。値が無い名前は、何も言わずに飛ばします）。そのため、トークンは `toboe.service` の側に置きます。acp-host の環境に置いても、アダプタには届きません。この確認では、置き場所を次の 1 つに決め、戻すときに消します。
+
+- トークンのファイル：`~/.config/toboe/verify-net.env`（`0600`。`GH_TOKEN=...` のような行）
+- それを読む drop-in：`~/.config/systemd/user/toboe.service.d/verify-net.conf`（herdr でも ACP でも、これ 1 つ）。中身は `[Service]` と `EnvironmentFile=%h/.config/toboe/verify-net.env` の 2 行だけ
+- プロファイルには、`env_pass = ["GH_TOKEN"]` のように名前だけを書く
+
+unit の `Environment=` や `systemctl --user edit` の `override.conf` には、トークンを書きません。
+
+作り方：上の「準備：退避する」を終えてから作ります（退避のブロックは、`verify-net.conf` か `verify-net.env` が既にあると止まります）。トークンは、端末から読みます。コマンドの引数や `echo` に書くと、シェルの履歴に残ります。ファイルは `umask 077` の中で作るので、最初から `0600` です。
+
+- `read` は `/dev/tty` から読みます。ブロックを貼ったとき、ブロックの次の行をトークンとして読まないためです
+- サブシェルの先頭の `trap` で、Ctrl-C で止めても、端末のエコーが戻ります
+- 空のまま Enter を押したときは、何も作りません
+
+```sh
+if [ ! -f "${HOME}/.local/state/toboe-verify-net/prior.env" ]; then
+  echo "退避がまだ。先に「準備：退避する」を行う。何も作っていない"
+else
+  ( trap 'stty echo < /dev/tty' EXIT
+    trap 'exit 130' INT TERM HUP
+    umask 077
+    printf 'GH_TOKEN の値（画面には出ない）: ' >&2
+    stty -echo < /dev/tty
+    IFS= read -r t < /dev/tty
+    printf '\n' >&2
+    if [ -z "$t" ]; then
+      echo "空だった。何も作っていない" >&2
+      exit 1
+    fi
+    printf 'GH_TOKEN=%s\n' "$t" > "${HOME}/.config/toboe/verify-net.env"
+  ) && {
+    mkdir -p "${HOME}/.config/systemd/user/toboe.service.d"
+    printf '[Service]\nEnvironmentFile=%%h/.config/toboe/verify-net.env\n' \
+      > "${HOME}/.config/systemd/user/toboe.service.d/verify-net.conf"
+    ls -l "${HOME}/.config/toboe/verify-net.env"
+  }
+fi
+```
+
+作ったあとは、下の「設定を変えて、toboe を起動し直す」で、toboe を再起動します。
+
+git の push では、トークンを `.git/config` や URL に書かずに、その場の credential helper で渡します。例：`git -c credential.helper='!f() { echo username=x-access-token; echo "password=${GH_TOKEN}"; }; f' push`。トークンは、テスト用のリポジトリだけに書ける、期限の短いものにします。
 
 ### 設定を変えて、toboe を起動し直す
 
@@ -1260,6 +1277,8 @@ else
       fi
     fi
   done
+  # トークンの drop-in は、先に必ず消す。退避に紛れていても、戻したあとにもう一度消す
+  rm -f "${HOME}/.config/systemd/user/toboe.service.d/verify-net.conf"
   for u in toboe toboe-acp-host; do
     dd="${HOME}/.config/systemd/user/${u}.service.d"
     k=$(echo "$u" | tr '-' '_')
@@ -1273,6 +1292,7 @@ else
       echo "${u} の drop-in の記録が無い。${dd} は動かさない。手で確かめる"
     fi
   done
+  rm -f "${HOME}/.config/systemd/user/toboe.service.d/verify-net.conf"
   rm -f "${HOME}/.config/toboe/verify-net.env"
   systemctl --user daemon-reload
   if ! "${HOME}/.local/bin/toboe" --config "${HOME}/.config/toboe/config.toml" --check-config; then
