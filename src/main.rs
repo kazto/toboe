@@ -343,6 +343,11 @@ async fn main() -> ExitCode {
             eprintln!("toboe: refusing to start: the sandbox does not work here: {e}");
             return ExitCode::FAILURE;
         }
+        // 起動のときと同じ、起動の前の検査（中継の実行ファイル、プロキシのソケットのパスの長さ）
+        if let Err(e) = toboe::server::preflight(&config) {
+            eprintln!("toboe: {e}");
+            return ExitCode::FAILURE;
+        }
         // コマンドラインツールとしての出力
         println!(
             "ok: {} clients, {} profiles",
