@@ -739,7 +739,7 @@ fn write_new_file(path: &Path, contents: &[u8], mode: u32) -> Result<(), CertErr
 
 /// 新しいファイルへ、途中までの中身を残さずに書く。既にあるファイルは、上書きしない。
 ///
-/// 同じディレクトリの一時的な名前（`mode`、O_EXCL）に書き切ってから、hard link で `path` に置き、
+/// 同じディレクトリの一時的な名前（`.toboe-<uuid>.tmp`、`mode`、O_EXCL）に書き切ってから、hard link で `path` に置き、
 /// 一時的な名前を消す。`rename` は上書きするので使わない（link は、既にあれば `AlreadyExists` で失敗する）。
 /// hard link を使えないファイルシステム（FAT の USB メモリなど）では、`path` に直接 O_EXCL で書き、
 /// 書けなければ消す。どの失敗でも、一時的な名前は残さない。`link` は、テストで差し替える。
@@ -757,13 +757,8 @@ fn write_new_atomically(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let tmp = dir.join(format!(
-        ".{}.tmp-{}",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("export"),
-        uuid::Uuid::now_v7().simple()
-    ));
+    // 出力先の名前は入れない（長い名前でも、ファイル名の上限を超えないように）
+    let tmp = dir.join(format!(".toboe-{}.tmp", uuid::Uuid::now_v7().simple()));
     let written = (|| {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
@@ -898,18 +893,26 @@ import os, re, subprocess, sys
 rec, out = {rec:?}, {out:?}
 args = sys.argv[1:]
 # 開いている fd を、新しく開かずに調べる
-fds = []
+fds = {{}}
 for fd in range(3, 1024):
     try:
-        os.fstat(fd)
-        fds.append(fd)
+        st = os.fstat(fd)
+        fds[fd] = (st.st_dev, st.st_ino)
     except OSError:
         pass
 named = sorted({{int(m) for a in args for m in re.findall(r"^(?:/dev/fd/|fd:)(\d+)$", a)}})
+# toboe が作ったパイプ（標準入出力と、引数に出た fd）。パイプの両端は、同じ inode を持つ
+ours = {{fds[fd] for fd in named if fd in fds}}
+for fd in (0, 1, 2):
+    st = os.fstat(fd)
+    ours.add((st.st_dev, st.st_ino))
+# 漏れ：引数に出ていないのに、toboe のパイプにつながっている fd（書く側など）。
+# テストを動かす環境から受け継いだ fd は、toboe のパイプではないので、数えない
+leaked = sorted(fd for fd, key in fds.items() if fd not in named and key in ours)
 with open(rec, "a") as f:
     f.write("args:" + " ".join(args) + "\n")
-    f.write("fds:" + " ".join(map(str, fds)) + "\n")
     f.write("named:" + " ".join(map(str, named)) + "\n")
+    f.write("leaked:" + " ".join(map(str, leaked)) + "\n")
     f.write("before:" + " ".join(sorted(os.listdir(out))) + "\n")
 for fd in fds:
     if fd not in named:
@@ -976,14 +979,14 @@ sys.exit(st)
         assert!(args.contains("-passout fd:"), "{args}");
         assert!(!args.contains("-out"), "{args}");
         assert!(args.contains("-legacy -macalg sha1"), "{args}");
-        // openssl に渡る fd は、0〜2 と、引数に出た読む側だけ（書く側が漏れると、openssl は EOF を受けられない）
+        // toboe のパイプのうち、openssl に渡るのは、0〜2 と、引数に出た読む側だけ（書く側が漏れると、openssl は EOF を受けられない）
         let line = |k: &str| {
             rec.lines()
                 .find_map(|l| l.strip_prefix(k))
                 .unwrap()
                 .to_string()
         };
-        assert_eq!(line("fds:"), line("named:"), "{rec}");
+        assert_eq!(line("leaked:"), "", "{rec}");
         assert_eq!(line("named:").split(' ').count(), 3, "{rec}");
         // 出来上がったのは、出力先の 1 つだけ
         let names: Vec<_> = std::fs::read_dir(p12.parent().unwrap())
@@ -1069,6 +1072,16 @@ sys.exit(st)
         let mut n = names(dir.path());
         n.sort();
         assert_eq!(n, ["new.p12", "phone.p12"]);
+    }
+
+    /// 出力先の名前が長くても（ファイル名の上限に近くても）、一時的な名前で失敗しない。
+    #[test]
+    fn a_long_output_name_still_fits_the_temporary_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = dir.path().join(format!("{}.p12", "n".repeat(250)));
+        write_new_file(&q, b"ours", 0o600).unwrap();
+        assert_eq!(std::fs::read(&q).unwrap(), b"ours");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// hard link を使えないファイルシステムでは、直接書く（このときも上書きしない）。
