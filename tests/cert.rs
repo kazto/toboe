@@ -300,6 +300,7 @@ fn usage_errors_are_reported() {
         &["revoke", "x"],
         &["fingerprint"],
         &["issue", "x", "--bogus", "1"],
+        &["export", "phone"],
     ] {
         assert!(run(args).is_err(), "{args:?}");
     }
@@ -319,6 +320,197 @@ fn usage_errors_are_reported() {
     assert_eq!(spki.to_string().len(), 64);
 }
 
+fn issue_phone(e: &Env) {
+    run(&[
+        "issue",
+        "phone",
+        "--ca-cert",
+        &e.path("ca.crt"),
+        "--ca-key",
+        &e.path("ca.key"),
+        "--out-dir",
+        &e.path("out"),
+    ])
+    .unwrap();
+}
+
+fn openssl_pkcs12(p12: &Path, password: &str, legacy: bool) -> std::process::Output {
+    let mut cmd = std::process::Command::new("openssl");
+    cmd.args(["pkcs12", "-in"])
+        .arg(p12)
+        .args(["-passin", "stdin", "-info", "-noout"]);
+    if legacy {
+        cmd.arg("-legacy");
+    }
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{password}\n").as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn export_phone(e: &Env, p12: &str, extra: &[&str]) -> Result<String, String> {
+    let pw = e.path("pw");
+    std::fs::write(&pw, "correct horse\n").unwrap();
+    let cert = e.path("out/phone.crt");
+    let key = e.path("out/phone.key");
+    let out = e.path(p12);
+    let ca = e.path("ca.crt");
+    let mut args = vec![
+        "export",
+        "phone",
+        "--cert",
+        &cert,
+        "--key",
+        &key,
+        "--p12",
+        &out,
+        "--ca-cert",
+        &ca,
+        "--password-file",
+        &pw,
+    ];
+    args.extend_from_slice(extra);
+    run(&args)
+}
+
+#[test]
+fn export_writes_a_legacy_pkcs12_that_openssl_can_read() {
+    let e = Env::new();
+    issue_phone(&e);
+    let out = export_phone(&e, "phone.p12", &[]).unwrap();
+    let p12 = e.dir.path().join("phone.p12");
+    assert_eq!(
+        std::fs::metadata(&p12).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(out.contains("legacy"), "{out}");
+    assert!(!out.contains("correct horse"), "{out}");
+    let key = std::fs::read_to_string(e.dir.path().join("out/phone.key")).unwrap();
+    let body: String = key.lines().filter(|l| !l.starts_with("---")).collect();
+    assert!(
+        !out.contains(&body[..32]),
+        "the private key must never be printed"
+    );
+    let info = openssl_pkcs12(&p12, "correct horse", true);
+    assert!(
+        info.status.success(),
+        "{}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&info.stdout),
+        String::from_utf8_lossy(&info.stderr)
+    );
+    assert!(text.contains("pbeWithSHA1And3-KeyTripleDES-CBC"), "{text}");
+    assert!(text.contains("pbeWithSHA1And40BitRC2-CBC"), "{text}");
+    assert!(text.contains("MAC: sha1"), "{text}");
+    let bad = openssl_pkcs12(&p12, "wrong password", true);
+    assert!(!bad.status.success());
+}
+
+#[test]
+fn export_aes_writes_a_pkcs12_that_openssl_can_read() {
+    let e = Env::new();
+    issue_phone(&e);
+    let out = export_phone(&e, "phone-aes.p12", &["--aes"]).unwrap();
+    let p12 = e.dir.path().join("phone-aes.p12");
+    assert_eq!(
+        std::fs::metadata(&p12).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(out.contains("AES-256-CBC"), "{out}");
+    let info = openssl_pkcs12(&p12, "correct horse", false);
+    assert!(
+        info.status.success(),
+        "{}",
+        String::from_utf8_lossy(&info.stderr)
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&info.stdout),
+        String::from_utf8_lossy(&info.stderr)
+    );
+    assert!(text.contains("AES-256-CBC"), "{text}");
+    assert!(text.contains("PBKDF2"), "{text}");
+    assert!(text.contains("MAC: sha256"), "{text}");
+    let bad = openssl_pkcs12(&p12, "wrong password", false);
+    assert!(!bad.status.success());
+}
+
+#[test]
+fn export_refuses_a_password_on_the_command_line_and_does_not_overwrite() {
+    let e = Env::new();
+    issue_phone(&e);
+    export_phone(&e, "phone.p12", &[]).unwrap();
+    let err = export_phone(&e, "phone.p12", &[]).unwrap_err();
+    assert!(
+        err.contains("already exists") || err.contains("cannot write"),
+        "{err}"
+    );
+    let cert = e.path("out/phone.crt");
+    let key = e.path("out/phone.key");
+    let p12 = e.path("other.p12");
+    let err = run(&[
+        "export",
+        "phone",
+        "--cert",
+        &cert,
+        "--key",
+        &key,
+        "--p12",
+        &p12,
+        "--password",
+        "secret",
+    ])
+    .unwrap_err();
+    assert!(err.contains("not taken from arguments"), "{err}");
+    assert!(!e.dir.path().join("other.p12").exists());
+}
+
+#[test]
+fn export_refuses_a_key_that_does_not_match_the_certificate() {
+    let e = Env::new();
+    issue_phone(&e);
+    run(&[
+        "issue",
+        "other",
+        "--ca-cert",
+        &e.path("ca.crt"),
+        "--ca-key",
+        &e.path("ca.key"),
+        "--out-dir",
+        &e.path("out"),
+    ])
+    .unwrap();
+    let pw = e.path("pw");
+    std::fs::write(&pw, "correct horse\n").unwrap();
+    let err = run(&[
+        "export",
+        "phone",
+        "--cert",
+        &e.path("out/phone.crt"),
+        "--key",
+        &e.path("out/other.key"),
+        "--p12",
+        &e.path("phone.p12"),
+        "--password-file",
+        &pw,
+    ])
+    .unwrap_err();
+    assert!(err.contains("does not belong"), "{err}");
+}
+
 #[test]
 fn a_certificate_that_is_not_a_ca_cannot_issue() {
     let ca = make_ca("client CA");
@@ -327,4 +519,84 @@ fn a_certificate_that_is_not_a_ca_cannot_issue() {
         .err()
         .unwrap();
     assert!(err.to_string().contains("not a CA"), "{err}");
+}
+
+/// パスワードの入力中に Ctrl-C で止めても、端末のエコーは戻っている（本物の端末で確かめる）。
+#[test]
+fn ctrl_c_at_the_password_prompt_restores_the_terminal_echo() {
+    at_the_password_prompt("plain");
+}
+
+/// 呼び出し元が無視しているシグナル（`nohup` の SIGHUP）は、入力中も無視されたまま。
+#[test]
+fn an_ignored_sighup_stays_ignored_at_the_password_prompt() {
+    at_the_password_prompt("ignore-hup");
+}
+
+fn at_the_password_prompt(mode: &str) {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: python3 not found");
+        return;
+    }
+    let e = Env::new();
+    issue_phone(&e);
+    let script = r#"
+import os, select, signal, sys, termios, time
+bin, cert, key, p12, mode = sys.argv[1:6]
+master, slave = os.openpty()
+if mode == "ignore-hup":
+    # 無視の設定は、exec の先にも引き継がれる
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+pid = os.fork()
+if pid == 0:
+    os.close(master)
+    os.login_tty(slave)
+    os.execv(bin, [bin, "cert", "export", "phone", "--cert", cert, "--key", key, "--p12", p12])
+buf = b""
+deadline = time.time() + 20
+while b"password: " not in buf:
+    if time.time() > deadline:
+        print("no prompt:", buf); sys.exit(2)
+    r, _, _ = select.select([master], [], [], 0.2)
+    if r:
+        buf += os.read(master, 1024)
+# プロンプトのあとにエコーを切るので、切れるまで待つ
+while termios.tcgetattr(slave)[3] & termios.ECHO:
+    if time.time() > deadline:
+        print("echo was never turned off"); sys.exit(2)
+    time.sleep(0.02)
+if mode == "ignore-hup":
+    os.kill(pid, signal.SIGHUP)
+    time.sleep(0.3)
+    if os.waitpid(pid, os.WNOHANG) != (0, 0):
+        print("an ignored SIGHUP ended it"); sys.exit(1)
+os.write(master, b"\x03")
+_, status = os.waitpid(pid, 0)
+if not (os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGINT):
+    print("not killed by SIGINT:", status); sys.exit(2)
+if not termios.tcgetattr(slave)[3] & termios.ECHO:
+    print("echo is still off"); sys.exit(1)
+print("ok")
+"#;
+    let out = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_toboe"))
+        .arg(e.path("out/phone.crt"))
+        .arg(e.path("out/phone.key"))
+        .arg(e.path("phone.p12"))
+        .arg(mode)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!e.dir.path().join("phone.p12").exists());
 }

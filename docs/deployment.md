@@ -147,7 +147,30 @@ systemctl --user reload toboe.service
 - 秘密鍵は、端末に安全に運ぶ。運んだら、発行した場所の鍵は消す。既存のファイルは上書きしない
 - 失効：`toboe cert revoke kazto-phone --config ~/.config/toboe/config.toml` のあと、`systemctl --user reload toboe.service`
 - 証明書の期限が切れたら、同じ鍵で更新すれば、設定を変えなくてよい。`cert issue` は新しい鍵を作るので、鍵ごと入れ替えるときは、指紋も更新する
-- スマートフォンへ入れるときは、PKCS#12 にまとめる（`openssl pkcs12 -export -inkey kazto-phone.key -in kazto-phone.crt -certfile ca.crt -out kazto-phone.p12`）。**実機では未確認**（#10。iOS・Android が、この形式（暗号化方式）を受け付けるか、確かめる）
+- スマートフォンへ入れるときは、`toboe cert export` で PKCS#12 にする。**実機では未確認**（#10）
+
+```sh
+toboe cert export kazto-phone --cert ./out/kazto-phone.crt --key ./out/kazto-phone.key \
+  --ca-cert ca.crt --p12 ./out/kazto-phone.p12
+# パスワードは端末で 2 回入力する。ファイルなら --password-file、パイプなら標準入力
+# 既定は legacy（鍵は 3DES、証明書は RC2、MAC は SHA-1）。AES は --aes
+```
+
+公式の資料で確かめたこと（2026-12-18）:
+
+- iOS は、構成プロファイル、Safari でのダウンロード、メールの添付で、パスワード付きの PKCS#12（`.p12` / `.pfx`、identity は 1 つ）を入れられる。[Certificates payload](https://support.apple.com/guide/deployment/certificates-payload-settings-dep91d2eb26/web)、[QA1745](https://developer.apple.com/library/archive/qa/qa1745/_index.html)、[Distribute certificates](https://support.apple.com/guide/deployment/distribute-certificates-depcdc9a6a3f/web)
+- Apple の利用者向け資料は、PKCS#12 の暗号化方式（AES-256-CBC + PBKDF2 + HMAC-SHA256 か、3DES / RC2 + SHA-1 か）と、OS の版による違いを書いていない
+- Apple が公開している [libsecurity_pkcs12](https://github.com/apple-oss-distributions/libsecurity_pkcs12) の復号は、PKCS#12 PBE のハッシュを SHA-1 に限り、受け付ける方式は SHA-1 付きの 3DES / RC2 / RC4。PBES2 は、この復号では PKCS#12 の方式として扱わない。この公開コードが、今の iOS の読み込みと同じかは、公開資料では確認できない
+- Android の設定の「証明書をインストール」は、PKCS#12 を読み、キーストアのパスワードを求める。Pixel の手順は [証明書を追加、削除する](https://support.google.com/pixelphone/answer/2844832?hl=ja)。利用者向け資料は、暗号化方式と OS の版による違いを書いていない
+- AOSP の証明書インストーラは `KeyStore.getInstance("PKCS12")` で読む。現行の AOSP の BouncyCastle `PKCS12KeyStoreSpi` は、PKCS#12 PBE（3DES / RC2）と PBES2 の両方を復号できる。書き出しの既定は 3DES と RC2。Android 7.0 以降、PKCS#12 の中の CA は、信頼する資格情報には入らない（[Android 7.0 の動作の変更](https://developer.android.com/about/versions/nougat/android-7.0-changes)）。CA は、`.crt` または `.cer` で別に入れる
+- `toboe cert issue` の鍵は、rcgen の既定である ECDSA P-384（SHA-384）。Apple の [ACME ペイロード](https://support.apple.com/guide/deployment/automated-certificate-management-depb95c66a07/web) は、iOS の identity の鍵として P-384 を挙げている。証明書ペイロードの説明には「RSA 鍵の X.509 証明書」とあるが、identity の形式は `.p12` / `.pfx` とだけ書いてある。Android の [KeyChain](https://developer.android.com/reference/android/security/KeyChain) は、鍵の種類として `"EC"` を受け付ける。Safari や Chrome の mTLS で、この鍵が使えるかは、実機で確かめる
+
+人が実機で試す手順（未実施）:
+
+1. CA の証明書 `ca.crt` を、端末が toboe のサーバ証明書を信頼できるように入れる。iOS では、入れたあと [証明書信頼設定](https://support.apple.com/guide/deployment/intro-to-certificate-management-depb5eff8914/web) で信頼を有効にする。Android では、CA 証明書として入れる
+2. `kazto-phone.p12` を端末へ渡す。iOS は、構成プロファイルの Certificates ペイロード（`com.apple.security.pkcs12`）か、ファイルを開いて identity を入れる。Android は、設定 → セキュリティ → 証明書をインストール → VPN とアプリのユーザー証明書
+3. 先に既定の legacy を試し、入れられなければ `--aes` で作り直す
+4. ブラウザで toboe に繋ぎ、クライアント証明書を選んで、HTTPS と SSE が動くかを見る（#10 の 1 つ目と 2 つ目）
 
 ### 指紋を求める
 

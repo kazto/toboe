@@ -5,7 +5,7 @@ use toboe::config::Config;
 
 const USAGE: &str = "\
 usage: toboe --config <path> [--check-config]
-       toboe cert <issue|fingerprint|revoke> ...
+       toboe cert <issue|fingerprint|revoke|export> ...
        toboe acp-host --socket <path> --allow <adapter> ...   (runs ACP adapters; see docs/design.md 7)
        toboe net-bridge --listen 127.0.0.1:<port> --socket <path>   (inside the sandbox; see #43)
        toboe ctl [options] <command> ...            (the client; run `toboe ctl` for help)
