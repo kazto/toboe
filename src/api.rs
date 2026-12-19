@@ -468,8 +468,16 @@ async fn create_session(
 
     // プロキシは、セッションが終わるまで動かし続ける。ディレクトリ名は、起動の前に DB へ記録する
     // （toboe を再起動したとき、同じディレクトリに作り直せるように）。起動に失敗すれば、`release` が片付ける
-    if let Some(net) = net {
-        state.sessions.attach_net(&id, net);
+    // 記録できなければ、起動しない（`reserve` の `Full::Storage` と同じ扱い）
+    if let Some(net) = net
+        && state.sessions.attach_net(&id, net).is_err()
+    {
+        state.sessions.release(&id);
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "the session could not be recorded",
+        ));
     }
     let spec = AgentSpec {
         session_id: id.clone(),

@@ -41,6 +41,8 @@ pub enum ServerError {
     Perms(Vec<String>),
     #[error("refusing to start: the sandbox does not work here: {0}")]
     Sandbox(String),
+    #[error("refusing to start: {0}")]
+    NetPath(String),
     #[error("cannot install a signal handler: {0}")]
     Signal(#[from] std::io::Error),
 }
@@ -67,6 +69,40 @@ impl Shutdown {
     }
 }
 
+/// 起動の前の検査（bind の前に行う）。テストからも使う。
+///
+/// - 中継を動かす toboe の実行ファイルは、ここで一度だけ解決する。隠す範囲の下にあれば、起動しない
+/// - セッションごとのプロキシのソケットのパスが、Unix ソケットの上限に収まらなければ、起動しない
+pub fn preflight(config: &Config) -> Result<(), ServerError> {
+    if let Some(sb) = &config.sandbox {
+        crate::runtime::sandbox::check_toboe_exe(sb, &crate::runtime::sandbox::auto_hidden(config))
+            .map_err(ServerError::Sandbox)?;
+    }
+    crate::runtime::net_session::check_socket_path_len(&crate::api::net_base(config))
+        .map_err(|e| ServerError::NetPath(format!("{e}; set [sessions].db_path to a shorter path")))
+}
+
+/// セッションの登録簿を開き、前の実行のプロキシを片付け、生きているセッションのプロキシを、
+/// 同じディレクトリに作り直す。テストからも使う。tokio のランタイムの中で呼ぶ。
+pub fn open_sessions(
+    config: &Config,
+    runtime: Arc<dyn crate::runtime::Runtime>,
+) -> Result<Arc<Sessions>, ServerError> {
+    let store = Arc::new(Store::open(&config.sessions.db_path).map_err(ServerError::Store)?);
+    let sessions = Arc::new(
+        Sessions::with_store(runtime, config.limits.max_sessions as usize, store)
+            .map_err(ServerError::Store)?
+            .with_event_buffer(config.limits.event_buffer as usize),
+    );
+    let (resumed, removed) = sessions.restore_nets(&crate::api::net_base(config));
+    tracing::info!(
+        resumed,
+        removed,
+        "restored the network proxies of the sessions"
+    );
+    Ok(sessions)
+}
+
 /// サーバを起動し、SIGTERM / SIGINT で終了する。`config_path` は、SIGHUP での再読み込みに使う。
 pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError> {
     // 権限が緩ければ、ソケットや鍵を開く前に、起動を拒否する（設計 5.5）。`TOBOE_PERMS_STRICT=0` なら、警告だけ
@@ -85,14 +121,7 @@ pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError
         .await
         .map_err(|e| ServerError::Sandbox(e.to_string()))?;
     test.map_err(ServerError::Sandbox)?;
-    // 中継を動かす toboe の実行ファイルは、ここで一度だけ解決する。隠す範囲の下にあれば、起動しない
-    if let Some(sb) = &config.sandbox {
-        crate::runtime::sandbox::check_toboe_exe(
-            sb,
-            &crate::runtime::sandbox::auto_hidden(&config),
-        )
-        .map_err(ServerError::Sandbox)?;
-    }
+    preflight(&config)?;
 
     // シグナルは、bind（リトライで時間がかかりうる）より前に登録する
     let mut shutdown = Shutdown::new()?;
@@ -129,19 +158,7 @@ pub async fn run(config: Config, config_path: PathBuf) -> Result<(), ServerError
         ),
         None => herdr,
     };
-    let store = Arc::new(Store::open(&config.sessions.db_path).map_err(ServerError::Store)?);
-    let sessions = Arc::new(
-        Sessions::with_store(runtime, config.limits.max_sessions as usize, store)
-            .map_err(ServerError::Store)?
-            .with_event_buffer(config.limits.event_buffer as usize),
-    );
-    // 前の実行のプロキシを片付け、生きているセッションのプロキシを、同じディレクトリに作り直す
-    let (resumed, removed) = sessions.restore_nets(&crate::api::net_base(&config));
-    tracing::info!(
-        resumed,
-        removed,
-        "restored the network proxies of the sessions"
-    );
+    let sessions = open_sessions(&config, runtime)?;
     let _monitor = sessions.spawn_monitor(Duration::from_secs(3));
     let _retention = sessions.spawn_retention(Duration::from_secs(
         u64::from(config.sessions.retention_days) * 86_400,

@@ -289,6 +289,10 @@ struct App {
     perms: Option<toboe::auth::Permissions>,
     sessions: Option<Arc<Sessions>>,
     _dir: Arc<tempfile::TempDir>,
+    /// テストごとの状態のディレクトリ（DB と、プロキシのソケット）。`/tmp` は、サンドボックスで隠れるので、`target/` の下
+    _state: Arc<tempfile::TempDir>,
+    /// 起動の前の検査（`server::preflight`）を飛ばす。本物なら起動を拒む設定で、セッションの起動の失敗を確かめるテスト用。
+    skip_preflight: bool,
 }
 
 fn app(extra: &str) -> App {
@@ -296,13 +300,27 @@ fn app(extra: &str) -> App {
 }
 
 fn app_with(extra: &str, claude_extra: &str) -> App {
+    app_full(extra, claude_extra, false)
+}
+
+fn app_full(extra: &str, claude_extra: &str, skip_preflight: bool) -> App {
     let dir = Arc::new(tempfile::tempdir().unwrap());
     let root = std::fs::canonicalize(dir.path()).unwrap();
     std::fs::create_dir_all(root.join("proj")).unwrap();
+    let state = Arc::new(
+        tempfile::Builder::new()
+            .prefix("apistate")
+            .tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+            .unwrap(),
+    );
     let a = App {
         app: Router::new(),
         fake: Arc::new(Fake::default()),
-        db: root.join("toboe.db"),
+        db: std::fs::canonicalize(state.path())
+            .unwrap()
+            .join("toboe.db"),
+        _state: state,
+        skip_preflight,
         root,
         extra: (extra.into(), claude_extra.into()),
         audit: None,
@@ -314,18 +332,31 @@ fn app_with(extra: &str, claude_extra: &str) -> App {
 }
 
 impl App {
-    /// toboe を（再）起動する：同じ実行基盤と同じデータベースで、登録簿を作り直す。
-    fn boot(self) -> App {
+    /// 設定。DB は、テストが `[sessions]` を書いていなければ、テストごとの場所にする。
+    fn cfg(&self) -> Config {
         let mut cfg = config(&self.extra.0, &self.extra.1);
         for p in cfg.profiles.values_mut() {
             p.workspace_roots = vec![self.root.clone()];
         }
-        let store = Arc::new(toboe::store::Store::open(&self.db).unwrap());
-        let sessions = Arc::new(
-            Sessions::with_store(self.fake.clone(), cfg.limits.max_sessions as usize, store)
-                .unwrap()
-                .with_event_buffer(cfg.limits.event_buffer as usize),
-        );
+        if !self.extra.0.contains("[sessions]") {
+            cfg.sessions.db_path = self.db.clone();
+        }
+        cfg
+    }
+
+    /// toboe を（再）起動する：同じ実行基盤と同じデータベースで、登録簿を作り直す。
+    /// 起動の手順は、`server::run` と同じ関数（`preflight`・`open_sessions`）を使う：
+    /// 前の実行のプロキシを片付け、生きているセッションのプロキシを作り直す。
+    fn boot(mut self) -> App {
+        // 前の実行は、先に終わっている（本物の再起動と同じ順序。前の登録簿を捨てると、ソケットが消える）
+        self.app = Router::new();
+        self.sessions = None;
+        let cfg = self.cfg();
+        self.db = cfg.sessions.db_path.clone();
+        if !self.skip_preflight {
+            toboe::server::preflight(&cfg).unwrap();
+        }
+        let sessions = toboe::server::open_sessions(&cfg, self.fake.clone()).unwrap();
         let who = self.who();
         let mut state = AppState::new(Arc::new(cfg), sessions);
         if let Some((dir, payloads)) = &self.audit {
@@ -359,26 +390,12 @@ impl App {
         self.boot()
     }
 
-    /// 起動のときと同じく、前のプロキシのディレクトリを片付け、生きているセッションのプロキシを作り直す。
-    fn restart_restoring_nets(self) -> App {
-        let net = toboe::api::net_base(&config(&self.extra.0, &self.extra.1));
-        let a = self.boot();
-        a.sessions.as_ref().unwrap().restore_nets(&net);
-        a
-    }
-
     /// `boot` に、モニタを足したもの。
-    fn restart_with_monitor(self) -> App {
-        let mut cfg = config(&self.extra.0, &self.extra.1);
-        for p in cfg.profiles.values_mut() {
-            p.workspace_roots = vec![self.root.clone()];
-        }
-        let store = Arc::new(toboe::store::Store::open(&self.db).unwrap());
-        let sessions = Arc::new(
-            Sessions::with_store(self.fake.clone(), cfg.limits.max_sessions as usize, store)
-                .unwrap()
-                .with_event_buffer(cfg.limits.event_buffer as usize),
-        );
+    fn restart_with_monitor(mut self) -> App {
+        self.app = Router::new();
+        self.sessions = None;
+        let cfg = self.cfg();
+        let sessions = toboe::server::open_sessions(&cfg, self.fake.clone()).unwrap();
         sessions.spawn_monitor(Duration::from_millis(30));
         let who = self.who();
         let app = router(AppState::new(Arc::new(cfg), sessions)).layer(axum::Extension(who));
@@ -3011,7 +3028,9 @@ async fn a_sandbox_that_cannot_hide_a_path_does_not_start_the_agent() {
     std::os::unix::fs::symlink(&b, &a).unwrap();
     std::os::unix::fs::symlink(&a, &b).unwrap();
     let sb = format!("\n[sandbox]\nhide = [\"{}\"]\n", a.display());
-    let app = app_with(&sb, "");
+    // 起動の前の検査でも止まる（下で確かめる）。ここでは、起動のあとに解決できなくなった場合を見る
+    let app = app_full(&sb, "", true);
+    assert!(toboe::server::preflight(&app.cfg()).is_err());
     let (st, v) = app
         .send(
             "POST",
@@ -3236,7 +3255,7 @@ async fn a_restart_of_toboe_keeps_the_proxy_directory_of_a_live_session() {
     std::fs::create_dir_all(&orphan).unwrap();
     // 2 つ目は、toboe が止まっている間に終わった（DB では、まだ終わっていない）
     a.fake.set(&gone, Status::Exited);
-    let a = a.restart_restoring_nets();
+    let a = a.restart();
     // 生きているセッションは、同じディレクトリ（同じ inode）で、ソケットを作り直す
     assert_eq!(inode(&live_dir), before);
     assert!(
@@ -3253,4 +3272,54 @@ async fn a_restart_of_toboe_keeps_the_proxy_directory_of_a_live_session() {
     a.fake.set(&live, Status::Exited);
     assert_eq!(status_of(&a, &live).await["status"], "exited");
     assert!(!live_dir.exists());
+}
+
+/// プロキシのディレクトリ名を記録できなければ、セッションを起動しない（fail-closed）。
+/// 記録のないまま動かすと、次の toboe の起動で、そのディレクトリが消され、外へ出られなくなる。
+#[tokio::test]
+async fn a_session_whose_proxy_directory_cannot_be_recorded_is_not_started() {
+    let (_keep, net, extra) = own_state();
+    let a = app_with(&extra, "");
+    // 記録（net_dir の UPDATE）だけを失敗させる
+    rusqlite::Connection::open(&a.db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_net_dir BEFORE UPDATE OF net_dir ON sessions
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+    let (st, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+        "{v}"
+    );
+    assert!(
+        a.fake.specs.lock().unwrap().is_empty(),
+        "nothing was started"
+    );
+    assert_eq!(entries(&net), 0, "the proxy directory is removed");
+    let (_, list) = a.send("GET", "/v1/sessions", None).await;
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 0, "{list}");
+}
+
+/// プロキシのソケットのパスが Unix ソケットの上限を超える置き場所なら、起動の前の検査で止める。
+#[test]
+fn a_state_directory_too_deep_for_the_proxy_sockets_refuses_to_start() {
+    let deep = format!("/{}", "d".repeat(80));
+    let extra = format!("\n[sessions]\ndb_path = \"{deep}/toboe.db\"\n");
+    let e = toboe::server::preflight(&config(&extra, ""))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("over the limit of 107 bytes"), "{e}");
+    assert!(e.contains("[sessions].db_path"), "{e}");
+    // 既定の置き場所くらいの長さなら、通る
+    let extra = "\n[sessions]\ndb_path = \"/home/someone/.local/state/toboe/toboe.db\"\n";
+    toboe::server::preflight(&config(extra, "")).unwrap();
 }

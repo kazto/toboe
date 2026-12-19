@@ -419,3 +419,58 @@ async fn resume_refuses_names_that_leave_the_base_and_missing_directories() {
     std::os::unix::fs::symlink("/", fx.base.join("link")).unwrap();
     assert!(NetSession::resume(&fx.base, "link", open_proxy()).is_err());
 }
+
+/// 起動のときの長さの検査は、実際に bind できる長さと一致する（`sun_path` は 108 バイト、終端の NUL を含む）。
+#[tokio::test]
+async fn the_socket_path_check_matches_what_bind_accepts() {
+    use toboe::runtime::net_session::{check_socket_path_len, socket_path_len};
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    // 長さ n の base（root + "/" + p…）
+    let pad = |n: usize| root.join("p".repeat(n - root.as_os_str().len() - 1));
+    // base の後ろに付く分（"/" + 名前 + "/proxy.sock"）
+    let tail = socket_path_len(&root) - root.as_os_str().len();
+    // ぎりぎり収まる base と、1 バイト長い base
+    let ok = pad(107 - tail);
+    let long = pad(108 - tail);
+    assert_eq!(socket_path_len(&ok), 107);
+    assert_eq!(socket_path_len(&long), 108);
+
+    assert!(check_socket_path_len(&ok).is_ok());
+    let net = NetSession::start(&ok, ProxyConfig::default()).unwrap();
+    assert_eq!(net.socket().as_os_str().len(), 107);
+    assert!(net.socket().exists());
+    drop(net);
+
+    let e = check_socket_path_len(&long).unwrap_err();
+    assert!(
+        e.contains("108 bytes long") && e.contains("limit of 107"),
+        "{e}"
+    );
+    assert!(
+        NetSession::start(&long, ProxyConfig::default()).is_err(),
+        "bind really fails there"
+    );
+}
+
+/// ACP のホストも、ホストのソケットの置き場所が深すぎれば、起動しない。
+#[test]
+fn the_acp_host_refuses_a_socket_directory_too_deep_for_the_proxy_sockets() {
+    let deep = format!("/{}/acp.sock", "d".repeat(80));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_toboe"))
+        .args([
+            "acp-host",
+            "--socket",
+            &deep,
+            "--allow",
+            "/bin/true",
+            "--config",
+            "/nonexistent",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("over the limit of 107 bytes"), "{err}");
+    assert!(err.contains("use a shorter --socket path"), "{err}");
+}

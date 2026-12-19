@@ -208,10 +208,11 @@ impl Store {
     }
 
     /// 終わっていないセッションの、プロキシのディレクトリ名（セッション ID、名前）。
+    /// `lost`（終端の状態）は、プロキシが要らないので含めない。
     pub fn live_net_dirs(&self) -> Result<Vec<(String, String)>, StoreError> {
         let conn = self.conn.lock().expect("not poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, net_dir FROM sessions WHERE net_dir IS NOT NULL AND state <> 'exited'",
+            "SELECT id, net_dir FROM sessions WHERE net_dir IS NOT NULL AND state NOT IN ('exited', 'lost')",
         )?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?

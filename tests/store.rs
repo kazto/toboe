@@ -312,11 +312,16 @@ fn the_proxy_directory_of_a_session_is_recorded_and_only_live_ones_are_listed() 
         .unwrap();
     s.insert(&session("ses_cccccccc", StoredState::Active))
         .unwrap();
+    s.insert(&session("ses_dddddddd", StoredState::Active))
+        .unwrap();
     s.set_net_dir("ses_aaaaaaaa", "dir-a").unwrap();
     s.set_net_dir("ses_bbbbbbbb", "dir-b").unwrap();
+    s.set_net_dir("ses_dddddddd", "dir-d").unwrap();
     s.set_state("ses_bbbbbbbb", StoredState::Exited, false)
         .unwrap();
-    // 記録のないもの（前の版が作ったもの）と、終わったものは、載らない
+    s.set_state("ses_dddddddd", StoredState::Lost, false)
+        .unwrap();
+    // 記録のないもの（前の版が作ったもの）と、終わったもの・見失ったもの（終端）は、載らない
     assert_eq!(
         s.live_net_dirs().unwrap(),
         [("ses_aaaaaaaa".to_string(), "dir-a".to_string())]

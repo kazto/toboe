@@ -27,7 +27,7 @@ use crate::runtime::{
     Key, Runtime, RuntimeAgent, RuntimeError, RuntimeHandle, SessionId, Status, StopMode,
     StopOutcome,
 };
-use crate::store::{Store, StoredSession, StoredState};
+use crate::store::{Store, StoreError, StoredSession, StoredState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Local {
@@ -369,17 +369,23 @@ impl Sessions {
     }
 
     /// セッションのプロキシを預ける（セッションが終わるまで、動かし続ける）。
-    pub fn attach_net(&self, id: &SessionId, net: NetSession) {
+    ///
+    /// ディレクトリ名を記録できなければ、預けずに失敗する（プロキシは捨てられ、ディレクトリも消える）。
+    /// 記録のないまま動かすと、次の toboe の起動で、そのディレクトリが消され、外へ出られなくなるため。
+    /// 呼んだ側は、`release` して起動をやめる。
+    pub fn attach_net(&self, id: &SessionId, net: NetSession) -> Result<(), StoreError> {
         // toboe を再起動したあと、同じディレクトリでプロキシを作り直せるよう、名前を記録する
         if let Some(store) = &self.store
             && let Err(e) = store.set_net_dir(id.as_str(), &net.name())
         {
             tracing::error!(session = %id, error = %e, "cannot record the network proxy directory");
+            return Err(e);
         }
         self.nets
             .lock()
             .expect("not poisoned")
             .insert(id.clone(), net);
+        Ok(())
     }
 
     /// 起動のとき：前の実行のプロキシのディレクトリを片付け、生きているセッションのプロキシを、同じディレクトリで作り直す

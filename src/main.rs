@@ -204,6 +204,14 @@ async fn acp_host(args: &[String]) -> Result<(), String> {
         }
     }
     let socket = socket.ok_or("--socket is required")?;
+    // セッションごとのプロキシのソケットは、ホストのソケットのディレクトリの下（隠れている）に置く。
+    // パスが Unix ソケットの上限を超えるなら、セッションの起動のたびに失敗するので、ここで止める
+    let net_base = socket
+        .parent()
+        .unwrap_or(std::path::Path::new("/"))
+        .join("net");
+    toboe::runtime::net_session::check_socket_path_len(&net_base)
+        .map_err(|e| format!("refusing to start: {e}; use a shorter --socket path"))?;
     if allow.is_empty() {
         return Err("at least one --allow is required".into());
     }
@@ -221,11 +229,7 @@ async fn acp_host(args: &[String]) -> Result<(), String> {
     let listener = toboe::acp::host::bind(&socket, mode)
         .map_err(|e| format!("cannot listen on {}: {e}", socket.display()))?;
     tracing::info!(socket = %socket.display(), adapters = allow.len(), "acp host listening");
-    // セッションごとのプロキシのソケットは、ホストのソケットのディレクトリの下（隠れている）に置く。前の実行の残りは、消す
-    let net_base = socket
-        .parent()
-        .unwrap_or(std::path::Path::new("/"))
-        .join("net");
+    // 前の実行のプロキシの残りは、消す
     toboe::runtime::net_session::remove_stale(&net_base, &Default::default());
     let host = toboe::acp::host::Host::new(toboe::acp::host::HostConfig {
         allow,

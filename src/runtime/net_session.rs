@@ -25,6 +25,31 @@ use super::net_proxy::{ProxyConfig, bind_unix, serve_proxy};
 /// ソケットのファイル名（ディレクトリの中）。
 pub const SOCKET_NAME: &str = "proxy.sock";
 
+/// `base` の下に作るソケットのパス（`base/<セッション ID と同じ作りの名前>/proxy.sock`）の、最大の長さ（バイト）。
+pub fn socket_path_len(base: &Path) -> usize {
+    let name_len = SessionId::generate().as_str().len();
+    // base + "/" + 名前 + "/" + proxy.sock
+    base.as_os_str().len() + 1 + name_len + 1 + SOCKET_NAME.len()
+}
+
+/// ソケットのパスが、Unix ソケットのアドレス（`sun_path`。終端の NUL を含む）に収まるか、確かめる。
+/// 収まらないと、セッションの起動のたびに bind が失敗する。起動のときに、分かりやすく止めるために使う。
+pub fn check_socket_path_len(base: &Path) -> Result<(), String> {
+    // Linux では 108。終端の NUL の分を引く
+    let max = {
+        let addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_path.len() - 1
+    };
+    let len = socket_path_len(base);
+    if len > max {
+        return Err(format!(
+            "the network proxy sockets under {} would be {len} bytes long, over the limit of {max} bytes for a Unix socket path",
+            base.display()
+        ));
+    }
+    Ok(())
+}
+
 pub struct NetSession {
     dir: PathBuf,
     stop: Option<oneshot::Sender<()>>,
