@@ -930,6 +930,7 @@ fi
 
 - [docs/deployment.md](deployment.md) のとおりに、`toboe-herdr.service`・`toboe.service` が動いている（ACP を確かめるときは `toboe-acp-host.service` も）
 - `toboe ctl` が使える端末（クライアント証明書）がある
+- コードブロックは、bash（または sh）に貼って実行する。zsh の対話シェルは、既定では `#` をコメントとして扱わない（`interactive_comments` が無効）。zsh に貼るなら、先に `setopt interactivecomments` を実行する
 
 この節は、次の 2 つから書いています。「予想」と書いたものは、まだ実機で確かめていません。
 - コード：`src/runtime/net_proxy.rs`・`src/runtime/sandbox.rs`・`src/main.rs` の `net-bridge`
@@ -1023,13 +1024,32 @@ MCP の TypeScript SDK の stdio のクライアントは、`process.env` を st
 
 ### トークンを渡す（N2・N6 で使うときだけ）
 
-`env_pass` の値は、toboe（ACP では acp-host）のプロセスの環境から取ります（[docs/deployment.md](deployment.md) の「環境変数」）。そのため、トークンは unit の側に置くことになります。この確認では、置き場所を次の 1 つに決め、戻すときに消します。
+`env_pass` の値は、toboe のプロセスの環境から取ります（[docs/deployment.md](deployment.md) の「環境変数」）。**ACP のセッションでも、acp-host ではなく toboe が自分の環境から取り出して、ホストへ渡します**（`src/api.rs` の `create_session`。値が無い名前は、何も言わずに飛ばします）。そのため、トークンは `toboe.service` の側に置きます。acp-host の環境に置いても、アダプタには届きません。この確認では、置き場所を次の 1 つに決め、戻すときに消します。
 
 - トークンのファイル：`~/.config/toboe/verify-net.env`（`0600`。`GH_TOKEN=...` のような行）
-- それを読む drop-in：`~/.config/systemd/user/toboe.service.d/verify-net.conf`（ACP では `toboe-acp-host.service.d/verify-net.conf`）。中身は `EnvironmentFile=%h/.config/toboe/verify-net.env` の 1 行と `[Service]` だけ
+- それを読む drop-in：`~/.config/systemd/user/toboe.service.d/verify-net.conf`（herdr でも ACP でも、これ 1 つ）。中身は `[Service]` と `EnvironmentFile=%h/.config/toboe/verify-net.env` の 2 行だけ
 - プロファイルには、`env_pass = ["GH_TOKEN"]` のように名前だけを書く
 
 unit の `Environment=` や `systemctl --user edit` の `override.conf` には、トークンを書きません。
+
+作り方：トークンは、端末から読みます。コマンドの引数や `echo` に書くと、シェルの履歴に残ります。ファイルは `umask 077` の中で作るので、最初から `0600` です。
+
+```sh
+( umask 077
+  printf 'GH_TOKEN の値（画面には出ない）: ' >&2
+  stty -echo
+  IFS= read -r t
+  stty echo
+  printf '\n' >&2
+  printf 'GH_TOKEN=%s\n' "$t" > "${HOME}/.config/toboe/verify-net.env"
+)
+mkdir -p "${HOME}/.config/systemd/user/toboe.service.d"
+printf '[Service]\nEnvironmentFile=%%h/.config/toboe/verify-net.env\n' \
+  > "${HOME}/.config/systemd/user/toboe.service.d/verify-net.conf"
+ls -l "${HOME}/.config/toboe/verify-net.env"
+```
+
+入力の途中で Ctrl-C で止めたときは、`stty echo` で端末のエコーを戻します。そのあと、下の「設定を変えて、toboe を起動し直す」で、toboe を再起動します。
 
 git の push では、トークンを `.git/config` や URL に書かずに、その場の credential helper で渡します。例：`git -c credential.helper='!f() { echo username=x-access-token; echo "password=${GH_TOKEN}"; }; f' push`。トークンは、テスト用のリポジトリだけに書ける、期限の短いものにします。
 
@@ -1039,7 +1059,7 @@ git の push では、トークンを `.git/config` や URL に書かずに、�
 
 1. toboe の設定（`~/.config/toboe/config.toml`）：プロファイルや `[sandbox].share` を足すため
 2. エージェント専用の設定ディレクトリ（例：`~/.local/share/toboe/agents/claude`）：ログインすると、認証情報が入るため
-3. `toboe.service` と `toboe-acp-host.service` の drop-in のディレクトリ：acp-host の `--allow`（ACP を確かめるとき）と、トークンの drop-in のため
+3. `toboe.service` と `toboe-acp-host.service` の drop-in のディレクトリ：`toboe.service.d` はトークンの drop-in（`verify-net.conf`）のため、`toboe-acp-host.service.d` は `--allow`（ACP を確かめるとき）のため
 4. 作業用のワークスペース：clone したリポジトリや `node_modules` が入るため。確認の前にあったかどうかだけを記録します
 
 運用者の `~/.claude` などは、分離の中からは見えないので、この手順では変わりません。
@@ -1048,7 +1068,8 @@ git の push では、トークンを `.git/config` や URL に書かずに、�
 
 ```sh
 VSTATE="${HOME}/.local/state/toboe-verify-net"
-WS="/path/to/workspace_root/verify-net"   # workspace_roots の 1 つの下に書き換える
+# WS は、workspace_roots の 1 つの下に書き換える
+WS="/path/to/workspace_root/verify-net"
 if [ -e "${VSTATE}" ]; then
   echo "${VSTATE} が既にある。前の確認の退避が残っているかもしれない。中を見てから進む。次の手順に進まない"
 elif [ ! -d "$(dirname "${WS}")" ]; then
@@ -1117,10 +1138,12 @@ toboe を再起動しても、動いているセッションのプロキシは�
 1 回に動かすセッションは、1 つだけにします（ほかのセッションも止めておきます）。プロキシのログにはセッション ID が入らないので、時刻で突き合わせるためです。
 
 ```sh
-date --iso-8601=seconds          # 始めた時刻を控える（ログの --since に使う）
+# 始めた時刻を控える（ログの --since に使う）
+date --iso-8601=seconds
 toboe ctl profiles
 toboe ctl start claude verify-net --name verify-net
-ID=ses_xxxxxxxx                  # 上で出たセッション ID に書き換える
+# 上で出たセッション ID に書き換える
+ID=ses_xxxxxxxx
 toboe ctl screen "$ID"
 ```
 
@@ -1218,7 +1241,8 @@ if [ ! -f "${VSTATE}/prior.env" ]; then
 elif [ "${LIVE}" != 0 ]; then
   echo "終わっていないセッションがある（${LIVE}）。toboe ctl stop で止めてから、もう一度このブロックを実行する。何もしていない"
 else
-  st=""; ws=unknown; WS=""      # prior.env と eval で入る（記録が無ければ、消さない）
+  # prior.env と eval で入る（記録が無ければ、消さない）
+  st=""; ws=unknown; WS=""
   . "${VSTATE}/prior.env"
   cp -a "${VSTATE}/config.toml" "${HOME}/.config/toboe/config.toml"
   for a in claude gemini codex; do
@@ -1275,12 +1299,14 @@ fi
 戻したあとに、次を確かめます。
 
 - 最後の `systemctl --user show` の出力に、`verify-net.env` も、トークンの値も無いこと
+- **「--check-config が失敗した」か「再起動が失敗した」の文が出ていたら、トークンは、まだ動いている toboe のプロセスの環境にあります**（`systemctl --user show` が見ているのは unit の設定で、プロセスの環境ではありません）。原因を直して `toboe.service` を再起動できるまで、確認を終えたことにしません
+- シェルの履歴（`~/.bash_history`・`~/.zsh_history` など）に、トークンを打った行が無いこと。あれば、その行を消し、トークンを取り消します
 - `*.verify-result-<日時>` には、確認中にログインした認証情報が入ります。続けて使わないなら、エージェントの側でログアウト（またはトークンの取り消し）をしてから消します
 - git の push に使ったトークンは、取り消します。テスト用のリポジトリとブランチも、要らなければ消します
 
 - [ ] 退避した（`VSTATE` に `config.toml`、エージェントのディレクトリ、2 つの unit の drop-in、ワークスペースの有無）
 - [ ] 結果の表を埋め、#43・#58・#22 に書いた
 - [ ] 確認のセッションを、すべて止めた
-- [ ] 戻した（設定、エージェントのディレクトリ、drop-in）。`verify-net.env` を消し、unit の設定にトークンが残っていないことを `systemctl --user show` で確かめた
+- [ ] 戻した（設定、エージェントのディレクトリ、drop-in）。`verify-net.env` を消し、unit の設定にトークンが残っていないことを `systemctl --user show` で確かめた。toboe の再起動が通った
 - [ ] トークンを取り消した。作業用のワークスペースを片付けた
 - 確認した日時と、toboe のコミット:
