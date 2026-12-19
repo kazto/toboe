@@ -22,11 +22,12 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::events::EventHub;
 use crate::inquiries::{ANSWER_GRACE, InquiryRec, InquiryStatus, InquiryView, KEEP_CLOSED};
+use crate::runtime::net_session::NetSession;
 use crate::runtime::{
     Key, Runtime, RuntimeAgent, RuntimeError, RuntimeHandle, SessionId, Status, StopMode,
     StopOutcome,
 };
-use crate::store::{Store, StoredSession, StoredState};
+use crate::store::{Store, StoreError, StoredSession, StoredState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Local {
@@ -91,6 +92,8 @@ pub struct Sessions {
     inquiries: Mutex<HashMap<SessionId, Vec<InquiryRec>>>,
     /// セッションごとの、問い合わせの検出と回答を直列にするロック。
     locks: Mutex<HashMap<SessionId, Arc<tokio::sync::Mutex<()>>>>,
+    /// セッションごとのネットワークのプロキシ（#43）。セッションが終わったら、捨てる（プロキシを止め、ソケットを消す）。
+    nets: Mutex<HashMap<SessionId, NetSession>>,
 }
 
 /// `answer` の失敗。
@@ -155,6 +158,7 @@ impl Sessions {
             hub: Arc::new(EventHub::new(1000)),
             inquiries: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
+            nets: Mutex::new(HashMap::new()),
         }
     }
 
@@ -210,6 +214,7 @@ impl Sessions {
             hub: Arc::new(EventHub::new(1000)),
             inquiries: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
+            nets: Mutex::new(HashMap::new()),
         })
     }
 
@@ -237,6 +242,7 @@ impl Sessions {
                 // 問い合わせ、ロック、イベントのバッファ（閉じた印）も、忘れる
                 self.inquiries.lock().expect("not poisoned").remove(&sid);
                 self.locks.lock().expect("not poisoned").remove(&sid);
+                self.end_net(&sid);
                 self.hub.forget(&sid);
             }
         }
@@ -362,6 +368,70 @@ impl Sessions {
         })
     }
 
+    /// セッションのプロキシを預ける（セッションが終わるまで、動かし続ける）。
+    ///
+    /// ディレクトリ名を記録できなければ、預けずに失敗する（プロキシは捨てられ、ディレクトリも消える）。
+    /// 記録のないまま動かすと、次の toboe の起動で、そのディレクトリが消され、外へ出られなくなるため。
+    /// 呼んだ側は、`release` して起動をやめる。
+    pub fn attach_net(&self, id: &SessionId, net: NetSession) -> Result<(), StoreError> {
+        // toboe を再起動したあと、同じディレクトリでプロキシを作り直せるよう、名前を記録する
+        if let Some(store) = &self.store
+            && let Err(e) = store.set_net_dir(id.as_str(), &net.name())
+        {
+            tracing::error!(session = %id, error = %e, "cannot record the network proxy directory");
+            return Err(e);
+        }
+        self.nets
+            .lock()
+            .expect("not poisoned")
+            .insert(id.clone(), net);
+        Ok(())
+    }
+
+    /// 起動のとき：前の実行のプロキシのディレクトリを片付け、生きているセッションのプロキシを、同じディレクトリで作り直す
+    /// （サンドボックスは、ディレクトリの inode を bind しているので、ディレクトリは消さない）。
+    /// 対応するセッションがないディレクトリだけを消す。作り直せなかった数は、警告に出す。tokio のランタイムの中で呼ぶ。
+    pub fn restore_nets(&self, base: &std::path::Path) -> (usize, usize) {
+        let live = match &self.store {
+            Some(s) => s.live_net_dirs().unwrap_or_else(|e| {
+                tracing::error!(error = %e, "cannot read the network proxy directories");
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
+        let keep: std::collections::HashSet<String> = live.iter().map(|(_, n)| n.clone()).collect();
+        let removed = crate::runtime::net_session::remove_stale(base, &keep);
+        let mut resumed = 0;
+        for (id, name) in live {
+            let Some(sid) = SessionId::parse(&id) else {
+                continue;
+            };
+            match NetSession::resume(
+                base,
+                &name,
+                crate::runtime::net_proxy::ProxyConfig::default(),
+            ) {
+                Ok(net) => {
+                    self.nets.lock().expect("not poisoned").insert(sid, net);
+                    resumed += 1;
+                }
+                Err(e) => tracing::warn!(
+                    session = %id,
+                    error = %e,
+                    "cannot resume the network proxy of a session; it has no network"
+                ),
+            }
+        }
+        (resumed, removed)
+    }
+
+    /// セッションのプロキシを止めて、ソケットを消す。
+    fn end_net(&self, id: &SessionId) {
+        // `Drop` が、ファイルを消す。ロックの外で
+        let net = self.nets.lock().expect("not poisoned").remove(id);
+        drop(net);
+    }
+
     /// 起動に成功した。
     pub fn activate(&self, id: &SessionId) {
         if let Some(r) = self.inner.lock().expect("not poisoned").get_mut(id) {
@@ -373,6 +443,7 @@ impl Sessions {
     /// 起動に失敗した。枠を返す。
     pub fn release(&self, id: &SessionId) {
         self.inner.lock().expect("not poisoned").remove(id);
+        self.end_net(id);
         if let Some(store) = &self.store
             && let Err(e) = store.delete(id.as_str())
         {
@@ -451,6 +522,7 @@ impl Sessions {
                 self.close_open_inquiries(id);
                 self.inquiries.lock().expect("not poisoned").remove(id);
                 self.locks.lock().expect("not poisoned").remove(id);
+                self.end_net(id);
                 self.hub.announce_status(id, Status::Exited.as_str(), false);
             } else {
                 self.hub
@@ -736,6 +808,10 @@ impl Sessions {
             self.inquiries.lock().expect("not poisoned").remove(id);
             self.locks.lock().expect("not poisoned").remove(id);
         }
+        // 終わったセッション、見失ったセッション（pane がない）に、プロキシは要らない
+        if v.status == Status::Exited.as_str() || v.status == Status::Lost.as_str() {
+            self.end_net(id);
+        }
         self.hub
             .announce_status(id, v.status, v.stop_error.is_some());
         v
@@ -818,5 +894,16 @@ fn view(id: &SessionId, rec: &mut Record, agents: &[RuntimeAgent]) -> SessionVie
         created_by: rec.created_by.clone(),
         stop_error: (rec.local == Local::Stopping && rec.stop_failed)
             .then_some("could not confirm that the session ended"),
+    }
+}
+
+impl Drop for Sessions {
+    /// toboe の終了：生きているセッションのプロキシのディレクトリは、残す（次の起動で、同じディレクトリに作り直す）。
+    fn drop(&mut self) {
+        if let Ok(mut nets) = self.nets.lock() {
+            for net in nets.values_mut() {
+                net.persist();
+            }
+        }
     }
 }

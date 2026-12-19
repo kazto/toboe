@@ -17,6 +17,8 @@ Restart=on-failure
 RestartSec=2
 # toboe を再起動しても、ホストとアダプタは動き続ける（toboe.service からは、依存しない）
 KillMode=control-group
+# セッションごとのプロキシが開く fd（1 セッション最大 約 257、docs/deployment.md）に足りるように
+LimitNOFILE=65536
 
 # 入れ子の bwrap と両立する制限（RestrictSUIDSGID=yes は bwrap と衝突するため使わない）
 NoNewPrivileges=yes

@@ -218,6 +218,20 @@ fn tls_key_path() -> &'static std::path::Path {
     })
 }
 
+/// セッションの状態を置くディレクトリ（鍵のディレクトリとは別。自動で隠すものが、重ならないように）。
+fn state_dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("apistate")
+            .tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+            .unwrap();
+        let p = std::fs::canonicalize(dir.path()).unwrap();
+        std::mem::forget(dir);
+        p
+    })
+}
+
 fn config(extra: &str, claude_extra: &str) -> Config {
     let ws = std::env::temp_dir();
     Config::parse(&format!(
@@ -230,7 +244,7 @@ client_ca = "/etc/toboe/ca.crt"
 [[clients]]
 name = "phone"
 spki_sha256 = "00000000000000000000000000000000000000000000000000000000000000aa"
-{sandbox}[runtime.herdr]
+{sandbox}{sessions}[runtime.herdr]
 socket = "/run/toboe-herdr/herdr.sock"
 [profiles.claude]
 agent = "claude"
@@ -246,6 +260,15 @@ workspace_roots = ["{}"]
         claude_extra = claude_extra,
         tls_key = tls_key_path().display(),
         // 既定は、空の [sandbox]（実際のホームを覆う）。テストが、自分の [sandbox] を足したときは、それを使う
+        sessions = if extra.contains("[sessions]") {
+            String::new()
+        } else {
+            // セッションごとのプロキシのソケットは、ここの下に作る（本物の状態のディレクトリを、使わない）
+            format!(
+                "[sessions]\ndb_path = \"{}\"\n",
+                state_dir().join("toboe.db").display()
+            )
+        },
         sandbox = if extra.contains("[sandbox]") {
             ""
         } else {
@@ -266,6 +289,10 @@ struct App {
     perms: Option<toboe::auth::Permissions>,
     sessions: Option<Arc<Sessions>>,
     _dir: Arc<tempfile::TempDir>,
+    /// テストごとの状態のディレクトリ（DB と、プロキシのソケット）。`/tmp` は、サンドボックスで隠れるので、`target/` の下
+    _state: Arc<tempfile::TempDir>,
+    /// 起動の前の検査（`server::preflight`）を飛ばす。本物なら起動を拒む設定で、セッションの起動の失敗を確かめるテスト用。
+    skip_preflight: bool,
 }
 
 fn app(extra: &str) -> App {
@@ -273,13 +300,27 @@ fn app(extra: &str) -> App {
 }
 
 fn app_with(extra: &str, claude_extra: &str) -> App {
+    app_full(extra, claude_extra, false)
+}
+
+fn app_full(extra: &str, claude_extra: &str, skip_preflight: bool) -> App {
     let dir = Arc::new(tempfile::tempdir().unwrap());
     let root = std::fs::canonicalize(dir.path()).unwrap();
     std::fs::create_dir_all(root.join("proj")).unwrap();
+    let state = Arc::new(
+        tempfile::Builder::new()
+            .prefix("apistate")
+            .tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+            .unwrap(),
+    );
     let a = App {
         app: Router::new(),
         fake: Arc::new(Fake::default()),
-        db: root.join("toboe.db"),
+        db: std::fs::canonicalize(state.path())
+            .unwrap()
+            .join("toboe.db"),
+        _state: state,
+        skip_preflight,
         root,
         extra: (extra.into(), claude_extra.into()),
         audit: None,
@@ -291,18 +332,31 @@ fn app_with(extra: &str, claude_extra: &str) -> App {
 }
 
 impl App {
-    /// toboe を（再）起動する：同じ実行基盤と同じデータベースで、登録簿を作り直す。
-    fn boot(self) -> App {
+    /// 設定。DB は、テストが `[sessions]` を書いていなければ、テストごとの場所にする。
+    fn cfg(&self) -> Config {
         let mut cfg = config(&self.extra.0, &self.extra.1);
         for p in cfg.profiles.values_mut() {
             p.workspace_roots = vec![self.root.clone()];
         }
-        let store = Arc::new(toboe::store::Store::open(&self.db).unwrap());
-        let sessions = Arc::new(
-            Sessions::with_store(self.fake.clone(), cfg.limits.max_sessions as usize, store)
-                .unwrap()
-                .with_event_buffer(cfg.limits.event_buffer as usize),
-        );
+        if !self.extra.0.contains("[sessions]") {
+            cfg.sessions.db_path = self.db.clone();
+        }
+        cfg
+    }
+
+    /// toboe を（再）起動する：同じ実行基盤と同じデータベースで、登録簿を作り直す。
+    /// 起動の手順は、`server::run` と同じ関数（`preflight`・`open_sessions`）を使う：
+    /// 前の実行のプロキシを片付け、生きているセッションのプロキシを作り直す。
+    fn boot(mut self) -> App {
+        // 前の実行は、先に終わっている（本物の再起動と同じ順序。前の登録簿を捨てると、ソケットが消える）
+        self.app = Router::new();
+        self.sessions = None;
+        let cfg = self.cfg();
+        self.db = cfg.sessions.db_path.clone();
+        if !self.skip_preflight {
+            toboe::server::preflight(&cfg).unwrap();
+        }
+        let sessions = toboe::server::open_sessions(&cfg, self.fake.clone()).unwrap();
         let who = self.who();
         let mut state = AppState::new(Arc::new(cfg), sessions);
         if let Some((dir, payloads)) = &self.audit {
@@ -337,17 +391,11 @@ impl App {
     }
 
     /// `boot` に、モニタを足したもの。
-    fn restart_with_monitor(self) -> App {
-        let mut cfg = config(&self.extra.0, &self.extra.1);
-        for p in cfg.profiles.values_mut() {
-            p.workspace_roots = vec![self.root.clone()];
-        }
-        let store = Arc::new(toboe::store::Store::open(&self.db).unwrap());
-        let sessions = Arc::new(
-            Sessions::with_store(self.fake.clone(), cfg.limits.max_sessions as usize, store)
-                .unwrap()
-                .with_event_buffer(cfg.limits.event_buffer as usize),
-        );
+    fn restart_with_monitor(mut self) -> App {
+        self.app = Router::new();
+        self.sessions = None;
+        let cfg = self.cfg();
+        let sessions = toboe::server::open_sessions(&cfg, self.fake.clone()).unwrap();
         sessions.spawn_monitor(Duration::from_millis(30));
         let who = self.who();
         let app = router(AppState::new(Arc::new(cfg), sessions)).layer(axum::Extension(who));
@@ -2901,9 +2949,43 @@ async fn a_sandbox_wraps_the_agent_unless_the_profile_opts_out() {
     a.create().await;
     let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
     assert_eq!(spec.agent, "bwrap");
-    let i = spec.args.iter().position(|x| x == "--").unwrap();
-    assert_eq!(spec.args[i + 1], "claude");
+    assert_eq!(inner_command(&spec).0, "claude");
     assert!(spec.args.windows(2).any(|w| w == ["--tmpfs", "/usr"]));
+    // ネットワークは、常に、分ける。外へは、セッションのプロキシ（Unix ソケット）と中継だけ
+    assert!(spec.args.iter().any(|x| x == "--unshare-net"));
+    assert!(
+        spec.args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[2] == "/tmp/.toboe-net"),
+        "{:?}",
+        spec.args
+    );
+    let proxy = "http://127.0.0.1:3128";
+    for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        assert!(
+            spec.args.windows(3).any(|w| w == ["--setenv", k, proxy]),
+            "{k}"
+        );
+    }
+    for k in ["NO_PROXY", "no_proxy"] {
+        assert!(
+            spec.args
+                .windows(3)
+                .any(|w| w == ["--setenv", k, "localhost,127.0.0.1,::1"]),
+            "{k}"
+        );
+    }
+    let i = spec.args.iter().position(|x| x == "--").unwrap();
+    assert_eq!(
+        spec.args[i + 3..i + 8],
+        [
+            "--listen",
+            "127.0.0.1:3128",
+            "--socket",
+            "/tmp/.toboe-net/proxy.sock",
+            "--"
+        ]
+    );
     // ワークスペースは、判定ずみのパスを bind mount する
     let ws = spec.cwd.to_string_lossy().into_owned();
     assert!(
@@ -2927,9 +3009,12 @@ async fn a_sandbox_wraps_the_agent_unless_the_profile_opts_out() {
 }
 
 /// 包んだ起動の、エージェントと引数（`bwrap ... -- <agent> <args>` の、`--` のあと）。
+/// `bwrap ... -- <toboe> net-bridge ... -- <agent> <args>` の、agent と引数。
 fn inner_command(spec: &AgentSpec) -> (String, Vec<String>) {
     let i = spec.args.iter().position(|x| x == "--").unwrap();
-    (spec.args[i + 1].clone(), spec.args[i + 2..].to_vec())
+    assert_eq!(spec.args[i + 2], "net-bridge", "{:?}", spec.args);
+    let j = i + 1 + spec.args[i + 1..].iter().position(|x| x == "--").unwrap();
+    (spec.args[j + 1].clone(), spec.args[j + 2..].to_vec())
 }
 
 #[tokio::test]
@@ -2943,7 +3028,9 @@ async fn a_sandbox_that_cannot_hide_a_path_does_not_start_the_agent() {
     std::os::unix::fs::symlink(&b, &a).unwrap();
     std::os::unix::fs::symlink(&a, &b).unwrap();
     let sb = format!("\n[sandbox]\nhide = [\"{}\"]\n", a.display());
-    let app = app_with(&sb, "");
+    // 起動の前の検査でも止まる（下で確かめる）。ここでは、起動のあとに解決できなくなった場合を見る
+    let app = app_full(&sb, "", true);
+    assert!(toboe::server::preflight(&app.cfg()).is_err());
     let (st, v) = app
         .send(
             "POST",
@@ -3044,4 +3131,195 @@ env_pass = ["CARGO_PKG_VERSION"]
         Some("/data/g")
     );
     assert_eq!(spec.env.get("CARGO_PKG_VERSION"), Some(&secret));
+}
+
+// ---- セッションごとのプロキシ（#43） ----
+
+/// このテスト専用の状態のディレクトリ（セッションごとのプロキシは、この下の `net` に作られる）。
+fn own_state() -> (tempfile::TempDir, std::path::PathBuf, String) {
+    let dir = tempfile::Builder::new()
+        .prefix("apinet")
+        .tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/target"))
+        .unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let extra = format!(
+        "\n[sessions]\ndb_path = \"{}\"\n",
+        root.join("toboe.db").display()
+    );
+    (dir, root.join("net"), extra)
+}
+
+fn entries(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0)
+}
+
+#[tokio::test]
+async fn the_session_proxy_lives_with_the_session_and_goes_with_it() {
+    let (_keep, net, extra) = own_state();
+    let a = app_with(&extra, "");
+    *a.fake.graceful_works.lock().unwrap() = true;
+    let id = a.create().await;
+    let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
+    // サンドボックスへ bind されるのは、このセッションのディレクトリ（ソケットは、0600）
+    let i = spec
+        .args
+        .iter()
+        .position(|x| x == "/tmp/.toboe-net")
+        .unwrap();
+    let dir = std::path::PathBuf::from(&spec.args[i - 1]);
+    assert_eq!(dir.parent(), Some(net.as_path()));
+    assert!(dir.join("proxy.sock").exists());
+    assert!(
+        tokio::net::UnixStream::connect(dir.join("proxy.sock"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(entries(&net), 1);
+    // 別のセッションは、別のディレクトリ
+    let _other = a.create().await;
+    assert_eq!(entries(&net), 2);
+    // 終わったら、プロキシを止めて、ソケットを消す
+    let (s, v) = a.send("DELETE", &format!("/v1/sessions/{id}"), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    wait_status(&a, &id, "exited").await;
+    assert!(!dir.exists(), "the session directory is removed");
+    assert_eq!(entries(&net), 1, "the other session keeps its proxy");
+}
+
+#[tokio::test]
+async fn a_failed_start_leaves_no_proxy_behind() {
+    let (_keep, net, extra) = own_state();
+    let a = app_with(&extra, "");
+    *a.fake.fail_start.lock().unwrap() = true;
+    let (s, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!((s, code(&v)), (StatusCode::BAD_GATEWAY, "start_failed"));
+    assert_eq!(entries(&net), 0);
+}
+
+#[tokio::test]
+async fn a_session_that_cannot_get_its_proxy_does_not_start() {
+    let (_keep, net, extra) = own_state();
+    // プロキシの置き場所が、ディレクトリではない
+    std::fs::write(&net, "").unwrap();
+    let a = app_with(&extra, "");
+    let (s, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!((s, code(&v)), (StatusCode::BAD_GATEWAY, "start_failed"));
+    assert!(a.fake.specs.lock().unwrap().is_empty());
+    assert!(
+        !v.to_string().contains("apinet"),
+        "no path in the error: {v}"
+    );
+}
+
+#[tokio::test]
+async fn the_session_proxy_goes_when_the_agent_exits_on_its_own() {
+    let (_keep, net, extra) = own_state();
+    let a = app_with(&extra, "");
+    let id = a.create().await;
+    assert_eq!(entries(&net), 1);
+    // エージェントが、自分で終わった（停止の要求なしに）。状態を更新したところで、プロキシを片付ける
+    a.fake.set(&id, Status::Exited);
+    assert_eq!(status_of(&a, &id).await["status"], "exited");
+    assert_eq!(entries(&net), 0);
+}
+
+#[tokio::test]
+async fn a_restart_of_toboe_keeps_the_proxy_directory_of_a_live_session() {
+    let (_keep, net, extra) = own_state();
+    let a = app_with(&extra, "");
+    let live = a.create().await;
+    let gone = a.create().await;
+    let spec = a.fake.specs.lock().unwrap().clone();
+    let dir_of = |s: &AgentSpec| {
+        let i = s.args.iter().position(|x| x == "/tmp/.toboe-net").unwrap();
+        std::path::PathBuf::from(&s.args[i - 1])
+    };
+    let (live_dir, gone_dir) = (dir_of(&spec[0]), dir_of(&spec[1]));
+    let inode =
+        |p: &std::path::Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap());
+    let before = inode(&live_dir);
+    // 前の実行の残り（対応するセッションがない）
+    let orphan = net.join("ses_orphan");
+    std::fs::create_dir_all(&orphan).unwrap();
+    // 2 つ目は、toboe が止まっている間に終わった（DB では、まだ終わっていない）
+    a.fake.set(&gone, Status::Exited);
+    let a = a.restart();
+    // 生きているセッションは、同じディレクトリ（同じ inode）で、ソケットを作り直す
+    assert_eq!(inode(&live_dir), before);
+    assert!(
+        tokio::net::UnixStream::connect(live_dir.join("proxy.sock"))
+            .await
+            .is_ok()
+    );
+    assert!(!orphan.exists(), "a directory without a session is removed");
+    // 終わっていたセッションは、最初の問い合わせで片付く
+    assert_eq!(status_of(&a, &gone).await["status"], "exited");
+    assert!(!gone_dir.exists());
+    assert!(live_dir.exists());
+    // セッションが終われば、復元したプロキシも片付く
+    a.fake.set(&live, Status::Exited);
+    assert_eq!(status_of(&a, &live).await["status"], "exited");
+    assert!(!live_dir.exists());
+}
+
+/// プロキシのディレクトリ名を記録できなければ、セッションを起動しない（fail-closed）。
+/// 記録のないまま動かすと、次の toboe の起動で、そのディレクトリが消され、外へ出られなくなる。
+#[tokio::test]
+async fn a_session_whose_proxy_directory_cannot_be_recorded_is_not_started() {
+    let (_keep, net, extra) = own_state();
+    let a = app_with(&extra, "");
+    // 記録（net_dir の UPDATE）だけを失敗させる
+    rusqlite::Connection::open(&a.db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_net_dir BEFORE UPDATE OF net_dir ON sessions
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+    let (st, v) = a
+        .send(
+            "POST",
+            "/v1/sessions",
+            Some(r#"{"profile":"claude","workspace":"proj"}"#),
+        )
+        .await;
+    assert_eq!(
+        (st, code(&v)),
+        (StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable"),
+        "{v}"
+    );
+    assert!(
+        a.fake.specs.lock().unwrap().is_empty(),
+        "nothing was started"
+    );
+    assert_eq!(entries(&net), 0, "the proxy directory is removed");
+    let (_, list) = a.send("GET", "/v1/sessions", None).await;
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 0, "{list}");
+}
+
+/// プロキシのソケットのパスが Unix ソケットの上限を超える置き場所なら、起動の前の検査で止める。
+#[test]
+fn a_state_directory_too_deep_for_the_proxy_sockets_refuses_to_start() {
+    let deep = format!("/{}", "d".repeat(80));
+    let extra = format!("\n[sessions]\ndb_path = \"{deep}/toboe.db\"\n");
+    let e = toboe::server::preflight(&config(&extra, ""))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("over the limit of 107 bytes"), "{e}");
+    assert!(e.contains("[sessions].db_path"), "{e}");
+    // 既定の置き場所くらいの長さなら、通る
+    let extra = "\n[sessions]\ndb_path = \"/home/someone/.local/state/toboe/toboe.db\"\n";
+    toboe::server::preflight(&config(extra, "")).unwrap();
 }

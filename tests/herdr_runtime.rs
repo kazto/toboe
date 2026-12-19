@@ -482,8 +482,13 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
     };
     let none = BTreeMap::new();
     let pass = vec!["PASSME".to_string()];
+    std::fs::create_dir_all(p.join("net")).unwrap();
     let ctx = toboe::runtime::sandbox::Ctx {
         auto: Default::default(),
+        net: toboe::runtime::sandbox::NetAttach {
+            dir: p.join("net"),
+            exe: std::path::PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
+        },
         runtime_dir: p.join("no-runtime"),
         home: p.join("home"),
         server_env: vec![

@@ -80,6 +80,8 @@ async fn fx() -> Option<Fx> {
             dirs: vec![("acp host socket directory", run)],
             files: vec![],
         },
+        net_base: dir.path().join("net"),
+        net_exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
     });
     let listener = bind(&socket, 0o660).unwrap();
     let task = tokio::spawn(host.serve(listener, std::future::pending()));
@@ -699,6 +701,8 @@ async fn the_adapter_runs_inside_bwrap_and_sees_only_its_workspace() {
             ],
             files: vec![("config file", config.clone())],
         },
+        net_base: dir.path().join("net"),
+        net_exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
     });
     let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
     // `sh` は ACP を話さないので、起動そのものは失敗する。見たいのは、スクリプトの結果だけ
@@ -797,6 +801,8 @@ async fn an_adapter_that_cannot_be_hidden_for_is_not_started() {
             dirs: vec![("state", base.clone())],
             files: vec![],
         },
+        net_base: dir.path().join("net"),
+        net_exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
     });
     let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
     let spec = AgentSpec {
@@ -812,6 +818,8 @@ async fn an_adapter_that_cannot_be_hidden_for_is_not_started() {
     assert!(matches!(e, RuntimeError::StartFailed(_)), "{e:?}");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!ws.join("ran").exists());
+    // サンドボックスを組めなかった起動は、プロキシを残さない（止めて、ソケットのディレクトリを消す）
+    assert_eq!(entries(&dir.path().join("net")), 0);
     task.abort();
 }
 
@@ -830,6 +838,8 @@ async fn the_host_refuses_environment_variables_that_bwrap_must_not_get() {
         allow: vec![PathBuf::from("/bin/sh")],
         sandbox: sandbox_for(&ws),
         auto: AutoHidden::default(),
+        net_base: dir.path().join("net"),
+        net_exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
     });
     let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
     for (k, v) in [
@@ -981,6 +991,8 @@ async fn an_environment_value_never_appears_in_the_bwrap_command_line() {
         allow: vec![PathBuf::from("/bin/sh")],
         sandbox: sandbox_for(&ws),
         auto: AutoHidden::default(),
+        net_base: dir.path().join("net"),
+        net_exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
     });
     let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
     let secret = "tok-0123456789-secret";
@@ -1118,6 +1130,8 @@ async fn desc_fx() -> Option<DescFx> {
             dirs: vec![("acp host socket directory", run)],
             files: vec![],
         },
+        net_base: base.join("net"),
+        net_exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
     });
     let listener = bind(&socket, 0o600).unwrap();
     let (stop, rx) = tokio::sync::oneshot::channel();
@@ -1153,7 +1167,7 @@ impl DescFx {
     }
 }
 
-async fn assert_descendants_stopped(ws: &Path) {
+async fn assert_descendants_running(ws: &Path) {
     wait_file(&ws.join("alive-bg")).await;
     wait_file(&ws.join("alive-setsid")).await;
     assert!(heartbeat_moving(&ws.join("alive-bg")));
@@ -1178,7 +1192,7 @@ async fn stopping_a_session_kills_adapter_descendants() {
     let rt = f.rt_like();
     let id = SessionId::generate();
     rt.start(&f.spec(&id, false)).await.unwrap();
-    assert_descendants_stopped(&f.ws).await;
+    assert_descendants_running(&f.ws).await;
     let out = rt
         .stop(
             &handle(&id),
@@ -1195,7 +1209,7 @@ async fn stopping_a_session_kills_adapter_descendants() {
     // 前の心拍ファイルが残っている。一度消して、新しい子孫を待つ
     let _ = std::fs::remove_file(f.ws.join("alive-bg"));
     let _ = std::fs::remove_file(f.ws.join("alive-setsid"));
-    assert_descendants_stopped(&f.ws).await;
+    assert_descendants_running(&f.ws).await;
     let out = rt
         .stop(&handle(&id), &StopMode::Force, Duration::from_secs(5))
         .await
@@ -1217,7 +1231,7 @@ async fn stopping_the_host_kills_adapter_descendants() {
     let rt = f.rt_like();
     let id = SessionId::generate();
     rt.start(&f.spec(&id, true)).await.unwrap();
-    assert_descendants_stopped(&f.ws).await;
+    assert_descendants_running(&f.ws).await;
     let _ = f.stop.take().unwrap().send(());
     (&mut f.task).await.unwrap();
     assert_descendants_gone(&f.ws);
@@ -1291,9 +1305,101 @@ async fn killing_the_host_process_kills_adapter_descendants() {
     })
     .await
     .unwrap();
-    assert_descendants_stopped(&ws).await;
+    assert_descendants_running(&ws).await;
     host.kill().unwrap();
     let _ = host.wait();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_descendants_gone(&ws);
+}
+
+// ---- セッションごとのプロキシの寿命（#43）：host が持つ ----
+
+fn entries(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0)
+}
+
+async fn until_no_proxy(dir: &Path) {
+    for _ in 0..100 {
+        if entries(dir) == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the proxy directory was not removed");
+}
+
+#[tokio::test]
+async fn the_hosts_proxy_lives_with_the_session_and_goes_when_it_stops() {
+    let Some(f) = fx().await else { return };
+    let net = f.dir.path().join("net");
+    let rt = f.rt();
+    let id = SessionId::generate();
+    rt.start(&f.spec(&id, &[])).await.unwrap();
+    // 動いている間：セッションごとに 1 つ。ソケットにつながる
+    assert_eq!(entries(&net), 1);
+    let session_dir = std::fs::read_dir(&net)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(
+        tokio::net::UnixStream::connect(session_dir.join("proxy.sock"))
+            .await
+            .is_ok()
+    );
+    let out = rt
+        .stop(
+            &handle(&id),
+            &StopMode::Graceful { keys: vec![] },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out, StopOutcome::Gone);
+    until_no_proxy(&net).await;
+    assert!(
+        tokio::net::UnixStream::connect(session_dir.join("proxy.sock"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn the_hosts_proxy_goes_when_the_adapter_exits_by_itself() {
+    let Some(f) = fx().await else { return };
+    let net = f.dir.path().join("net");
+    let rt = f.rt();
+    let id = SessionId::generate();
+    rt.start(&f.spec(&id, &[])).await.unwrap();
+    assert_eq!(entries(&net), 1);
+    rt.prompt(&handle(&id), "exit").await.unwrap();
+    until_no_proxy(&net).await;
+}
+
+#[tokio::test]
+async fn a_second_start_with_the_same_id_leaves_no_extra_proxy() {
+    let Some(f) = fx().await else { return };
+    let net = f.dir.path().join("net");
+    let rt = f.rt();
+    let id = SessionId::generate();
+    rt.start(&f.spec(&id, &[])).await.unwrap();
+    assert!(rt.start(&f.spec(&id, &[])).await.is_err());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // 失敗した 2 つ目のプロキシは、消える。1 つ目は、残る
+    assert_eq!(entries(&net), 1);
+}
+
+#[tokio::test]
+async fn the_hosts_proxy_goes_when_the_session_is_killed() {
+    let Some(f) = fx().await else { return };
+    let net = f.dir.path().join("net");
+    let rt = f.rt();
+    let id = SessionId::generate();
+    rt.start(&f.spec(&id, &["stubborn"])).await.unwrap();
+    assert_eq!(entries(&net), 1);
+    let _ = rt
+        .stop(&handle(&id), &StopMode::Force, Duration::from_secs(5))
+        .await;
+    until_no_proxy(&net).await;
 }

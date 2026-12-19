@@ -702,6 +702,44 @@ async fn toboe_refuses_to_start_where_bwrap_does_not_work() {
     );
 }
 
+/// `--check-config` も、起動の前の検査（`server::preflight`）を行う。プロキシのソケットのパスが長すぎる置き場所なら、失敗する。
+#[test]
+fn check_config_refuses_a_state_directory_too_deep_for_the_proxy_sockets() {
+    if toboe::runtime::sandbox::self_test().is_err() {
+        eprintln!("skipped: bwrap does not work here");
+        return;
+    }
+    let pki = pki();
+    let laptop = device(&pki.client_ca, "laptop");
+    let config = config_text(
+        pki.dir.path(),
+        free_port(),
+        "127.0.0.1",
+        &[("laptop", &laptop.cert)],
+        "",
+    );
+    let d = pki.dir.path().display().to_string();
+    let deep = pki.dir.path().join("d".repeat(80));
+    std::fs::create_dir(&deep).unwrap();
+    std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = config.replace(
+        &format!("db_path = \"{d}/toboe.db\""),
+        &format!("db_path = \"{}/toboe.db\"", deep.display()),
+    );
+    let path = write(pki.dir.path(), "config.toml", &config);
+    let out = Command::new(env!("CARGO_BIN_EXE_toboe"))
+        .args(["--config", path.to_str().unwrap(), "--check-config"])
+        .env_remove("TOBOE_PERMS_STRICT")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("over the limit of 107 bytes") && err.contains("[sessions].db_path"),
+        "{err}"
+    );
+}
+
 /// `toboe acp-host` は、`--config` が要る。`[sandbox]` がなくても、`bwrap` が動かなくても、起動しない。
 #[test]
 fn acp_host_refuses_to_start_without_a_working_sandbox() {
