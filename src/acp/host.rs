@@ -78,7 +78,10 @@ struct St {
     pending: VecDeque<Pending>,
     /// 上限を超えて `cancelled` にした件数。
     dropped: u64,
-    /// `session/cancel` を送ったあと。あとから来た許可要求も `cancelled` で答える。
+    /// graceful な `stop` を始めたあと。あとから来た許可要求も、待ち行列に入れずに `cancelled` で答える。
+    /// `stop` は `session/cancel` を送るとすぐに標準入力を閉じるので、答えが届くのは、
+    /// 待ち行列を取り出してから標準入力を閉じるまでの狭いあいだに来た要求だけ。それでも残すのは、
+    /// そのあいだの要求を待ち行列に入れて、誰も答えない問い合わせ（`blocked`）として残さないため。
     cancelling: bool,
     working: bool,
     starting: bool,

@@ -573,15 +573,26 @@ async fn permission_requests_over_the_queue_limit_are_cancelled() {
 async fn a_graceful_stop_cancels_every_queued_permission_request() {
     let Some(f) = fx().await else { return };
     let rt = f.rt();
+    // 購読がつながる前に受け取り口を作る（つながったときの Resync から、取りこぼさない）
+    let mut events = rt.events();
     let id = SessionId::generate();
     rt.start(&f.spec(&id, &[])).await.unwrap();
     rt.prompt(&handle(&id), "perms 3 stop").await.unwrap();
-    until_status(&*rt, &id, Status::Blocked).await;
-    wait_log(&f, "ask:1002").await;
+    // ホストは、要求を待ち行列に入れるたびに blocked を通知する。3 回数えれば、3 件とも入っている
+    let mut blocked = 0;
+    while blocked < 3 {
+        match tokio::time::timeout(Duration::from_secs(5), events.next()).await {
+            Ok(Some(RuntimeEvent::Status {
+                session_id,
+                status: Status::Blocked,
+                ..
+            })) if session_id == id => blocked += 1,
+            Ok(Some(_)) => {}
+            other => panic!("only {blocked} blocked events: {other:?}"),
+        }
+    }
     let first = until_screen(&*rt, &id, "Write perms 3 stop #1").await;
     assert!(first.options.iter().any(|o| o.id == "allow"));
-    // 最後の要求が、ホストの待ち行列に入るまで待つ
-    tokio::time::sleep(Duration::from_millis(200)).await;
 
     let out = rt
         .stop(
