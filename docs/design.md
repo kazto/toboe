@@ -437,16 +437,17 @@ ACP（Agent Client Protocol）は、エディタとコーディングエージ�
 - 起動してよい実行ファイルは、`--allow`（絶対パス）で列挙したものだけ。それ以外は、toboe の設定が誤っていても起動しない（`not_allowed`）
 - ソケットは `0600`（`--mode` の既定値も `0600` に改め、group / others に権限を与える値は拒否）。デプロイでは `$XDG_RUNTIME_DIR/toboe-acp/acp.sock`（ディレクトリは `0700`）に作る（`docs/deployment.md`）
 - `start`：子を起動 → `initialize`（`protocolVersion: 1`） → `session/new`（`cwd` は絶対パス、`mcpServers: []`）。各 30 秒で諦め、失敗したら子を殺して何も残さない
-- 状態は、プロトコルから正確に決まる：`working`（`session/prompt` の応答待ち）、`blocked`（許可要求が保留中）、`idle`
+- 状態は、プロトコルから正確に決まる：`working`（`session/prompt` の応答待ち）、`blocked`（許可要求の待ち行列が空でない）、`idle`
 - `blocked` のあいだの `prompt` は、`409 agent_blocked`
 - 許可要求以外の、アダプタからのリクエスト（ファイル読み書き、端末など）は、`-32601` で断る。toboe は、`fs` と `terminal` の機能を宣言しない
-- 画面（`screen`）は、保留中の許可要求を文章にしたもの（JSON-RPC の ID、ツールの題名・種類・入力（2000 文字まで）、選択肢）。保留がなければ、出力の末尾（32 KiB まで。メモリにだけ持つ）
-- `stop`：`graceful` は、保留中の許可要求に `cancelled` で答え、`session/cancel` を送り、標準入力を閉じて、終了を待つ。待っても終わらなければ `still_present`（`force` で `kill`）
+- アダプタからの許可要求は、来た順に待ち行列へ入れる。問い合わせとして見せるのは、先頭の 1 つだけ。それに回答したら、次の要求が新しい問い合わせになる。待ち行列の上限は 16。超えた要求には、その要求だけ `cancelled` で答え、件数をログに出す
+- 画面（`screen`）は、待ち行列の先頭の許可要求を文章にしたもの（JSON-RPC の ID、ツールの題名・種類・入力（2000 文字まで）、選択肢）。待ち行列が空なら、出力の末尾（32 KiB まで。メモリにだけ持つ）
+- `stop`：`graceful` は、待ち行列のすべての許可要求に `cancelled` で答え、`session/cancel` を送り、標準入力を閉じて、終了を待つ。待っても終わらなければ `still_present`（`force` で `kill`）。ACP v1 の仕様では、`session/cancel` を送ったクライアントは、保留中の `session/request_permission` のすべてに `cancelled` で答える（MUST）。取り消しを始めたあとで届いた許可要求の扱いは、仕様に書かれていない。toboe は、待ち行列に入れずに `cancelled` で答えると決めた。ただし、`session/cancel` を送ったあとすぐに標準入力を閉じるので、そのあとにアダプタが送った許可要求には応答しない（アダプタは標準入力の EOF で終わる）。`$/cancel_request` は扱わない（仕様では、`$/` で始まる通知は受けた側が無視してよく（free to ignore）、すべてのクライアントやエージェントで実装できるとは限らない（might not be implementable）とされている）
 - アダプタは `bwrap` の中で動く。`--unshare-pid` はあるが、それだけでは、アダプタが終わっても内側の `bwrap` と子孫（別セッションにしたものも含む）が残る。host の起動には `--die-with-parent` を付ける。セッションの終了と host の終了（`SIGKILL` を含む）で、子孫も終わる
 
 **問い合わせと回答**:
 
-- 許可要求は、問い合わせになる。画面と同じ `screen` に加えて、`options`（`id`、`name`、`kind`）を持つ。`inquiry` イベントにも入る
+- 許可要求は、問い合わせになる。待ち行列の先頭だけを見せる。画面と同じ `screen` に加えて、`options`（`id`、`name`、`kind`）を持つ。`inquiry` イベントにも入る
 - 古さの検出は、画面のハッシュで行う。**JSON-RPC の ID が画面に入っているので、同じ内容の許可要求が続いても、別の問い合わせになる**。ホストは、回答のときにハッシュを照合する（`inquiry_stale`）
 - 回答は `{ "option_id": "..." }`（`keys` とは、どちらか 1 つ。両方・どちらもなければ `400`）。選択肢にない ID は `400 invalid_option`
 - **許可する `kind` は、プロファイルの `answer_kinds`（既定は `allow_once` と `reject_once`）**。それ以外は `403 option_not_allowed`。`allow_always` は権限を永続的に広げるため。検査は、問い合わせの状態を変える前に行う
@@ -458,7 +459,8 @@ ACP（Agent Client Protocol）は、エディタとコーディングエージ�
 **制限**:
 
 - ホストを再起動すると、セッションは失われる（`lost` ではなく、ホストの一覧から消える）。toboe の再起動では、失われない（テストあり）
-- 保留できる許可要求は、1 つだけ。出力はメモリだけで、ホストの再起動で消える
+- 許可要求の待ち行列は 16 まで。出力はメモリだけで、ホストの再起動で消える
+- `$/cancel_request` は未対応。アダプタが取り下げた要求も、問い合わせとして残る。仕様では、`$/cancel_request` を受けた側は、元の要求に応答する（結果か `-32800`。MUST）。toboe はこの通知を無視するので、人が回答するまで応答しない。回答は、その要求への JSON-RPC の応答としてアダプタに届く。アダプタが `-32800` の応答を待つ作りなら、そのあいだ止まる
 - `session/load`（会話の復元）、ファイル・端末の機能、複数セッションを持つアダプタは、未対応
 - **実際のアダプタ（gemini、claude、codex）では、確かめていない**。偽のアダプタ（`tests/fixtures/fake_acp_agent.py`）での検証のみ。認証情報が要るため
 
