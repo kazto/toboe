@@ -524,6 +524,16 @@ fn a_certificate_that_is_not_a_ca_cannot_issue() {
 /// パスワードの入力中に Ctrl-C で止めても、端末のエコーは戻っている（本物の端末で確かめる）。
 #[test]
 fn ctrl_c_at_the_password_prompt_restores_the_terminal_echo() {
+    at_the_password_prompt("plain");
+}
+
+/// 呼び出し元が無視しているシグナル（`nohup` の SIGHUP）は、入力中も無視されたまま。
+#[test]
+fn an_ignored_sighup_stays_ignored_at_the_password_prompt() {
+    at_the_password_prompt("ignore-hup");
+}
+
+fn at_the_password_prompt(mode: &str) {
     if std::process::Command::new("python3")
         .arg("--version")
         .output()
@@ -536,8 +546,11 @@ fn ctrl_c_at_the_password_prompt_restores_the_terminal_echo() {
     issue_phone(&e);
     let script = r#"
 import os, select, signal, sys, termios, time
-bin, cert, key, p12 = sys.argv[1:5]
+bin, cert, key, p12, mode = sys.argv[1:6]
 master, slave = os.openpty()
+if mode == "ignore-hup":
+    # 無視の設定は、exec の先にも引き継がれる
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
 pid = os.fork()
 if pid == 0:
     os.close(master)
@@ -556,6 +569,11 @@ while termios.tcgetattr(slave)[3] & termios.ECHO:
     if time.time() > deadline:
         print("echo was never turned off"); sys.exit(2)
     time.sleep(0.02)
+if mode == "ignore-hup":
+    os.kill(pid, signal.SIGHUP)
+    time.sleep(0.3)
+    if os.waitpid(pid, os.WNOHANG) != (0, 0):
+        print("an ignored SIGHUP ended it"); sys.exit(1)
 os.write(master, b"\x03")
 _, status = os.waitpid(pid, 0)
 if not (os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGINT):
@@ -571,6 +589,7 @@ print("ok")
         .arg(e.path("out/phone.crt"))
         .arg(e.path("out/phone.key"))
         .arg(e.path("phone.p12"))
+        .arg(mode)
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);

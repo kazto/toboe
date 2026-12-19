@@ -482,10 +482,16 @@ impl RestoreOnSignal {
         let mut old = Vec::new();
         for sig in RESTORE_ON {
             unsafe {
+                // 呼び出し元が無視しているシグナル（`nohup` の SIGHUP など）は、無視されたままにする
+                let mut prev: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, std::ptr::null(), &mut prev) != 0
+                    || prev.sa_sigaction == libc::SIG_IGN
+                {
+                    continue;
+                }
                 let mut act: libc::sigaction = std::mem::zeroed();
                 act.sa_sigaction = restore_term_and_reraise as *const () as libc::sighandler_t;
                 libc::sigemptyset(&mut act.sa_mask);
-                let mut prev: libc::sigaction = std::mem::zeroed();
                 if libc::sigaction(sig, &act, &mut prev) == 0 {
                     old.push((sig, prev));
                 }
@@ -723,7 +729,71 @@ fn export_p12_with(
     if output.stdout.is_empty() {
         return Err(CertError::Cert("openssl pkcs12 wrote nothing".into()));
     }
-    write_new_bytes(out_path, &output.stdout, 0o600)
+    write_new_file(out_path, &output.stdout, 0o600)
+}
+
+/// `write_new_atomically` を、hard link で使う。
+fn write_new_file(path: &Path, contents: &[u8], mode: u32) -> Result<(), CertError> {
+    write_new_atomically(path, contents, mode, |a, b| std::fs::hard_link(a, b))
+}
+
+/// 新しいファイルへ、途中までの中身を残さずに書く。既にあるファイルは、上書きしない。
+///
+/// 同じディレクトリの一時的な名前（`mode`、O_EXCL）に書き切ってから、hard link で `path` に置き、
+/// 一時的な名前を消す。`rename` は上書きするので使わない（link は、既にあれば `AlreadyExists` で失敗する）。
+/// hard link を使えないファイルシステム（FAT の USB メモリなど）では、`path` に直接 O_EXCL で書き、
+/// 書けなければ消す。どの失敗でも、一時的な名前は残さない。`link` は、テストで差し替える。
+fn write_new_atomically(
+    path: &Path,
+    contents: &[u8],
+    mode: u32,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), CertError> {
+    let werr = |source| CertError::Write {
+        path: path.to_path_buf(),
+        source,
+    };
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("export"),
+        uuid::Uuid::now_v7().simple()
+    ));
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
+        f.write_all(contents)?;
+        f.sync_all()?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(werr(e));
+    }
+    let linked = link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(werr(e)),
+        // hard link を使えない。直接書き、途中で失敗したら消す
+        Err(_) => {
+            let r = write_new_bytes(path, contents, mode);
+            if let Err(CertError::Write { source, .. }) = &r
+                && source.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                let _ = std::fs::remove_file(path);
+            }
+            r
+        }
+    }
 }
 
 fn export_cmd(args: &[String], out: &mut dyn Write) -> Result<(), CertError> {
@@ -814,23 +884,43 @@ mod tests {
         Command::new("openssl").arg("version").output().is_ok()
     }
 
-    /// 本物の openssl の前に、出力先のディレクトリの中身と引数を記録する包み。
+    /// 本物の openssl の前に、引数・開いている fd・出力先のディレクトリの中身を記録する包み。
     /// openssl が動いているあいだ（実行の前と後）に、出力先に何があるかを書き残す。
+    /// 引数に出た fd だけを本物の openssl に渡し、ほかは閉じる（漏れた書く側で、止まらずに落ちるように）。
     fn recording_openssl(dir: &Path, out_dir: &Path) -> (PathBuf, PathBuf) {
         let record = dir.join("record");
         let script = dir.join("openssl");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\n\
-                 printf 'args:%s\\n' \"$*\" >> '{rec}'\n\
-                 printf 'before:%s\\n' \"$(ls -A '{out}')\" >> '{rec}'\n\
-                 openssl \"$@\"\n\
-                 st=$?\n\
-                 printf 'after:%s\\n' \"$(ls -A '{out}')\" >> '{rec}'\n\
-                 exit $st\n",
-                rec = record.display(),
-                out = out_dir.display()
+                r#"#!/usr/bin/env python3
+import os, re, subprocess, sys
+rec, out = {rec:?}, {out:?}
+args = sys.argv[1:]
+# 開いている fd を、新しく開かずに調べる
+fds = []
+for fd in range(3, 1024):
+    try:
+        os.fstat(fd)
+        fds.append(fd)
+    except OSError:
+        pass
+named = sorted({{int(m) for a in args for m in re.findall(r"^(?:/dev/fd/|fd:)(\d+)$", a)}})
+with open(rec, "a") as f:
+    f.write("args:" + " ".join(args) + "\n")
+    f.write("fds:" + " ".join(map(str, fds)) + "\n")
+    f.write("named:" + " ".join(map(str, named)) + "\n")
+    f.write("before:" + " ".join(sorted(os.listdir(out))) + "\n")
+for fd in fds:
+    if fd not in named:
+        os.close(fd)
+st = subprocess.run(["openssl"] + args, pass_fds=named).returncode
+with open(rec, "a") as f:
+    f.write("after:" + " ".join(sorted(os.listdir(out))) + "\n")
+sys.exit(st)
+"#,
+                rec = record.display().to_string(),
+                out = out_dir.display().to_string()
             ),
         )
         .unwrap();
@@ -841,6 +931,10 @@ mod tests {
     fn export_recorded(pbe: Pbe) -> Option<(String, PathBuf, tempfile::TempDir)> {
         if !have_openssl() {
             eprintln!("skipped: openssl not found");
+            return None;
+        }
+        if Command::new("python3").arg("--version").output().is_err() {
+            eprintln!("skipped: python3 not found");
             return None;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -882,6 +976,15 @@ mod tests {
         assert!(args.contains("-passout fd:"), "{args}");
         assert!(!args.contains("-out"), "{args}");
         assert!(args.contains("-legacy -macalg sha1"), "{args}");
+        // openssl に渡る fd は、0〜2 と、引数に出た読む側だけ（書く側が漏れると、openssl は EOF を受けられない）
+        let line = |k: &str| {
+            rec.lines()
+                .find_map(|l| l.strip_prefix(k))
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(line("fds:"), line("named:"), "{rec}");
+        assert_eq!(line("named:").split(' ').count(), 3, "{rec}");
         // 出来上がったのは、出力先の 1 つだけ
         let names: Vec<_> = std::fs::read_dir(p12.parent().unwrap())
             .unwrap()
@@ -937,6 +1040,51 @@ mod tests {
         .to_string();
         assert!(err.contains("boom [redacted]"), "{err}");
         assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
+    }
+
+    /// 出力先が既にあれば、書き切った一時ファイルがあっても、上書きしない。一時的な名前も残さない。
+    #[test]
+    fn the_final_write_never_overwrites_and_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("phone.p12");
+        std::fs::write(&p, b"theirs").unwrap();
+        let e = write_new_file(&p, b"ours", 0o600).unwrap_err();
+        assert!(e.to_string().contains("exists"), "{e}");
+        assert_eq!(std::fs::read(&p).unwrap(), b"theirs");
+        let names = |d: &Path| -> Vec<_> {
+            std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        };
+        assert_eq!(names(dir.path()), ["phone.p12"]);
+
+        let q = dir.path().join("new.p12");
+        write_new_file(&q, b"ours", 0o600).unwrap();
+        assert_eq!(std::fs::read(&q).unwrap(), b"ours");
+        assert_eq!(
+            std::fs::metadata(&q).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let mut n = names(dir.path());
+        n.sort();
+        assert_eq!(n, ["new.p12", "phone.p12"]);
+    }
+
+    /// hard link を使えないファイルシステムでは、直接書く（このときも上書きしない）。
+    #[test]
+    fn without_hard_links_the_file_is_written_directly() {
+        let dir = tempfile::tempdir().unwrap();
+        let unsupported =
+            |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+        let q = dir.path().join("usb.p12");
+        write_new_atomically(&q, b"ours", 0o600, unsupported).unwrap();
+        assert_eq!(std::fs::read(&q).unwrap(), b"ours");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let e = write_new_atomically(&q, b"again", 0o600, unsupported).unwrap_err();
+        assert!(e.to_string().contains("exists"), "{e}");
+        assert_eq!(std::fs::read(&q).unwrap(), b"ours");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
