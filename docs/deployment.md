@@ -36,24 +36,81 @@ $XDG_RUNTIME_DIR/toboe-acp  0700   ACP ホストのソケットのディレク�
 
 ## インストール
 
-一般ユーザーで実行する（root は不要）。バイナリ（`toboe`、`herdr`）は `~/.local/bin/` に置く前提（別の場所に置く場合は各 unit の `ExecStart=` / `ExecStartPre=` を書き換える）。
+`./install.sh` が、以下をまとめて行う（使い方は [README](../README.md#インストール)）。もう一度実行すると、実行ファイルと unit だけを更新する。設定、CA、証明書は上書きしない。
+
+- `claude` の本体がホームの中にあれば、入れ方（mise、npm、公式のインストーラ）に合わせて `share_ro` と `PATH` を決め、サンドボックスの中で起動できることを確かめる。公式のインストーラで `claude` を更新したら、`./install.sh` をもう一度実行する（版ごとのファイルを指すリンクを、作り直すため）
+- herdr が `~/.local/bin` に無ければ、drop-in で場所を差し替える
+- ACP のホストは入れない（下の「ACP のエージェント」）
+
+## 手作業で入れる
+
+### ファイルを置く
+
+リモートマシンの、リポジトリのルートで実行します。root は要りません。
 
 ```sh
-mkdir -p -m 700 ~/.config/toboe
-install -Dm644 deploy/systemd/toboe.service          ~/.config/systemd/user/toboe.service
-install -Dm644 deploy/systemd/toboe-herdr.service    ~/.config/systemd/user/toboe-herdr.service
-install -Dm644 deploy/systemd/toboe-acp-host.service ~/.config/systemd/user/toboe-acp-host.service   # ACP を使うときだけ
+cargo build --release
+install -Dm755 target/release/toboe ~/.local/bin/toboe
 
+mkdir -p -m 700 ~/.config/toboe
+install -Dm644 deploy/systemd/toboe.service       ~/.config/systemd/user/toboe.service
+install -Dm644 deploy/systemd/toboe-herdr.service ~/.config/systemd/user/toboe-herdr.service
 systemctl --user daemon-reload
 ```
 
-その後、`~/.config/toboe/` に設定とサーバ鍵を **`0600`** で置く。
+`toboe-herdr.service` は、herdr が `~/.local/bin/herdr` にある前提です。別の場所にあるときは、`systemctl --user edit toboe-herdr.service` で差し替えます。
 
-```sh
-install -m 600 config.toml ~/.config/toboe/config.toml
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/herdr server
 ```
 
-設定ファイルの例（`<user>`・`<uid>`・指紋は環境に合わせて置き換える）：
+### 証明書を用意する
+
+CA、サーバの証明書、端末の証明書の 3 つを作ります。以下では、待ち受けるアドレスを `100.64.0.10` としています。自分の環境のものに置き換えてください。
+
+**1. CA を作る**
+
+```sh
+umask 077
+mkdir -p ~/.config/toboe-ca && cd ~/.config/toboe-ca
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out ca.key
+openssl req -x509 -new -key ca.key -sha256 -days 3650 -subj "/CN=toboe CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" -out ca.crt
+```
+
+`ca.key` があれば、誰でも新しい端末の証明書を作れます。使い終えたら、サーバとは別の安全な場所に移してください。toboe の動作に要るのは `ca.crt` だけです。
+
+**2. サーバの証明書を作る**（端末が接続に使うアドレスを `subjectAltName` に入れます）
+
+```sh
+cat > server.ext <<'EXT'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=IP:100.64.0.10
+EXT
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out server.key
+openssl req -new -key server.key -subj "/CN=toboe" -out server.csr
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -sha256 -days 365 -extfile server.ext -out server.crt
+install -m 600 server.crt server.key ca.crt ~/.config/toboe/
+```
+
+**3. 端末の証明書を作る**
+
+```sh
+mkdir -p out
+~/.local/bin/toboe cert issue my-laptop --ca-cert ca.crt --ca-key ca.key --out-dir ./out --days 365
+```
+
+`out/my-laptop.crt` と `out/my-laptop.key` ができ、設定に書く指紋（`spki_sha256`）が表示されます。この 2 つと `ca.crt` を、安全な方法で手元の端末へ渡します。
+
+### 設定する
+
+`~/.config/toboe/config.toml` を、権限 `0600` で作ります。`<user>`、`<uid>`（`id -u` の値）、アドレス、指紋を置き換えてください。パスは絶対パスだけで、`~` は使えません。
 
 ```toml
 [server]
@@ -62,35 +119,59 @@ tls_cert = "/home/<user>/.config/toboe/server.crt"
 tls_key = "/home/<user>/.config/toboe/server.key"
 client_ca = "/home/<user>/.config/toboe/ca.crt"
 
+# 接続を許す端末
 [[clients]]
-name = "kazto-phone"
-spki_sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+name = "my-laptop"
+spki_sha256 = "<toboe cert issue が表示した 64 文字>"
 
 [runtime.herdr]
 socket = "/run/user/<uid>/toboe/herdr.sock"
 
-[sessions]
-db_path = "/home/<user>/.local/state/toboe/toboe.db"
-
-[audit]
-dir = "/home/<user>/.local/state/toboe/audit"
-
+# エージェントに見せるもの。ホームのほかの場所は見えない
 [sandbox]
-hide  = ["/run/user/<uid>/toboe", "/run/user/<uid>/toboe-acp", "/home/<user>/.config/toboe", "/home/<user>/.local/state/toboe"]
-home  = "/home/<user>"
-share = ["/home/<user>/.claude", "/home/<user>/.claude.json"]
+share = ["/home/<user>/.local/share/toboe/agents/claude"]
+# share_ro = ["/home/<user>/.local/share/mise/installs/claude"]   # claude の本体がホームの中にあるとき
 
+# 起動できるエージェント
 [profiles.claude]
 agent = "claude"
 workspace_roots = ["/home/<user>/src"]
+env = { CLAUDE_CONFIG_DIR = "/home/<user>/.local/share/toboe/agents/claude" }
+permission_mode = "default"
 ```
 
-起動と自動起動（linger）の有効化：
+すべての項目は [config.example.toml](../config.example.toml) にあります。
+
+エージェントの設定と認証は、普段の `~/.claude` とは分けて、専用の場所に置きます。最初に一度、使うワークスペースで起動して、ログインと、フォルダの信頼（`Yes, I trust this folder`）を済ませ、`/exit` で終わります。信頼の画面は `toboe ctl` の既定の設定では答えられないので、新しいワークスペースを使うたびに、先に済ませておいてください。
+
+```sh
+mkdir -p -m 700 ~/.local/share/toboe/agents/claude
+cd ~/src/my-project
+CLAUDE_CONFIG_DIR=~/.local/share/toboe/agents/claude claude
+```
+
+**`claude` の本体がホームの中にある場合**（mise など）は、サンドボックスから見えません。`share_ro` で本体のディレクトリを見せ、`env` に `PATH` を足します。shim ではなく、実体のある場所を書きます。
+
+```toml
+env = { CLAUDE_CONFIG_DIR = "/home/<user>/.local/share/toboe/agents/claude", PATH = "/home/<user>/.local/share/mise/installs/claude/latest:/usr/local/bin:/usr/bin:/bin" }
+```
+
+設定を検査します。`ok: 1 clients, 1 profiles` と出れば、書式と権限は正しい状態です。
+
+```sh
+chmod 600 ~/.config/toboe/config.toml
+~/.local/bin/toboe --config ~/.config/toboe/config.toml --check-config
+```
+
+### 起動する
 
 ```sh
 systemctl --user enable --now toboe-herdr.service toboe.service
-loginctl enable-linger "$USER"
+loginctl enable-linger "$USER"     # ログアウト後と、マシンの再起動後も動かす
+journalctl --user -u toboe.service -n 20
 ```
+
+ログに `listening (mTLS required)` と `connected to herdr` が出れば、使えます。
 
 - `toboe.service` は `toboe-herdr.service` を必要とする（`Requires=`）。herdr を再起動すると、toboe も再起動される
 - `loginctl enable-linger "$USER"` により、ログアウト後やマシン再起動後も user unit が常駐する（標準の polkit 設定では一般ユーザーが自分自身に対して root なしで実行できる）

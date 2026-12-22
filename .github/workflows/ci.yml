@@ -31,6 +31,8 @@ jobs:
           sudo apt-get install -y bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --ro-bind / / true
+      - name: Check the install script
+        run: shellcheck install.sh
       - name: Format
         run: cargo fmt --check
       - name: Clippy
