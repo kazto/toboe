@@ -41,6 +41,7 @@ $XDG_RUNTIME_DIR/toboe-acp  0700   ACP ホストのソケットのディレク�
 - `claude` の本体がホームの中にあれば、入れ方（mise、npm、公式のインストーラ）に合わせて `share_ro` と `PATH` を決め、サンドボックスの中で起動できることを確かめる。公式のインストーラで `claude` を更新したら、`./install.sh` をもう一度実行する（版ごとのファイルを指すリンクを、作り直すため）
 - herdr が `~/.local/bin` に無ければ、drop-in で場所を差し替える
 - ACP のホストは入れない（下の「ACP のエージェント」）
+- 端末を足すのは `./install.sh --add-client <名前>`、クライアントに入れるのは `./install.sh --client-only`。どちらも、使い方は README にある
 
 ## 手作業で入れる
 

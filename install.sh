@@ -1,20 +1,33 @@
 #!/usr/bin/env bash
-# toboe をこのマシンに入れて、起動するところまで行う。root は要らない。
-# もう一度実行すると、実行ファイルと unit を更新する。設定・CA・証明書があれば、そのまま使う。
+# toboe を入れる。root は要らない。
+#   ./install.sh                                    サーバ（エージェントを動かすマシン）
+#   ./install.sh --client-only --from <user>@<host>  クライアント（手元の端末）
+#   ./install.sh --add-client <名前>                サーバで、端末を足す
+# もう一度実行すると、実行ファイル（サーバでは unit も）を更新する。設定・CA・証明書があれば、そのまま使う。
 set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-使い方: ./install.sh [オプション]
+使い方:
+  ./install.sh [オプション]                       サーバに入れる
+  ./install.sh --client-only [オプション]         手元の端末（クライアント）に入れる
+  ./install.sh --add-client <名前> [--no-start]   サーバで、接続を許す端末を足す
 
+サーバ:
   --listen <IP[:ポート]>    待ち受けるアドレス（省くと Tailscale のものを使う。なければ尋ねる。ポートは 8443）
   --workspace-root <dir>    エージェントに作業させるフォルダの親（省くと尋ねる。既定は ~/src）
   --client <名前>           最初に登録する端末の名前（既定は laptop）
-  --binary <path>           ビルドせずに、この実行ファイルを使う
   --no-start                ファイルを置くだけで、systemd には触らない
-  -h, --help                この説明を出す
+  設定が既にあるとき、--listen・--workspace-root・--client は使えない（設定ファイルを直す）。
 
-設定が既にあるとき、--listen・--workspace-root・--client は使えない（設定ファイルを直す）。
+クライアント:
+  --from <user@host>        サーバから、証明書一式を scp で ~/toboe-client に取ってくる
+  --client <名前>           取ってくる端末の名前（既定は laptop）
+  --from を省くと、実行ファイルだけを入れて、~/toboe-client があれば接続を確かめる。
+
+共通:
+  --binary <path>           ビルドせずに、この実行ファイルを使う
+  -h, --help                この説明を出す
 USAGE
 }
 
@@ -22,23 +35,36 @@ say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '注意: %s\n' "$*" >&2; }
 die() { printf 'エラー: %s\n' "$*" >&2; exit 1; }
 
-LISTEN='' WS_ROOT='' CLIENT='' BINARY='' START=1
+MODE=server LISTEN='' WS_ROOT='' CLIENT='' BINARY='' FROM='' START=1
 while [ $# -gt 0 ]; do
   case "$1" in
-    --listen|--workspace-root|--client|--binary)
+    --listen|--workspace-root|--client|--binary|--from|--add-client)
       [ $# -ge 2 ] || die "$1 には値が要る"
       case "$1" in
         --listen) LISTEN=$2 ;;
         --workspace-root) WS_ROOT=$2 ;;
         --client) CLIENT=$2 ;;
         --binary) BINARY=$2 ;;
+        --from) FROM=$2 ;;
+        --add-client)
+          [ "$MODE" = server ] && [ -z "$CLIENT" ] || die "--add-client は、--client-only・--client と一緒に使えない"
+          MODE=add CLIENT=$2 ;;
       esac
       shift 2 ;;
     --no-start) START=0; shift ;;
+    --client-only)
+      [ "$MODE" != add ] || die "--client-only は、--add-client と一緒に使えない"
+      MODE=client; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "知らないオプション: $1" ;;
   esac
 done
+
+case "$MODE" in
+  server) [ -z "$FROM" ] || die "--from は、--client-only と一緒に使う" ;;
+  client) [ -z "$LISTEN$WS_ROOT" ] && [ "$START" = 1 ] || die "--listen・--workspace-root・--no-start は、サーバに入れるときだけ使える" ;;
+  add) [ -z "$LISTEN$WS_ROOT$BINARY$FROM" ] || die "--add-client と一緒に使えるのは --no-start だけ" ;;
+esac
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CONF_DIR="$HOME/.config/toboe"
@@ -48,6 +74,7 @@ UNIT_DIR="$HOME/.config/systemd/user"
 DATA_DIR="$HOME/.local/share/toboe"
 AGENT_DIR="$DATA_DIR/agents/claude"
 TOBOE="$HOME/.local/bin/toboe"
+BUNDLE="$HOME/toboe-client" # クライアントで、証明書一式を置く場所
 umask 077
 
 ask() { # ask <質問> <既定値>
@@ -59,10 +86,17 @@ ask() { # ask <質問> <既定値>
 
 # ---- 前提 ----
 
-check_requirements() {
-  local missing=() c
+check_user() {
   [ "$(uname -s)" = Linux ] || die "Linux でだけ動く"
   [ "$(id -u)" != 0 ] || die "root ではなく、普段のユーザーで実行する"
+}
+
+check_client_name() {
+  [[ "$CLIENT" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]] || die "端末の名前は、英数字と - _ の 32 文字まで: $CLIENT"
+}
+
+check_requirements() {
+  local missing=() c
   for c in bwrap openssl herdr claude; do
     command -v "$c" >/dev/null || missing+=("$c")
   done
@@ -170,7 +204,7 @@ choose_values() {
   WS_ROOT=$(readlink -f "$WS_ROOT")
 
   CLIENT=${CLIENT:-laptop}
-  [[ "$CLIENT" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]] || die "端末の名前は、英数字と - _ の 32 文字まで: $CLIENT"
+  check_client_name
   case "$HOME$WS_ROOT${AGENT_SHARES[*]-}$AGENT_PATH" in
     *[\"\\]*|*$'\n'*) die "パスに、引用符・バックスラッシュ・改行は使えない" ;;
   esac
@@ -249,6 +283,13 @@ make_client() {
     "$TOBOE" cert issue "$CLIENT" --ca-cert "$CA_DIR/ca.crt" --ca-key "$CA_DIR/ca.key" \
       --out-dir "$CLIENT_DIR" --days 365 >/dev/null
   fi
+  write_bundle
+  FINGERPRINT=$("$TOBOE" cert fingerprint "$CLIENT_DIR/$CLIENT.crt" | grep -oE '[0-9a-f]{64}' | head -n1)
+  [ -n "$FINGERPRINT" ] || die "端末の証明書の指紋を求められない"
+}
+
+# CLIENT_DIR に、CA の証明書と、接続の設定（env）を足す
+write_bundle() {
   install -m600 "$CA_DIR/ca.crt" "$CLIENT_DIR/ca.crt"
   cat > "$CLIENT_DIR/env" <<ENV
 # 端末のシェルで読み込む:  . ~/toboe-client/env
@@ -259,8 +300,19 @@ export TOBOE_CA="\$TOBOE_DIR/ca.crt"
 export TOBOE_CERT="\$TOBOE_DIR/$CLIENT.crt"
 export TOBOE_KEY="\$TOBOE_DIR/$CLIENT.key"
 ENV
-  FINGERPRINT=$("$TOBOE" cert fingerprint "$CLIENT_DIR/$CLIENT.crt" | grep -oE '[0-9a-f]{64}' | head -n1)
-  [ -n "$FINGERPRINT" ] || die "端末の証明書の指紋を求められない"
+}
+
+# CLIENT_DIR の証明書で、API につながるか
+bundle_works() {
+  "$TOBOE" ctl --url "$LISTEN" --ca "$CLIENT_DIR/ca.crt" --cert "$CLIENT_DIR/$CLIENT.crt" \
+    --key "$CLIENT_DIR/$CLIENT.key" profiles >/dev/null
+}
+
+client_steps() { # client_steps <サーバのアドレス>
+  cat <<STEPS
+     git clone https://github.com/kazto/toboe.git && cd toboe
+     ./install.sh --client-only --client $CLIENT --from $(id -un)@$1
+STEPS
 }
 
 # ---- 設定 ----
@@ -335,7 +387,99 @@ start_services() {
   die "toboe が待ち受けを始めない。上のログを見る"
 }
 
-main() {
+# ---- 端末を足す（サーバで実行する） ----
+
+add_client() {
+  local i ok=0
+  check_client_name
+  [ -x "$TOBOE" ] && [ -f "$CONF" ] || die "先に ./install.sh で、サーバを入れる"
+  [ -f "$CA_DIR/ca.crt" ] && [ -f "$CA_DIR/ca.key" ] || die "$CA_DIR に ca.crt と ca.key が無い。別の場所へ移したなら、一度戻す"
+  CLIENT_DIR="$CA_DIR/clients/$CLIENT"
+  [ ! -e "$CLIENT_DIR" ] || die "$CLIENT_DIR が既にある。別の名前にするか、要らないものか確かめて消す"
+  LISTEN=$(sed -nE 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$CONF" | head -n1)
+  [ -n "$LISTEN" ] || die "$CONF の listen を読めない"
+
+  mkdir -p "$CLIENT_DIR"
+  if ! "$TOBOE" cert issue "$CLIENT" --ca-cert "$CA_DIR/ca.crt" --ca-key "$CA_DIR/ca.key" \
+    --out-dir "$CLIENT_DIR" --days 365 --config "$CONF" >/dev/null; then
+    rm -rf "$CLIENT_DIR" # この実行で作ったもの
+    die "端末を足せない（上のメッセージを見る）"
+  fi
+  write_bundle
+  say "端末 $CLIENT を許可リストに足した（$CONF）"
+
+  if [ "$START" = 1 ]; then
+    systemctl --user reload toboe.service || die "toboe に反映できない。systemctl --user status toboe.service を見る"
+    # 設定に誤りがあると、前の許可リストのまま動き続ける。つながるところまで確かめる
+    for ((i = 0; i < 10; i++)); do
+      if bundle_works 2>/dev/null; then ok=1; break; fi
+      sleep 0.5
+    done
+    [ "$ok" = 1 ] || die "反映したが、新しい証明書でつながらない。journalctl --user -u toboe.service を見る"
+    say "新しい証明書で、API につながることを確かめた"
+  else
+    warn "まだ反映していない。systemctl --user reload toboe.service を実行する"
+  fi
+  cat <<NEXT
+
+この端末は、起動・停止・指示ができる（role = "operator"）。絞るときは、$CONF の [[clients]] に role を書いて、reload する。
+
+端末で、クライアントを入れる:
+$(client_steps "${LISTEN%:*}")
+NEXT
+}
+
+# ---- クライアント ----
+
+install_client() {
+  local tmp f
+  CLIENT=${CLIENT:-laptop}
+  check_client_name
+  if [ -n "$FROM" ]; then
+    [[ "$FROM" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*$ ]] || die "--from は user@host の形で指定する: $FROM"
+    command -v scp >/dev/null || die "scp が無い。openssh を入れる"
+    [ ! -e "$BUNDLE" ] || die "$BUNDLE が既にある。取り直すなら、別の場所へ移してから実行する（更新だけなら --from を付けない）"
+  fi
+
+  install_binary
+
+  if [ -n "$FROM" ]; then
+    say "証明書一式を取ってくる（$FROM）"
+    tmp=$(mktemp -d "$HOME/.toboe-client.XXXXXX")
+    if ! scp -r "$FROM:.config/toboe-ca/clients/$CLIENT" "$tmp/"; then
+      rm -rf "$tmp"
+      die "取ってこられない。サーバで ./install.sh --add-client $CLIENT を実行したか、ssh でつながるかを確かめる"
+    fi
+    for f in env ca.crt "$CLIENT.crt" "$CLIENT.key"; do
+      [ -f "$tmp/$CLIENT/$f" ] || { rm -rf "$tmp"; die "サーバの一式に $f が無い"; }
+    done
+    chmod 700 "$tmp/$CLIENT"
+    chmod 600 "$tmp/$CLIENT"/*
+    mv "$tmp/$CLIENT" "$BUNDLE"
+    rmdir "$tmp"
+  fi
+
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) warn "$HOME/.local/bin が PATH に無い。シェルの設定に足す" ;;
+  esac
+  if [ ! -f "$BUNDLE/env" ]; then
+    say "toboe を入れた。証明書一式がまだ無いので、--from <user@host> を付けて、もう一度実行する"
+    return
+  fi
+  # shellcheck disable=SC1091 # サーバの install.sh が作ったもの
+  (export TOBOE_DIR="$BUNDLE"; . "$BUNDLE/env"; "$TOBOE" ctl profiles >/dev/null) ||
+    die "toboe は入れたが、サーバにつながらない。VPN と、サーバの toboe.service が動いているかを確かめる"
+  say "サーバにつながることを確かめた"
+  cat <<NEXT
+
+使い方:
+  . ~/toboe-client/env      # シェルを開くたびに。~/.bashrc などに書いてもよい
+  toboe ctl start claude <フォルダ>
+NEXT
+}
+
+install_server() {
   local fresh=0 s
   check_requirements
   if [ ! -e "$CONF" ]; then
@@ -381,8 +525,7 @@ main() {
     return
   fi
   if [ "$START" = 1 ]; then
-    "$TOBOE" ctl --url "$LISTEN" --ca "$CLIENT_DIR/ca.crt" --cert "$CLIENT_DIR/$CLIENT.crt" \
-      --key "$CLIENT_DIR/$CLIENT.key" profiles >/dev/null || die "起動したが、API につながらない"
+    bundle_works || die "起動したが、API につながらない"
     say "起動して、API につながることを確かめた（$LISTEN）"
   fi
   cat <<NEXT
@@ -393,13 +536,16 @@ main() {
      cd $WS_ROOT/<フォルダ>
      CLAUDE_CONFIG_DIR=$AGENT_DIR claude
 
-2. 手元の端末に、証明書一式をコピーして使う（端末にも toboe の実行ファイルが要る）
-     scp -r $(id -un)@$LISTEN_IP:$CLIENT_DIR ~/toboe-client
-     . ~/toboe-client/env
-     toboe ctl start claude <フォルダ>
+2. 手元の端末で、クライアントを入れる
+$(client_steps "$LISTEN_IP")
 
 3. 端末を足し終えたら、$CA_DIR/ca.key を安全な場所へ移す（これがあれば、誰でも端末を登録できる証明書を作れる）
 NEXT
 }
 
-main
+check_user
+case "$MODE" in
+  server) install_server ;;
+  client) install_client ;;
+  add) add_client ;;
+esac
