@@ -726,7 +726,7 @@ workspace_roots = ["/home/toboe/src"]
 
 クライアントの形（#21）：
 
-- **CLI を、toboe 自身に同梱する**: `toboe ctl [--url ..] [--cert ..] [--key ..] [--ca ..] <command>`（環境変数 `TOBOE_URL`、`TOBOE_CERT`、`TOBOE_KEY`、`TOBOE_CA` も使える）。HTTPS + mTLS で API を呼ぶ。サーバの証明書は、`--ca` で与えた CA で検証する。`http://` は断る
+- **CLI を、toboe 自身に同梱する**: `toboe ctl [--url ..] [--cert ..] [--key ..] [--ca ..] <command>`（環境変数 `TOBOE_URL`、`TOBOE_CERT`、`TOBOE_KEY`、`TOBOE_CA` も使える）。4 つを 1 つの文字列にした `TOBOE_CLIENT`（`toboe cert bundle` で作る。`toboe1_` + base64url の JSON。暗号化はしない。個別の指定が優先）も使える。`ps` に出るので、引数では受け取らない。HTTPS + mTLS で API を呼ぶ。サーバの証明書は、`--ca` で与えた CA で検証する。`http://` は断る
 - コマンド：`profiles`、`ls`、`start <profile> <workspace> [--name]`、`show`、`prompt <id> <text|->`、`screen`、`inquiries`、`answer <id> <inquiry-id|latest> <key>...|--option <id>`、`keys`、`stop`、`events [<id>]`。`--json` で、応答をそのまま出す
 - `start` と `prompt` には、操作ごとに新しい `Idempotency-Key` を付ける（8.3）。再送しても、二重に実行されない
 - `events` は、切れたら、最後の ID（`Last-Event-ID`）から、つなぎ直す（`--no-reconnect` で止める）。1 つのセッションを見ているときは、`exit` で終わる。`inquiry` イベントが来たら、`toboe ctl answer <id> latest 1` のように答える

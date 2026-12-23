@@ -3,6 +3,7 @@ pub mod api;
 pub mod audit;
 pub mod auth;
 pub mod bind;
+pub mod bundle;
 pub mod certs;
 pub mod config;
 pub mod ctl;

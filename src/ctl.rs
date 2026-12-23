@@ -20,6 +20,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
+use crate::bundle::{self, Bundle};
+use crate::logging::Redacted;
+
 pub const CTL_USAGE: &str = "\
 usage: toboe ctl [options] <command> [args]
 
@@ -30,6 +33,9 @@ options (or the environment variable in brackets):
   --ca <pem>     CA that signed the server certificate  [TOBOE_CA]
   --server-name <name>   name in the server certificate (default: the host of --url)
   --json         print the raw JSON of the response
+
+  [TOBOE_CLIENT]   all of url, ca, cert and key in one string (from `toboe cert bundle`).
+                   The options and variables above win over it. Keep it secret: it holds the private key.
 
 commands:
   profiles                              list the profiles you may start
@@ -69,12 +75,29 @@ fn failed(s: impl Into<String>) -> CtlError {
     CtlError::Failed(s.into())
 }
 
+/// PEM の置き場所。
+pub enum Pem {
+    File(PathBuf),
+    /// `TOBOE_CLIENT` から取り出したもの。
+    Text(Redacted<String>),
+}
+
+impl Pem {
+    fn read(&self, what: &str) -> Result<Vec<u8>, CtlError> {
+        match self {
+            Self::File(p) => std::fs::read(p)
+                .map_err(|e| failed(format!("cannot read {what} ({}): {e}", p.display()))),
+            Self::Text(t) => Ok(t.0.clone().into_bytes()),
+        }
+    }
+}
+
 pub struct Opts {
     pub addr: String,
     pub server_name: String,
-    pub ca: PathBuf,
-    pub cert: PathBuf,
-    pub key: PathBuf,
+    pub ca: Pem,
+    pub cert: Pem,
+    pub key: Pem,
 }
 
 pub struct Ctl {
@@ -95,16 +118,16 @@ impl Ctl {
             failed(format!("cannot read {what}: {e}"))
         };
         let mut roots = RootCertStore::empty();
-        for c in CertificateDer::pem_file_iter(&o.ca).map_err(|e| read("--ca", e))? {
+        for c in CertificateDer::pem_slice_iter(&o.ca.read("--ca")?) {
             roots
                 .add(c.map_err(|e| read("--ca", e))?)
                 .map_err(|e| failed(format!("--ca: {e}")))?;
         }
-        let chain = CertificateDer::pem_file_iter(&o.cert)
-            .map_err(|e| read("--cert", e))?
+        let chain = CertificateDer::pem_slice_iter(&o.cert.read("--cert")?)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| read("--cert", e))?;
-        let key = PrivateKeyDer::from_pem_file(&o.key).map_err(|e| read("--key", e))?;
+        let key =
+            PrivateKeyDer::from_pem_slice(&o.key.read("--key")?).map_err(|e| read("--key", e))?;
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
@@ -299,6 +322,20 @@ struct Parsed {
     rest: Vec<String>,
 }
 
+/// この一式で、接続の準備ができるか（つながるかどうかは、見ない）。
+pub fn check_bundle(b: &Bundle) -> Result<(), CtlError> {
+    let text = |t: &String| Pem::Text(Redacted(t.clone()));
+    let (host, _) = split_addr(&b.url)?;
+    Ctl::new(&Opts {
+        addr: b.url.clone(),
+        server_name: host,
+        ca: text(&b.ca),
+        cert: text(&b.cert),
+        key: text(&b.key),
+    })
+    .map(|_| ())
+}
+
 const VALUE_OPTS: &[&str] = &["url", "cert", "key", "ca", "server-name"];
 
 /// 先頭の共通オプションを取り出す。コマンドの後ろのオプション（`--name` など）は、そのまま渡す。
@@ -362,17 +399,46 @@ pub async fn run(args: &[String], out: &mut dyn Write) -> Result<(), CtlError> {
     let Some((cmd, rest)) = p.rest.split_first() else {
         return Err(usage("a command is required"));
     };
-    let need = |name: &str, env: &str| {
-        opt(&p, name, env).ok_or_else(|| usage(format!("--{name} (or {env}) is required")))
+    let b = match std::env::var(bundle::ENV).ok().filter(|v| !v.is_empty()) {
+        Some(v) => Some(
+            Bundle::decode(&v).map_err(|e| failed(format!("cannot use {}: {e}", bundle::ENV)))?,
+        ),
+        None => None,
     };
-    let url = need("url", "TOBOE_URL")?;
+    let missing = |name: &str, env: &str| {
+        usage(format!(
+            "--{name} (or {env}, or {}) is required",
+            bundle::ENV
+        ))
+    };
+    let url = opt(&p, "url", "TOBOE_URL")
+        .or_else(|| b.as_ref().map(|b| b.url.clone()))
+        .ok_or_else(|| missing("url", "TOBOE_URL"))?;
+    let (cert, key) = (opt(&p, "cert", "TOBOE_CERT"), opt(&p, "key", "TOBOE_KEY"));
+    // 証明書と鍵は、組で使う。片方だけを差し替えると、分かりにくい失敗になる
+    if b.is_some() && cert.is_some() != key.is_some() {
+        return Err(usage(format!(
+            "give both --cert and --key (TOBOE_CERT and TOBOE_KEY) to replace the ones in {}",
+            bundle::ENV
+        )));
+    }
+    let pem = |file: Option<String>, inner: Option<&String>, name: &str, env: &str| {
+        file.map(|f| Pem::File(f.into()))
+            .or_else(|| inner.map(|t| Pem::Text(Redacted(t.clone()))))
+            .ok_or_else(|| missing(name, env))
+    };
     let (host, _) = split_addr(&url)?;
     let ctl = Ctl::new(&Opts {
         addr: url,
         server_name: opt(&p, "server-name", "TOBOE_SERVER_NAME").unwrap_or(host),
-        ca: need("ca", "TOBOE_CA")?.into(),
-        cert: need("cert", "TOBOE_CERT")?.into(),
-        key: need("key", "TOBOE_KEY")?.into(),
+        ca: pem(
+            opt(&p, "ca", "TOBOE_CA"),
+            b.as_ref().map(|b| &b.ca),
+            "ca",
+            "TOBOE_CA",
+        )?,
+        cert: pem(cert, b.as_ref().map(|b| &b.cert), "cert", "TOBOE_CERT")?,
+        key: pem(key, b.as_ref().map(|b| &b.key), "key", "TOBOE_KEY")?,
     })?;
     let w = |e: std::io::Error| failed(format!("cannot write the output: {e}"));
     let get = |path: String| {

@@ -43,11 +43,13 @@ toboe ctl ──HTTPS（mTLS）──▶ toboe ──▶ herdr ──▶ bwrap �
 bwrap --ro-bind / / --unshare-net true
 ```
 
-手元の端末には、`toboe` の実行ファイル（`toboe ctl` を使うため）と、端末用の証明書を置きます。端末からリモートマシンへは、Tailscale や WireGuard などの閉じたネットワークで届くようにしてください。
+手元の端末（Linux）に要るのは、ビルドのための Rust だけです。サーバと同じ `toboe` の実行ファイルを、`toboe ctl` として使います。端末からリモートマシンへは、Tailscale や WireGuard などの閉じたネットワークで届くようにしてください。
 
 ## インストール
 
-リモートマシンで、普段のユーザーのまま実行します。
+### サーバ（リモートマシン）
+
+普段のユーザーのまま実行します。
 
 ```sh
 git clone https://github.com/kazto/toboe.git
@@ -57,38 +59,53 @@ cd toboe
 
 聞かれるのは、待ち受けるアドレス（Tailscale があれば自動）と、エージェントに作業させるフォルダの親（既定は `~/src`）だけです。ビルド、証明書と設定の作成、systemd への登録、起動、接続の確認まで行います。
 
-終わると、残りの作業が、自分の環境に合わせたコマンドで表示されます。
+そのあと、**Claude にログインして、作業するフォルダを信頼**します。普段の `~/.claude` とは別の、専用の設定を使います。信頼の画面には `toboe ctl` から答えられないので、新しいフォルダを使うたびに、先に済ませます。
 
-1. **リモートマシンで、Claude にログインして、フォルダを信頼する**。普段の `~/.claude` とは別の、専用の設定を使います。信頼の画面には `toboe ctl` から答えられないので、新しいフォルダを使うたびに、先に済ませます
-
-   ```sh
-   cd ~/src/my-project
-   CLAUDE_CONFIG_DIR=~/.local/share/toboe/agents/claude claude
-   ```
-
-2. **手元の端末に、証明書一式をコピーする**。端末にも `toboe` の実行ファイルを置きます
-
-   ```sh
-   scp -r <user>@<アドレス>:.config/toboe-ca/clients/laptop ~/toboe-client
-   ```
+```sh
+cd ~/src/my-project
+CLAUDE_CONFIG_DIR=~/.local/share/toboe/agents/claude claude
+```
 
 値を引数で渡せば、何も聞かれません。すべてのオプションは `./install.sh --help` で見られます。
 
 ```sh
-./install.sh --listen 100.64.0.10 --workspace-root ~/src --client my-laptop
+./install.sh --listen 100.64.0.10 --workspace-root ~/src
 ```
 
-**更新するとき**は、`git pull` のあと、もう一度 `./install.sh` を実行します。設定と証明書はそのままで、動いているエージェントも止まりません。
+### クライアント（手元の端末や、クラウドの VM）
+
+接続に要るものは、1 つの文字列にまとまっています。サーバの `~/.config/toboe-ca/clients/<端末名>/secret` です（サーバを入れたときに、`laptop` という名前の端末が登録されます）。
+
+1. その中身（1 行）を、クライアントの環境変数 `TOBOE_CLIENT` に設定します。シークレットを登録できる環境なら、そこに入れます
+2. クライアントで、`toboe` を入れて、つながることを確かめます
+
+   ```sh
+   git clone https://github.com/kazto/toboe.git
+   cd toboe
+   ./install.sh --client-only
+   ```
+
+**この文字列は、秘密鍵そのものです。** 暗号化はしていません。チャットやログ、リポジトリに書かないでください。漏れたら、[端末を外して](#端末を管理する)ください。端末ごとに別のものを作っておくと、1 つだけを外せます。
+
+クライアントからサーバの待ち受けアドレスへ、直接届く必要があります。`toboe ctl` は、HTTP プロキシを通れません。
+
+サーバに `ssh` でつながる端末なら、文字列の代わりに、ファイルを取ってくることもできます。このときは、使う前に `. ~/toboe-client/env` を実行します。
+
+```sh
+./install.sh --client-only --from <user>@<サーバ>
+```
+
+### 更新
+
+**更新するとき**は、`git pull` のあと、サーバでは `./install.sh`、クライアントでは `./install.sh --client-only` を、もう一度実行します。設定と証明書はそのままで、動いているエージェントも止まりません。
 
 設定は `~/.config/toboe/config.toml` にあります。項目の説明は [config.example.toml](config.example.toml) を、手作業で入れる方法は[デプロイ手順](docs/deployment.md#手作業で入れる)を見てください。
 
 ## 使い方
 
-手元の端末で、接続先と証明書を読み込みます。
+環境変数 `TOBOE_CLIENT` を設定した端末で実行します。
 
 ```sh
-. ~/toboe-client/env
-
 toboe ctl profiles     # 起動できるプロファイルが出れば、つながっている
 ```
 
@@ -147,7 +164,7 @@ toboe ctl answer "$ID" latest --option "選択肢の ID"
 | `stop <id>` | セッションを止める |
 | `events [<id>]` | 出来事を流し続ける。ID を省くと全セッション |
 
-接続の設定は、`--url`、`--ca`、`--cert`、`--key` でも渡せます。`--json` を付けると、応答を JSON のまま出します。これらの共通オプションは、コマンドの前に書きます（例: `toboe ctl --json ls`）。
+接続の設定は、`--url`、`--ca`、`--cert`、`--key`（または `TOBOE_URL`、`TOBOE_CA`、`TOBOE_CERT`、`TOBOE_KEY`）でも渡せます。`TOBOE_CLIENT` より優先されます。`--json` を付けると、応答を JSON のまま出します。これらの共通オプションは、コマンドの前に書きます（例: `toboe ctl --json ls`）。
 
 ### セッションの状態
 
@@ -179,6 +196,8 @@ toboe ctl answer "$ID" latest --option "選択肢の ID"
 | `GET /v1/sessions/{id}/inquiries`、`POST /v1/sessions/{id}/inquiries/{iid}` | `inquiries`、`answer` |
 | `GET /v1/events`、`GET /v1/sessions/{id}/events` | `events`（SSE） |
 
+`curl` では、証明書をファイルで渡します（サーバの `clients/<端末名>/` にあります）。
+
 ```sh
 curl --cacert "$TOBOE_CA" --cert "$TOBOE_CERT" --key "$TOBOE_KEY" "https://$TOBOE_URL/v1/sessions"
 ```
@@ -187,20 +206,18 @@ curl --cacert "$TOBOE_CA" --cert "$TOBOE_CERT" --key "$TOBOE_KEY" "https://$TOBO
 
 ## 端末を管理する
 
-**追加する**: 証明書を作ると同時に、許可リストへ追記できます。
+**追加する**: サーバで実行します。証明書を作り、許可リストに足し、反映して、つながることまで確かめます。
 
 ```sh
-cd ~/.config/toboe-ca
-mkdir -p clients/my-phone
-toboe cert issue my-phone --ca-cert ca.crt --ca-key ca.key --out-dir clients/my-phone \
-  --config ~/.config/toboe/config.toml
-systemctl --user reload toboe.service
+./install.sh --add-client my-desktop
 ```
+
+できた `~/.config/toboe-ca/clients/my-desktop/secret` を、[クライアント](#クライアント手元の端末やクラウドの-vm)の手順で渡します。
 
 **外す**: 端末をなくしたときも同じです。`reload` すると、開いている接続も切れます。
 
 ```sh
-toboe cert revoke my-phone --config ~/.config/toboe/config.toml
+toboe cert revoke my-desktop --config ~/.config/toboe/config.toml
 systemctl --user reload toboe.service
 ```
 

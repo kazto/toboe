@@ -1,4 +1,5 @@
 //! `install.sh` を、一時的なホームで動かす（`--no-start`。systemd には触らない）。
+//! クライアントの導入は、偽の scp と、本物の toboe で確かめる。
 //! claude の入れ方ごとに、サンドボックスから見える設定になることと、もう一度実行しても設定を壊さないことを確かめる。
 
 use std::fs;
@@ -34,9 +35,8 @@ fn cleanup(h: &Path) {
     fs::remove_dir_all(h).unwrap();
 }
 
-fn install(home: &Path, claude_dir: &Path, args: &[&str]) -> Output {
+fn run(home: &Path, claude_dir: &Path, args: &[&str]) -> Output {
     Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
-        .args(["--no-start", "--binary", env!("CARGO_BIN_EXE_toboe")])
         .args(args)
         .env_clear()
         .env("HOME", home)
@@ -53,24 +53,36 @@ fn install(home: &Path, claude_dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn fresh(home: &Path, claude_dir: &Path) -> String {
-    let ws = home.join("src");
-    let o = install(
+const BINARY: [&str; 2] = ["--binary", env!("CARGO_BIN_EXE_toboe")];
+
+fn install(home: &Path, claude_dir: &Path, args: &[&str]) -> Output {
+    run(
         home,
         claude_dir,
-        &[
-            "--listen",
-            "127.0.0.1:18443",
-            "--workspace-root",
-            ws.to_str().unwrap(),
-        ],
-    );
+        &[&["--no-start"], &BINARY[..], args].concat(),
+    )
+}
+
+fn ok(o: Output) {
     assert!(
         o.status.success(),
         "{}{}",
         String::from_utf8_lossy(&o.stdout),
         String::from_utf8_lossy(&o.stderr)
     );
+}
+
+fn fresh(home: &Path, claude_dir: &Path) -> String {
+    fresh_on(home, claude_dir, "127.0.0.1:18443")
+}
+
+fn fresh_on(home: &Path, claude_dir: &Path, listen: &str) -> String {
+    let ws = home.join("src");
+    ok(install(
+        home,
+        claude_dir,
+        &["--listen", listen, "--workspace-root", ws.to_str().unwrap()],
+    ));
     fs::read_to_string(home.join(".config/toboe/config.toml")).unwrap()
 }
 
@@ -191,4 +203,144 @@ fn refuses_unsafe_values_before_writing_anything() {
         assert!(!h.join(".config/toboe").exists(), "{args:?}");
     }
     cleanup(&h);
+}
+
+/// テストが失敗しても、サーバを残さない
+struct Server(std::process::Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn adds_a_client_and_installs_it_on_another_machine() {
+    if !bwrap_works() {
+        eprintln!("skipped: bwrap does not work here");
+        return;
+    }
+    let s = home("server");
+    script(&s.join("npm/bin/claude"), "echo 1.0");
+    let bin = s.join("npm/bin");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    fresh_on(&s, &bin, &format!("127.0.0.1:{port}"));
+
+    ok(run(&s, &bin, &["--add-client", "tablet", "--no-start"]));
+    let conf_path = s.join(".config/toboe/config.toml");
+    let conf = fs::read_to_string(&conf_path).unwrap();
+    assert!(conf.contains("name = \"laptop\""), "{conf}");
+    assert!(conf.contains("name = \"tablet\""), "{conf}");
+    let clients = s.join(".config/toboe-ca/clients");
+    let key = fs::read(clients.join("tablet/tablet.key")).unwrap();
+
+    // 同じ名前は断り、設定も鍵も変えない。許可リストにだけある名前でも、作りかけを残さない
+    assert!(
+        !run(&s, &bin, &["--add-client", "tablet", "--no-start"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(clients.join("tablet/tablet.key")).unwrap(), key);
+    fs::rename(clients.join("laptop"), s.join("laptop-moved")).unwrap();
+    assert!(
+        !run(&s, &bin, &["--add-client", "laptop", "--no-start"])
+            .status
+            .success()
+    );
+    assert!(!clients.join("laptop").exists());
+    assert_eq!(fs::read_to_string(&conf_path).unwrap(), conf);
+
+    let _server = Server(
+        Command::new(s.join(".local/bin/toboe"))
+            .arg("--config")
+            .arg(&conf_path)
+            .env("HOME", &s)
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    // クライアント。herdr も claude も無い。scp は、サーバのホームからのコピーで代える
+    let c = home("client");
+    fs::remove_file(c.join("stub/herdr")).unwrap();
+    script(
+        &c.join("stub/scp"),
+        &format!(
+            "[ \"$1\" = -r ] || exit 1\ncase \"$2\" in me@host:*) ;; *) exit 1 ;; esac\nexec cp -r \"{}/${{2#me@host:}}\" \"$3\"",
+            s.display()
+        ),
+    );
+    let none = c.join("none");
+    let client = |args: &[&str]| run(&c, &none, &[&["--client-only"], &BINARY[..], args].concat());
+
+    // サーバに無い名前は失敗し、何も残さない
+    assert!(
+        !client(&["--from", "me@host", "--client", "nobody"])
+            .status
+            .success()
+    );
+    assert!(!c.join("toboe-client").exists());
+    assert!(!client(&["--from", "-oProxyCommand=x"]).status.success());
+
+    ok(client(&["--from", "me@host", "--client", "tablet"]));
+    let bundle = c.join("toboe-client");
+    assert_eq!(mode(&bundle), 0o700);
+    assert_eq!(mode(&bundle.join("tablet.key")), 0o600);
+    assert!(!c.join(".config").exists(), "no server files on a client");
+
+    // scp を使わずに、1 つの文字列だけでもつながる。ファイルは置かない
+    let secret = fs::read_to_string(clients.join("tablet/secret")).unwrap();
+    assert_eq!(mode(&clients.join("tablet/secret")), 0o600);
+    let ctl = |secret: &str, extra: &[(&str, &str)]| {
+        Command::new(env!("CARGO_BIN_EXE_toboe"))
+            .args(["ctl", "profiles"])
+            .env_clear()
+            .env("TOBOE_CLIENT", secret)
+            .envs(extra.iter().copied())
+            .output()
+            .unwrap()
+    };
+    let o = ctl(&secret, &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "claude\tclaude\tdefault\n",
+        "{o:?}"
+    );
+    // 壊れていたら断り、中身は出さない
+    let cut = &secret[..secret.len() / 2];
+    let o = ctl(cut, &[]);
+    let e = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(!o.status.success() && e.contains("TOBOE_CLIENT"), "{e}");
+    assert!(!e.contains(&cut[7..40]), "{e}");
+    // 個別の指定が優先。証明書と鍵は、片方だけでは差し替えられない
+    assert!(
+        !ctl(&secret, &[("TOBOE_URL", "127.0.0.1:1")])
+            .status
+            .success()
+    );
+    let o = ctl(&secret, &[("TOBOE_CERT", "/nonexistent")]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("both --cert and --key"));
+
+    // もう一度：実行ファイルだけを更新する。証明書は、黙って上書きしない
+    ok(client(&[]));
+    assert!(
+        !client(&["--from", "me@host", "--client", "tablet"])
+            .status
+            .success()
+    );
+    assert_eq!(fs::read(bundle.join("tablet.key")).unwrap(), key);
+    cleanup(&s);
+    cleanup(&c);
 }
