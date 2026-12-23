@@ -472,7 +472,7 @@ impl Runtime for HerdrRuntime {
         let pane = self.find(&h.session_id).await?;
         // 画面が変わっていたら、問い合わせは古い。別の質問に答えてしまわないよう、送らない
         let text = self.read_visible(&pane.pane_id).await?;
-        if screen_hash(&text) != inquiry.screen_hash {
+        if visible_hash(&text) != inquiry.screen_hash {
             return Err(RuntimeError::InquiryStale);
         }
         self.send_keys_to(&pane.pane_id, keys).await
@@ -486,7 +486,7 @@ impl Runtime for HerdrRuntime {
     async fn snapshot(&self, h: &RuntimeHandle) -> Result<Snapshot, RuntimeError> {
         let pane = self.find(&h.session_id).await?;
         let text = self.read_visible(&pane.pane_id).await?;
-        let hash = screen_hash(&text);
+        let hash = visible_hash(&text);
         Ok(Snapshot {
             text,
             hash,
@@ -548,6 +548,22 @@ pub fn screen_hash(text: &str) -> [u8; 32] {
     Sha256::digest(text.as_bytes()).into()
 }
 
+/// 端末の画面のハッシュ。行頭の `●` の点滅を無視する。
+///
+/// Claude Code は、許可を待つ間も、実行中のツールの行頭の `●` を点滅させる（消えている間は空白）。
+/// そのまま比べると、同じ質問が数秒ごとに別の問い合わせになり、読んでから答えることができない。
+/// 無視するのは、この 1 文字だけ。コマンドや選択肢が変われば、ハッシュも変わる。
+pub fn visible_hash(text: &str) -> [u8; 32] {
+    let steady: Vec<String> = text
+        .split('\n')
+        .map(|line| match line.strip_prefix('●') {
+            Some(rest) => format!(" {rest}"),
+            None => line.to_string(),
+        })
+        .collect();
+    screen_hash(&steady.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +581,25 @@ mod tests {
         // エージェントが検知されていなければ、状態に関わらず `starting`
         assert_eq!(map_status("idle", None), Status::Starting);
         assert_eq!(map_status("blocked", None), Status::Starting);
+    }
+
+    #[test]
+    fn only_the_blinking_marker_is_ignored_when_comparing_screens() {
+        let on = "● Creating a.txt\n  $ echo hi\n ❯ 1. Yes\n   4. No";
+        let off = "  Creating a.txt\n  $ echo hi\n ❯ 1. Yes\n   4. No";
+        assert_ne!(screen_hash(on), screen_hash(off));
+        assert_eq!(visible_hash(on), visible_hash(off));
+        // 点滅していない画面では、`screen_hash` と同じ
+        assert_eq!(visible_hash(off), screen_hash(off));
+        // 質問、選択肢、選択の位置が変われば、別の画面。行の途中の `●` も、区別する
+        for other in [
+            on.replace("echo hi", "rm -rf x"),
+            on.replace("1. Yes", "1. Always"),
+            on.replace(" ❯ 1. Yes\n   4. No", "   1. Yes\n ❯ 4. No"),
+            on.replace("echo hi", "echo ●"),
+        ] {
+            assert_ne!(visible_hash(on), visible_hash(&other), "{other}");
+        }
     }
 
     fn sid() -> SessionId {

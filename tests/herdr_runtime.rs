@@ -199,7 +199,7 @@ async fn full_session_lifecycle_against_a_real_herdr() {
         Err(RuntimeError::InvalidKey(_))
     ));
     let snap = rt.snapshot(&handle).await.unwrap();
-    assert_eq!(snap.hash, toboe::runtime::herdr::screen_hash(&snap.text));
+    assert_eq!(snap.hash, toboe::runtime::herdr::visible_hash(&snap.text));
 
     // --- 指示：エージェントの入力に、1 行として届く ---
     rt.prompt(&handle, "hello agent").await.unwrap();
