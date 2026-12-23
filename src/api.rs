@@ -620,7 +620,7 @@ struct Accepted {
 #[derive(Serialize)]
 struct Screen {
     text: String,
-    /// 画面の SHA-256（16 進）。
+    /// 画面の SHA-256（16 進）。端末の画面では、行頭の `●` の点滅を無視する。
     hash: String,
 }
 

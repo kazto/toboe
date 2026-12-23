@@ -119,7 +119,7 @@ impl Runtime for Fake {
             }
         };
         if *self.force_stale.lock().unwrap()
-            || toboe::runtime::herdr::screen_hash(&text) != inquiry.screen_hash
+            || toboe::runtime::herdr::visible_hash(&text) != inquiry.screen_hash
         {
             return Err(RuntimeError::InquiryStale);
         }
@@ -155,7 +155,7 @@ impl Runtime for Fake {
                 s.clone()
             }
         };
-        let hash = toboe::runtime::herdr::screen_hash(&text);
+        let hash = toboe::runtime::herdr::visible_hash(&text);
         Ok(Snapshot {
             text,
             hash,
@@ -2066,6 +2066,25 @@ async fn a_screen_that_changed_at_the_last_moment_is_not_answered() {
     *a.fake.force_stale.lock().unwrap() = false;
     let (st, v) = answer(&a, &id, &q, r#"{"keys":["1"]}"#).await;
     assert_eq!((st, code(&v)), (StatusCode::CONFLICT, "inquiry_not_open"));
+}
+
+/// Claude Code は、許可を待つ間も、行頭の `●` を点滅させる。同じ質問なので、読んだ ID で答えられる。
+#[tokio::test]
+async fn a_blinking_marker_does_not_replace_the_inquiry() {
+    let a = app("");
+    let id = a.create().await;
+    a.fake.set(&id, Status::Blocked);
+    *a.fake.screen.lock().unwrap() = "● Creating a.txt\n 1. Yes\n 4. No".into();
+    let q = inquiries(&a, &id).await[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    *a.fake.screen.lock().unwrap() = "  Creating a.txt\n 1. Yes\n 4. No".into();
+    let list = inquiries(&a, &id).await;
+    assert_eq!((list.len(), &list[0]["id"]), (1, &json!(q)));
+    let (st, v) = answer(&a, &id, &q, r#"{"keys":["1"]}"#).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(a.fake.answers.lock().unwrap().as_slice(), [["1"]]);
 }
 
 /// 画面が変わったことを、回答の前の確認で見つけた場合も、古い問い合わせには送らない。
