@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::auth::spki_sha256;
+use crate::bundle::Bundle;
 use crate::config::{Config, Spki, valid_client_name};
 
 #[derive(Debug, thiserror::Error)]
@@ -233,6 +234,9 @@ usage:
       print the SPKI SHA-256 to put in `spki_sha256`
   toboe cert revoke <name> --config <path>
       remove the client from the allow list (then reload: systemctl reload toboe.service)
+  toboe cert bundle --url <host:port> --ca <pem> --cert <pem> --key <pem>
+      print one string with everything a client needs; give it to `toboe ctl` as TOBOE_CLIENT.
+      It contains the private key and is not encrypted: treat it as a secret
   toboe cert export <name> --cert <pem> --key <pem> --p12 <path> [--ca-cert <pem>] [--password-file <path>] [--aes]
       write a PKCS#12 file (0600) for a phone. The password is read twice from the terminal,
       or once from --password-file or standard input. It is not taken from arguments or the environment.
@@ -274,7 +278,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), CertError> {
     };
     let Some((cmd, rest)) = args.split_first() else {
         return Err(invalid(
-            "a subcommand is required (issue, fingerprint, revoke, export)",
+            "a subcommand is required (issue, fingerprint, revoke, bundle, export)",
         ));
     };
     match cmd.as_str() {
@@ -366,6 +370,32 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), CertError> {
                 "reload to apply and cut its open connections: systemctl reload toboe.service"
             )
             .map_err(w)
+        }
+        "bundle" => {
+            let (pos, named) = flags(rest, &["url", "ca", "cert", "key"])?;
+            if !pos.is_empty() {
+                return Err(invalid(
+                    "usage: toboe cert bundle --url .. --ca .. --cert .. --key ..",
+                ));
+            }
+            let need = |k: &str| {
+                named
+                    .iter()
+                    .find(|(n, _)| n == k)
+                    .map(|(_, v)| v.as_str())
+                    .ok_or_else(|| invalid(format!("--{k} is required")))
+            };
+            let pem = |k: &str| read(Path::new(need(k)?));
+            let b = Bundle {
+                url: need("url")?.to_string(),
+                ca: pem("ca")?,
+                cert: pem("cert")?,
+                key: pem("key")?,
+            };
+            key_matches_cert(&b.cert, &b.key)?;
+            // 使えない文字列を配らないように、接続に使う形にできることを確かめる
+            crate::ctl::check_bundle(&b).map_err(|e| invalid(e.to_string()))?;
+            writeln!(out, "{}", b.encode()).map_err(w)
         }
         "export" => export_cmd(rest, out),
         other => Err(invalid(format!("unknown subcommand: {other}"))),

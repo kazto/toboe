@@ -300,6 +300,39 @@ fn adds_a_client_and_installs_it_on_another_machine() {
     assert_eq!(mode(&bundle.join("tablet.key")), 0o600);
     assert!(!c.join(".config").exists(), "no server files on a client");
 
+    // scp を使わずに、1 つの文字列だけでもつながる。ファイルは置かない
+    let secret = fs::read_to_string(clients.join("tablet/secret")).unwrap();
+    assert_eq!(mode(&clients.join("tablet/secret")), 0o600);
+    let ctl = |secret: &str, extra: &[(&str, &str)]| {
+        Command::new(env!("CARGO_BIN_EXE_toboe"))
+            .args(["ctl", "profiles"])
+            .env_clear()
+            .env("TOBOE_CLIENT", secret)
+            .envs(extra.iter().copied())
+            .output()
+            .unwrap()
+    };
+    let o = ctl(&secret, &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "claude\tclaude\tdefault\n",
+        "{o:?}"
+    );
+    // 壊れていたら断り、中身は出さない
+    let cut = &secret[..secret.len() / 2];
+    let o = ctl(cut, &[]);
+    let e = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(!o.status.success() && e.contains("TOBOE_CLIENT"), "{e}");
+    assert!(!e.contains(&cut[7..40]), "{e}");
+    // 個別の指定が優先。証明書と鍵は、片方だけでは差し替えられない
+    assert!(
+        !ctl(&secret, &[("TOBOE_URL", "127.0.0.1:1")])
+            .status
+            .success()
+    );
+    let o = ctl(&secret, &[("TOBOE_CERT", "/nonexistent")]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("both --cert and --key"));
+
     // もう一度：実行ファイルだけを更新する。証明書は、黙って上書きしない
     ok(client(&[]));
     assert!(

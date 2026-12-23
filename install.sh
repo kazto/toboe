@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # toboe を入れる。root は要らない。
 #   ./install.sh                                    サーバ（エージェントを動かすマシン）
-#   ./install.sh --client-only --from <user>@<host>  クライアント（手元の端末）
+#   ./install.sh --client-only                      クライアント（接続の情報は、環境変数 TOBOE_CLIENT）
 #   ./install.sh --add-client <名前>                サーバで、端末を足す
 # もう一度実行すると、実行ファイル（サーバでは unit も）を更新する。設定・CA・証明書があれば、そのまま使う。
 set -euo pipefail
@@ -21,9 +21,10 @@ usage() {
   設定が既にあるとき、--listen・--workspace-root・--client は使えない（設定ファイルを直す）。
 
 クライアント:
+  環境変数 TOBOE_CLIENT に、サーバで作った文字列（clients/<名前>/secret の中身）があれば、それを使う。
   --from <user@host>        サーバから、証明書一式を scp で ~/toboe-client に取ってくる
   --client <名前>           取ってくる端末の名前（既定は laptop）
-  --from を省くと、実行ファイルだけを入れて、~/toboe-client があれば接続を確かめる。
+  どちらも無ければ、実行ファイルだけを入れる（~/toboe-client があれば、接続を確かめる）。
 
 共通:
   --binary <path>           ビルドせずに、この実行ファイルを使う
@@ -300,6 +301,9 @@ export TOBOE_CA="\$TOBOE_DIR/ca.crt"
 export TOBOE_CERT="\$TOBOE_DIR/$CLIENT.crt"
 export TOBOE_KEY="\$TOBOE_DIR/$CLIENT.key"
 ENV
+  # 同じものを 1 つの文字列にしたもの。画面には出さない（秘密鍵が入っている）
+  "$TOBOE" cert bundle --url "$LISTEN" --ca "$CLIENT_DIR/ca.crt" --cert "$CLIENT_DIR/$CLIENT.crt" \
+    --key "$CLIENT_DIR/$CLIENT.key" > "$CLIENT_DIR/secret"
 }
 
 # CLIENT_DIR の証明書で、API につながるか
@@ -310,8 +314,14 @@ bundle_works() {
 
 client_steps() { # client_steps <サーバのアドレス>
   cat <<STEPS
-     git clone https://github.com/kazto/toboe.git && cd toboe
-     ./install.sh --client-only --client $CLIENT --from $(id -un)@$1
+     次のファイルの中身（1 行）を、端末の環境変数 TOBOE_CLIENT に、シークレットとして登録する。
+     秘密鍵が入っているので、チャットやログに貼らない
+       $CLIENT_DIR/secret
+     そのあと、端末で
+       git clone https://github.com/kazto/toboe.git && cd toboe
+       ./install.sh --client-only
+     ssh でつながる端末なら、シークレットの代わりに、ファイルを取ってくることもできる
+       ./install.sh --client-only --client $CLIENT --from $(id -un)@$1
 STEPS
 }
 
@@ -463,8 +473,16 @@ install_client() {
     *":$HOME/.local/bin:"*) ;;
     *) warn "$HOME/.local/bin が PATH に無い。シェルの設定に足す" ;;
   esac
+  if [ -z "$FROM" ] && [ -n "${TOBOE_CLIENT:-}" ]; then
+    # 個別の指定が優先されるので、外してから確かめる
+    env -u TOBOE_URL -u TOBOE_CA -u TOBOE_CERT -u TOBOE_KEY "$TOBOE" ctl profiles >/dev/null ||
+      die "toboe は入れたが、サーバにつながらない。TOBOE_CLIENT の値と、このマシンからサーバに届くかを確かめる"
+    say "TOBOE_CLIENT で、サーバにつながることを確かめた"
+    printf '\n使い方:\n  toboe ctl start claude <フォルダ>\n'
+    return
+  fi
   if [ ! -f "$BUNDLE/env" ]; then
-    say "toboe を入れた。証明書一式がまだ無いので、--from <user@host> を付けて、もう一度実行する"
+    say "toboe を入れた。接続の情報がまだ無いので、環境変数 TOBOE_CLIENT を設定するか、--from <user@host> を付けて、もう一度実行する"
     return
   fi
   # shellcheck disable=SC1091 # サーバの install.sh が作ったもの

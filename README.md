@@ -43,7 +43,7 @@ toboe ctl ──HTTPS（mTLS）──▶ toboe ──▶ herdr ──▶ bwrap �
 bwrap --ro-bind / / --unshare-net true
 ```
 
-手元の端末（Linux）に要るのは、ビルドのための Rust と、証明書を受け取るための `scp` だけです。サーバと同じ `toboe` の実行ファイルを、`toboe ctl` として使います。端末からリモートマシンへは、Tailscale や WireGuard などの閉じたネットワークで届くようにしてください。
+手元の端末（Linux）に要るのは、ビルドのための Rust だけです。サーバと同じ `toboe` の実行ファイルを、`toboe ctl` として使います。端末からリモートマシンへは、Tailscale や WireGuard などの閉じたネットワークで届くようにしてください。
 
 ## インストール
 
@@ -72,17 +72,28 @@ CLAUDE_CONFIG_DIR=~/.local/share/toboe/agents/claude claude
 ./install.sh --listen 100.64.0.10 --workspace-root ~/src
 ```
 
-### クライアント（手元の端末）
+### クライアント（手元の端末や、クラウドの VM）
 
-サーバに `ssh` でつながる端末で実行します。
+接続に要るものは、1 つの文字列にまとまっています。サーバの `~/.config/toboe-ca/clients/<端末名>/secret` です（サーバを入れたときに、`laptop` という名前の端末が登録されます）。
+
+1. その中身（1 行）を、クライアントの環境変数 `TOBOE_CLIENT` に設定します。シークレットを登録できる環境なら、そこに入れます
+2. クライアントで、`toboe` を入れて、つながることを確かめます
+
+   ```sh
+   git clone https://github.com/kazto/toboe.git
+   cd toboe
+   ./install.sh --client-only
+   ```
+
+**この文字列は、秘密鍵そのものです。** 暗号化はしていません。チャットやログ、リポジトリに書かないでください。漏れたら、[端末を外して](#端末を管理する)ください。端末ごとに別のものを作っておくと、1 つだけを外せます。
+
+クライアントからサーバの待ち受けアドレスへ、直接届く必要があります。`toboe ctl` は、HTTP プロキシを通れません。
+
+サーバに `ssh` でつながる端末なら、文字列の代わりに、ファイルを取ってくることもできます。このときは、使う前に `. ~/toboe-client/env` を実行します。
 
 ```sh
-git clone https://github.com/kazto/toboe.git
-cd toboe
 ./install.sh --client-only --from <user>@<サーバ>
 ```
-
-`toboe` をビルドし、サーバから証明書一式を `~/toboe-client` に取ってきて、つながることを確かめます。サーバを入れたときに登録される端末の名前は `laptop` です。2 台目からは、[端末を足して](#端末を管理する)から、`--client <名前>` を付けて実行します。
 
 ### 更新
 
@@ -92,11 +103,9 @@ cd toboe
 
 ## 使い方
 
-手元の端末で、接続先と証明書を読み込みます。
+環境変数 `TOBOE_CLIENT` を設定した端末で実行します。
 
 ```sh
-. ~/toboe-client/env
-
 toboe ctl profiles     # 起動できるプロファイルが出れば、つながっている
 ```
 
@@ -155,7 +164,7 @@ toboe ctl answer "$ID" latest --option "選択肢の ID"
 | `stop <id>` | セッションを止める |
 | `events [<id>]` | 出来事を流し続ける。ID を省くと全セッション |
 
-接続の設定は、`--url`、`--ca`、`--cert`、`--key` でも渡せます。`--json` を付けると、応答を JSON のまま出します。これらの共通オプションは、コマンドの前に書きます（例: `toboe ctl --json ls`）。
+接続の設定は、`--url`、`--ca`、`--cert`、`--key`（または `TOBOE_URL`、`TOBOE_CA`、`TOBOE_CERT`、`TOBOE_KEY`）でも渡せます。`TOBOE_CLIENT` より優先されます。`--json` を付けると、応答を JSON のまま出します。これらの共通オプションは、コマンドの前に書きます（例: `toboe ctl --json ls`）。
 
 ### セッションの状態
 
@@ -187,6 +196,8 @@ toboe ctl answer "$ID" latest --option "選択肢の ID"
 | `GET /v1/sessions/{id}/inquiries`、`POST /v1/sessions/{id}/inquiries/{iid}` | `inquiries`、`answer` |
 | `GET /v1/events`、`GET /v1/sessions/{id}/events` | `events`（SSE） |
 
+`curl` では、証明書をファイルで渡します（サーバの `clients/<端末名>/` にあります）。
+
 ```sh
 curl --cacert "$TOBOE_CA" --cert "$TOBOE_CERT" --key "$TOBOE_KEY" "https://$TOBOE_URL/v1/sessions"
 ```
@@ -201,11 +212,7 @@ curl --cacert "$TOBOE_CA" --cert "$TOBOE_CERT" --key "$TOBOE_KEY" "https://$TOBO
 ./install.sh --add-client my-desktop
 ```
 
-そのあと、追加した端末で実行します。
-
-```sh
-./install.sh --client-only --client my-desktop --from <user>@<サーバ>
-```
+できた `~/.config/toboe-ca/clients/my-desktop/secret` を、[クライアント](#クライアント手元の端末やクラウドの-vm)の手順で渡します。
 
 **外す**: 端末をなくしたときも同じです。`reload` すると、開いている接続も切れます。
 
