@@ -181,6 +181,17 @@ toboe ctl answer "$ID" latest --option "選択肢の ID"
 
 `stopping`、`exited`、`lost` のセッションには、指示や回答を送れません。
 
+### AI エージェントから使う
+
+手元や VM の AI エージェントに `toboe ctl` の使い方を教えるスキルが、[skills/toboe](skills/toboe/SKILL.md) にあります。起動、指示、完了待ち、許可の問い合わせの判断、エラーへの対処をまとめたものです。フォルダごと、エージェントがスキルを読む場所に置きます。Claude Code なら次のとおりです。
+
+```sh
+mkdir -p ~/.claude/skills
+cp -r skills/toboe ~/.claude/skills/
+```
+
+スキルの仕組みがないエージェントには、`SKILL.md` を読むように指示します。エージェントに渡す端末は、専用のものを[足して](#端末を管理する)おくと、記録を見分けられ、その端末だけを外せます。
+
 ### HTTP で直接呼ぶ
 
 `toboe ctl` は、次の API を呼んでいます。
