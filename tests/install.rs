@@ -454,7 +454,7 @@ esac"#,
         format!("\"{d}\"]"),
         format!("GH_CONFIG_DIR = \"{d}/gh\""),
         format!("GIT_CONFIG_GLOBAL = \"{d}/gitconfig\""),
-        format!("PATH = \"{d}/bin:"),
+        format!("npm/bin:{d}/bin:/usr/local/bin:"),
     ] {
         assert!(added.contains(&want), "{want}\n{added}");
     }
@@ -495,5 +495,87 @@ esac"#,
     assert!(!setup("\n", &[]).status.success());
     assert_eq!(fs::read_to_string(&conf_path).unwrap(), mine);
     assert_eq!(files(), after_first);
+    cleanup(&h);
+}
+
+#[test]
+fn sets_up_the_tools_of_mise_without_showing_its_config() {
+    if !bwrap_works() {
+        eprintln!("skipped: bwrap does not work here");
+        return;
+    }
+    let h = home("tools");
+    script(&h.join("npm/bin/claude"), "echo 1.0");
+    let bin = h.join("npm/bin");
+    let conf = fresh(&h, &bin);
+    let setup = || {
+        run(
+            &h,
+            &bin,
+            &[&["--setup-mise", "--no-start"], &BINARY[..]].concat(),
+        )
+    };
+    let data = h.join(".local/share/mise");
+    // 偽の mise：中で動くときは、見えるべきものと、見えてはいけないものを確かめる
+    script(
+        &h.join("stub/mise"),
+        r#"case "$1" in
+ls) cat "$HOME/ls.json" ;;
+exec)
+  [ ! -e "$HOME/.config/mise" ] && [ ! -e "$HOME/.cargo/credentials.toml" ] || exit 1
+  [ -x "$HOME/.cargo/bin/cargo" ] && [ -d "$HOME/.rustup/toolchains" ] || exit 1
+  grep -q node "$MISE_GLOBAL_CONFIG_FILE" && [ "$(tool)" = ok ] ;;
+*) exit 1 ;;
+esac"#,
+    );
+    let ls = |tool: &str| {
+        fs::write(
+            h.join("ls.json"),
+            format!(
+                r#"{{"{tool}":[{{"version":"1","requested_version":"latest","installed":true}}]}}"#
+            ),
+        )
+        .unwrap();
+    };
+    ls("node");
+    // ツールが無ければ、断る
+    assert!(!setup().status.success());
+
+    script(&data.join("shims/tool"), "echo ok");
+    fs::create_dir_all(data.join("installs/rust")).unwrap();
+    script(&h.join(".cargo/bin/cargo"), "echo 1.0");
+    fs::write(h.join(".cargo/credentials.toml"), "secret").unwrap();
+    fs::create_dir_all(h.join(".config/mise")).unwrap();
+    symlink(h.join(".cargo/bin"), data.join("installs/rust/stable")).unwrap();
+    // 中で足りないものがあれば、設定を変えない
+    let conf_path = h.join(".config/toboe/config.toml");
+    assert!(!setup().status.success());
+    assert_eq!(fs::read_to_string(&conf_path).unwrap(), conf);
+
+    fs::create_dir_all(h.join(".rustup/toolchains")).unwrap();
+    ok(setup());
+    let added = fs::read_to_string(&conf_path).unwrap();
+    let mise_dir = h.join(".local/share/toboe/agents/mise");
+    for want in [
+        format!("\"{}\"", data.join("installs").display()),
+        format!("\"{}\"", h.join(".cargo/bin").display()),
+        format!("\"{}\"", h.join("stub/mise").display()),
+        format!(
+            "MISE_GLOBAL_CONFIG_FILE = \"{}/config.toml\"",
+            mise_dir.display()
+        ),
+        format!("npm/bin:{}/shims:/usr/local/bin:", data.display()),
+    ] {
+        assert!(added.contains(&want), "{want}\n{added}");
+    }
+    assert!(!added.contains(&format!("\"{}\"", h.join(".cargo").display())));
+
+    // もう一度：設定は変わらない。ツールの一覧は、普通の更新でも書き直す
+    ok(setup());
+    assert_eq!(fs::read_to_string(&conf_path).unwrap(), added);
+    ls("node-new");
+    ok(install(&h, &bin, &[]));
+    let tools = fs::read_to_string(mise_dir.join("config.toml")).unwrap();
+    assert!(tools.contains("node-new"), "{tools}");
     cleanup(&h);
 }
