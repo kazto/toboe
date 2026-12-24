@@ -68,6 +68,7 @@ agent = "claude"
 workspace_roots = ["/var/lib/toboe-agent/src"]
 # エージェントに渡す環境変数。CLAUDE_CONFIG_DIR で、設定・認証・.claude.json の置き場所が、専用の場所に切り替わる
 env = { CLAUDE_CONFIG_DIR = "/home/toboe/.local/share/toboe/agents/claude" }
+# GitHub を使わせるときは、./install.sh --setup-github が、share_ro と env に必要なものを足す（README）
 # env_pass = ["ANTHROPIC_API_KEY"]   # 名前だけ書く。値は toboe の環境から取り、設定にも画面にも出ない
 permission_mode = "default"   # default / plan 以外は allow_unsafe = true が必要
 stop_keys = ["ctrl+c", "ctrl+c"]

@@ -344,3 +344,156 @@ fn adds_a_client_and_installs_it_on_another_machine() {
     cleanup(&s);
     cleanup(&c);
 }
+
+#[test]
+fn sets_up_github_with_a_dedicated_token() {
+    if !bwrap_works() {
+        eprintln!("skipped: bwrap does not work here");
+        return;
+    }
+    let h = home("github");
+    script(&h.join("npm/bin/claude"), "echo 1.0");
+    let bin = h.join("npm/bin");
+    // 偽の gh：good を含むトークンだけを受け取り、GH_CONFIG_DIR に置く
+    script(
+        &h.join("stub/gh"),
+        r#"case "$1 $2" in
+"auth login")
+  read -r t
+  case "$t" in *good*) ;; *) exit 1 ;; esac
+  echo "$t" > "$GH_CONFIG_DIR/hosts.yml" ;;
+"auth git-credential")
+  [ "$3" = get ] || exit 0
+  echo username=x; echo "password=$(cat "$GH_CONFIG_DIR/hosts.yml")" ;;
+*) exit 1 ;;
+esac"#,
+    );
+    fs::write(
+        h.join(".gitconfig"),
+        "[user]\n\tname = A \\\"B\\\" C\n\temail = a@example.invalid\n",
+    )
+    .unwrap();
+    let setup = |token: &str, args: &[&str]| {
+        use std::io::Write;
+        let mut c = Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
+            .args(["--setup-github", "--no-start"])
+            .args(BINARY)
+            .args(args)
+            .env_clear()
+            .env("HOME", &h)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}:/usr/bin:/bin",
+                    bin.display(),
+                    h.join("stub").display()
+                ),
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // 読まずに終わることもある
+        let _ = c.stdin.take().unwrap().write_all(token.as_bytes());
+        c.wait_with_output().unwrap()
+    };
+    let gh_dir = h.join(".local/share/toboe/agents/github");
+
+    // サーバを入れる前は断る
+    assert!(!setup("github_pat_good1\n", &[]).status.success());
+    let conf = fresh(&h, &bin);
+    let conf_path = h.join(".config/toboe/config.toml");
+
+    // 受け付けられないトークン、空のトークン、ほかのオプションとの組み合わせは断る
+    assert!(!setup("github_pat_bad\n", &[]).status.success());
+    assert!(!setup("", &[]).status.success());
+    assert!(
+        !setup("github_pat_good1\n", &["--client", "x"])
+            .status
+            .success()
+    );
+    assert!(!gh_dir.join("gh").exists());
+
+    let o = setup("github_pat_good1\n", &[]);
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    ok(o);
+    assert!(!out.contains("github_pat_good1"), "{out}");
+    let hosts = gh_dir.join("gh/hosts.yml");
+    assert_eq!(mode(&gh_dir), 0o700);
+    assert_eq!(mode(&hosts), 0o600);
+    let git = |args: &[&str]| {
+        let o = Command::new("git")
+            .args(args)
+            .current_dir("/")
+            .env("GIT_CONFIG_GLOBAL", gh_dir.join("gitconfig"))
+            .output()
+            .unwrap();
+        String::from_utf8(o.stdout).unwrap()
+    };
+    assert_eq!(git(&["config", "--global", "user.name"]), "A \"B\" C\n");
+    for url in [
+        "git@github.com:kazto/toboe.git",
+        "ssh://git@github.com/kazto/toboe.git",
+    ] {
+        assert_eq!(
+            git(&["ls-remote", "--get-url", url]),
+            "https://github.com/kazto/toboe.git\n"
+        );
+    }
+
+    // 設定に足して、前のものを残す
+    let d = gh_dir.display();
+    let added = fs::read_to_string(&conf_path).unwrap();
+    assert_eq!(mode(&conf_path), 0o600);
+    for want in [
+        format!("\"{d}\"]"),
+        format!("GH_CONFIG_DIR = \"{d}/gh\""),
+        format!("GIT_CONFIG_GLOBAL = \"{d}/gitconfig\""),
+        format!("PATH = \"{d}/bin:"),
+    ] {
+        assert!(added.contains(&want), "{want}\n{added}");
+    }
+    let files = || {
+        let mut v: Vec<_> = fs::read_dir(h.join(".config/toboe"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains("config"))
+            .collect();
+        v.sort();
+        v
+    };
+    let after_first = files();
+    assert_eq!(after_first.len(), 2, "{after_first:?}");
+    let backup = h.join(".config/toboe").join(&after_first[1]);
+    assert_eq!(fs::read_to_string(backup).unwrap(), conf);
+
+    // もう一度：失敗したら前のトークンが残り、空なら使い続け、通れば置き換わる。gitconfig は残す
+    let gitconfig = fs::read_to_string(gh_dir.join("gitconfig")).unwrap() + "# mine\n";
+    fs::write(gh_dir.join("gitconfig"), &gitconfig).unwrap();
+    assert!(!setup("github_pat_bad\n", &[]).status.success());
+    ok(setup("\n", &[]));
+    assert_eq!(fs::read_to_string(&hosts).unwrap(), "github_pat_good1\n");
+    let o = setup("github_pat_good2\n", &[]);
+    ok(o);
+    assert_eq!(fs::read_to_string(&hosts).unwrap(), "github_pat_good2\n");
+    assert_eq!(
+        fs::read_to_string(gh_dir.join("gitconfig")).unwrap(),
+        gitconfig
+    );
+    // 設定は、二重に足さない
+    assert_eq!(fs::read_to_string(&conf_path).unwrap(), added);
+    assert_eq!(files(), after_first);
+
+    // 利用者が別の値を書いていたら、変えずに断る
+    let mine = added.replace(&format!("{d}/gitconfig"), "/etc/gitconfig");
+    fs::write(&conf_path, &mine).unwrap();
+    assert!(!setup("\n", &[]).status.success());
+    assert_eq!(fs::read_to_string(&conf_path).unwrap(), mine);
+    assert_eq!(files(), after_first);
+    cleanup(&h);
+}

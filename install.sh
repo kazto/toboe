@@ -3,6 +3,7 @@
 #   ./install.sh                                    サーバ（エージェントを動かすマシン）
 #   ./install.sh --client-only                      クライアント（接続の情報は、環境変数 TOBOE_CLIENT）
 #   ./install.sh --add-client <名前>                サーバで、端末を足す
+#   ./install.sh --setup-github                     サーバで、エージェントが GitHub を使えるようにする
 # もう一度実行すると、実行ファイル（サーバでは unit も）を更新する。設定・CA・証明書があれば、そのまま使う。
 set -euo pipefail
 
@@ -12,6 +13,7 @@ usage() {
   ./install.sh [オプション]                       サーバに入れる
   ./install.sh --client-only [オプション]         手元の端末（クライアント）に入れる
   ./install.sh --add-client <名前> [--no-start]   サーバで、接続を許す端末を足す
+  ./install.sh --setup-github [--no-start]       サーバで、エージェントが gh と git で GitHub を使えるようにする
 
 サーバ:
   --listen <IP[:ポート]>    待ち受けるアドレス（省くと Tailscale のものを使う。なければ尋ねる。ポートは 8443）
@@ -19,6 +21,11 @@ usage() {
   --client <名前>           最初に登録する端末の名前（既定は laptop）
   --no-start                ファイルを置くだけで、systemd には触らない
   設定が既にあるとき、--listen・--workspace-root・--client は使えない（設定ファイルを直す）。
+
+GitHub（--setup-github）:
+  エージェント専用のトークンを尋ねる（画面には出ない。標準入力からも渡せる）。普段のトークンは使わない。
+  toboe を更新し、設定ファイルに必要な項目を足して、toboe を再起動する（動いているエージェントは止まらない）。
+  もう一度実行すると、トークンと gh を更新する。
 
 クライアント:
   環境変数 TOBOE_CLIENT に、サーバで作った文字列（clients/<名前>/secret の中身）があれば、それを使う。
@@ -53,8 +60,11 @@ while [ $# -gt 0 ]; do
       esac
       shift 2 ;;
     --no-start) START=0; shift ;;
+    --setup-github)
+      [ "$MODE" = server ] || die "--setup-github は、--add-client・--client-only と一緒に使えない"
+      MODE=github; shift ;;
     --client-only)
-      [ "$MODE" != add ] || die "--client-only は、--add-client と一緒に使えない"
+      [ "$MODE" = server ] || [ "$MODE" = client ] || die "--client-only は、--add-client・--setup-github と一緒に使えない"
       MODE=client; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "知らないオプション: $1" ;;
@@ -65,6 +75,7 @@ case "$MODE" in
   server) [ -z "$FROM" ] || die "--from は、--client-only と一緒に使う" ;;
   client) [ -z "$LISTEN$WS_ROOT" ] && [ "$START" = 1 ] || die "--listen・--workspace-root・--no-start は、サーバに入れるときだけ使える" ;;
   add) [ -z "$LISTEN$WS_ROOT$BINARY$FROM" ] || die "--add-client と一緒に使えるのは --no-start だけ" ;;
+  github) [ -z "$LISTEN$WS_ROOT$CLIENT$FROM" ] || die "--setup-github と一緒に使えるのは --binary と --no-start だけ" ;;
 esac
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -74,6 +85,7 @@ CA_DIR="$HOME/.config/toboe-ca"
 UNIT_DIR="$HOME/.config/systemd/user"
 DATA_DIR="$HOME/.local/share/toboe"
 AGENT_DIR="$DATA_DIR/agents/claude"
+GITHUB_DIR="$DATA_DIR/agents/github" # エージェントには、読み取り専用で見せる
 TOBOE="$HOME/.local/bin/toboe"
 BUNDLE="$HOME/toboe-client" # クライアントで、証明書一式を置く場所
 umask 077
@@ -439,6 +451,130 @@ $(client_steps "${LISTEN%:*}")
 NEXT
 }
 
+# ---- エージェントが GitHub を使えるようにする（サーバで実行する） ----
+
+setup_github() {
+  local c cmd real token='' tmp key value note
+  [ -f "$CONF" ] || die "先に ./install.sh で、サーバを入れる"
+  check_requirements
+  for c in gh git; do
+    command -v "$c" >/dev/null || die "$c が無い（gh: https://cli.github.com/）"
+  done
+  case "$HOME" in
+    *[\"\\]*|*$'\n'*) die "パスに、引用符・バックスラッシュ・改行は使えない" ;;
+  esac
+  cmd=$(type -P gh)
+  if [ "$(basename "$(readlink -f "$cmd")")" = mise ]; then
+    cmd=$(mise which gh) || die "mise で gh の場所が分からない"
+  fi
+  real=$(readlink -f "$cmd")
+
+  if [ -t 0 ]; then
+    cat <<'NOTE'
+エージェント専用のトークン（fine-grained personal access token）を使う。普段の gh のトークンは渡さない。
+  作る場所: https://github.com/settings/personal-access-tokens/new
+  対象:     エージェントに使わせるリポジトリだけ
+  権限:     Contents・Pull requests・Issues は Read and write、Actions は Read-only
+エージェントは、このトークンを読める。main への直接の push を防ぐには、GitHub の側でブランチを保護する。
+NOTE
+    [ ! -f "$GITHUB_DIR/gh/hosts.yml" ] || echo "空のまま Enter を押すと、今のトークンを使い続ける。"
+    printf 'トークン（画面には出ない）: '
+    IFS= read -r -s token || true
+    echo
+  else
+    IFS= read -r token || true
+  fi
+  if [ -z "$token" ]; then
+    [ -f "$GITHUB_DIR/gh/hosts.yml" ] || die "トークンが要る"
+  else
+    [[ "$token" =~ ^[A-Za-z0-9_]+$ ]] || die "トークンの形が正しくない"
+    case "$token" in
+      github_pat_*) ;;
+      *) warn "fine-grained のトークン（github_pat_ で始まる）ではない。広い権限を渡していないか確かめる" ;;
+    esac
+  fi
+
+  mkdir -p "$GITHUB_DIR"
+  chmod 700 "$GITHUB_DIR"
+  if [ -n "$token" ]; then
+    # GitHub で確かめてから、置き換える。キーリングは中から使えないので、ファイル（0600）に置く
+    tmp=$(mktemp -d "$GITHUB_DIR/.gh.XXXXXX")
+    if ! printf '%s\n' "$token" | env -u GH_TOKEN -u GITHUB_TOKEN -u GH_HOST GH_CONFIG_DIR="$tmp" \
+      "$cmd" auth login --hostname github.com --git-protocol https --insecure-storage --with-token; then
+      rm -rf "$tmp"
+      die "このトークンで GitHub にログインできない（上のメッセージを見る）。前の設定は変えていない"
+    fi
+    rm -rf "$GITHUB_DIR/gh"
+    mv "$tmp" "$GITHUB_DIR/gh"
+  fi
+
+  # ホームは中から見えない。版ごとに場所が変わる入れ方もあるので、本体を写す
+  case "$real" in
+    "$HOME"/*)
+      mkdir -p "$GITHUB_DIR/bin"
+      install -m755 "$real" "$GITHUB_DIR/bin/gh" ;;
+    *) rm -f "$GITHUB_DIR/bin/gh" ;;
+  esac
+
+  # 既にあれば、手で直したものとして残す
+  if [ ! -f "$GITHUB_DIR/gitconfig" ]; then
+    tmp=$(mktemp "$GITHUB_DIR/.gitconfig.XXXXXX")
+    for key in user.name user.email; do
+      if value=$(git config --global --get "$key"); then
+        git config --file "$tmp" "$key" "$value"
+      else
+        warn "git の $key が無い。$GITHUB_DIR/gitconfig に書く"
+      fi
+    done
+    # サンドボックスから SSH は使えないので、HTTPS に読み替える
+    git config --file "$tmp" --add url.https://github.com/.insteadOf git@github.com:
+    git config --file "$tmp" --add url.https://github.com/.insteadOf ssh://git@github.com/
+    # 空の値は、/etc/gitconfig などのヘルパーを打ち消す
+    git config --file "$tmp" --add credential.https://github.com.helper ''
+    git config --file "$tmp" --add credential.https://github.com.helper '!gh auth git-credential'
+    mv "$tmp" "$GITHUB_DIR/gitconfig"
+  fi
+
+  # 中で gh が動き、git に認証が渡ること（通信はしない）
+  printf 'protocol=https\nhost=github.com\n\n' |
+    bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs "$HOME" --ro-bind "$GITHUB_DIR" "$GITHUB_DIR" \
+      --unshare-pid --unshare-net --chdir / --clearenv --setenv HOME "$HOME" \
+      --setenv PATH "$GITHUB_DIR/bin:/usr/local/bin:/usr/bin:/bin" --setenv GIT_TERMINAL_PROMPT 0 \
+      --setenv GH_CONFIG_DIR "$GITHUB_DIR/gh" --setenv GIT_CONFIG_GLOBAL "$GITHUB_DIR/gitconfig" \
+      git credential fill >/dev/null ||
+    die "サンドボックスの中で、gh か git の認証が動かない（gh の場所: $cmd）"
+  say "サンドボックスの中で、gh と git の認証が動くことを確かめた（$GITHUB_DIR）"
+
+  # 設定を書き換える。写しで検査に通ってから、本物を置き換える（コメントは残る）
+  install_binary
+  tmp=$(mktemp "$CONF_DIR/.config.XXXXXX")
+  cat "$CONF" > "$tmp"
+  if ! note=$("$TOBOE" config share-github --config "$tmp" --dir "$GITHUB_DIR") ||
+    ! "$TOBOE" --config "$tmp" --check-config >/dev/null; then
+    rm -f "$tmp"
+    die "設定に足せない（上のメッセージを見る）。$CONF は変えていない"
+  fi
+  [ -z "$note" ] || warn "$note"
+  if cmp -s "$tmp" "$CONF"; then
+    say "設定には、もう書いてある（$CONF）"
+  else
+    c="$CONF.bak.$(date +%Y%m%d%H%M%S)"
+    cp -p "$CONF" "$c"
+    mv "$tmp" "$CONF"
+    say "設定に足した（$CONF。前のものは $c）"
+  fi
+  rm -f "$tmp"
+
+  install_units
+  if [ "$START" = 1 ]; then
+    say "toboe を再起動する"
+    start_services
+    say "済んだ。これから起動するセッションで、GitHub を使える（動いているセッションには、反映されない）"
+  else
+    warn "まだ反映していない。systemctl --user daemon-reload のあと、systemctl --user restart toboe.service を実行する"
+  fi
+}
+
 # ---- クライアント ----
 
 install_client() {
@@ -566,4 +702,5 @@ case "$MODE" in
   server) install_server ;;
   client) install_client ;;
   add) add_client ;;
+  github) setup_github ;;
 esac
