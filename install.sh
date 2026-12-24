@@ -13,7 +13,7 @@ usage() {
   ./install.sh [オプション]                       サーバに入れる
   ./install.sh --client-only [オプション]         手元の端末（クライアント）に入れる
   ./install.sh --add-client <名前> [--no-start]   サーバで、接続を許す端末を足す
-  ./install.sh --setup-github                    サーバで、エージェントが gh と git で GitHub を使えるようにする
+  ./install.sh --setup-github [--no-start]       サーバで、エージェントが gh と git で GitHub を使えるようにする
 
 サーバ:
   --listen <IP[:ポート]>    待ち受けるアドレス（省くと Tailscale のものを使う。なければ尋ねる。ポートは 8443）
@@ -24,7 +24,8 @@ usage() {
 
 GitHub（--setup-github）:
   エージェント専用のトークンを尋ねる（画面には出ない。標準入力からも渡せる）。普段のトークンは使わない。
-  設定ファイルは書き換えず、足す内容を表示する。もう一度実行すると、トークンと gh を更新する。
+  toboe を更新し、設定ファイルに必要な項目を足して、toboe を再起動する（動いているエージェントは止まらない）。
+  もう一度実行すると、トークンと gh を更新する。
 
 クライアント:
   環境変数 TOBOE_CLIENT に、サーバで作った文字列（clients/<名前>/secret の中身）があれば、それを使う。
@@ -60,7 +61,7 @@ while [ $# -gt 0 ]; do
       shift 2 ;;
     --no-start) START=0; shift ;;
     --setup-github)
-      [ "$MODE" = server ] || die "--setup-github は、ほかのオプションと一緒に使えない"
+      [ "$MODE" = server ] || die "--setup-github は、--add-client・--client-only と一緒に使えない"
       MODE=github; shift ;;
     --client-only)
       [ "$MODE" = server ] || [ "$MODE" = client ] || die "--client-only は、--add-client・--setup-github と一緒に使えない"
@@ -74,7 +75,7 @@ case "$MODE" in
   server) [ -z "$FROM" ] || die "--from は、--client-only と一緒に使う" ;;
   client) [ -z "$LISTEN$WS_ROOT" ] && [ "$START" = 1 ] || die "--listen・--workspace-root・--no-start は、サーバに入れるときだけ使える" ;;
   add) [ -z "$LISTEN$WS_ROOT$BINARY$FROM" ] || die "--add-client と一緒に使えるのは --no-start だけ" ;;
-  github) [ -z "$LISTEN$WS_ROOT$CLIENT$BINARY$FROM" ] && [ "$START" = 1 ] || die "--setup-github は、ほかのオプションと一緒に使えない" ;;
+  github) [ -z "$LISTEN$WS_ROOT$CLIENT$FROM" ] || die "--setup-github と一緒に使えるのは --binary と --no-start だけ" ;;
 esac
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -453,9 +454,10 @@ NEXT
 # ---- エージェントが GitHub を使えるようにする（サーバで実行する） ----
 
 setup_github() {
-  local c cmd real token='' tmp key value path_note=''
+  local c cmd real token='' tmp key value note
   [ -f "$CONF" ] || die "先に ./install.sh で、サーバを入れる"
-  for c in gh git bwrap; do
+  check_requirements
+  for c in gh git; do
     command -v "$c" >/dev/null || die "$c が無い（gh: https://cli.github.com/）"
   done
   case "$HOME" in
@@ -510,10 +512,7 @@ NOTE
   case "$real" in
     "$HOME"/*)
       mkdir -p "$GITHUB_DIR/bin"
-      install -m755 "$real" "$GITHUB_DIR/bin/gh"
-      path_note="
-   env の PATH の値の先頭に:
-     $GITHUB_DIR/bin:" ;;
+      install -m755 "$real" "$GITHUB_DIR/bin/gh" ;;
     *) rm -f "$GITHUB_DIR/bin/gh" ;;
   esac
 
@@ -546,25 +545,34 @@ NOTE
     die "サンドボックスの中で、gh か git の認証が動かない（gh の場所: $cmd）"
   say "サンドボックスの中で、gh と git の認証が動くことを確かめた（$GITHUB_DIR）"
 
-  if grep -vE '^[[:space:]]*#' "$CONF" | grep -F "\"$GITHUB_DIR/gh\"" >/dev/null; then
-    say "設定には、もう書いてある（$CONF）"
-    return
+  # 設定を書き換える。写しで検査に通ってから、本物を置き換える（コメントは残る）
+  install_binary
+  tmp=$(mktemp "$CONF_DIR/.config.XXXXXX")
+  cat "$CONF" > "$tmp"
+  if ! note=$("$TOBOE" config share-github --config "$tmp" --dir "$GITHUB_DIR") ||
+    ! "$TOBOE" --config "$tmp" --check-config >/dev/null; then
+    rm -f "$tmp"
+    die "設定に足せない（上のメッセージを見る）。$CONF は変えていない"
   fi
-  cat <<NEXT
+  [ -z "$note" ] || warn "$note"
+  if cmp -s "$tmp" "$CONF"; then
+    say "設定には、もう書いてある（$CONF）"
+  else
+    c="$CONF.bak.$(date +%Y%m%d%H%M%S)"
+    cp -p "$CONF" "$c"
+    mv "$tmp" "$CONF"
+    say "設定に足した（$CONF。前のものは $c）"
+  fi
+  rm -f "$tmp"
 
-残りの作業:
-
-1. $CONF に足す
-   [sandbox] の share_ro の [ ] の中に:
-     "$GITHUB_DIR"
-   使うプロファイル（[profiles.claude] など）の env の { } の中に（env は 1 行で書く）:
-     GH_CONFIG_DIR = "$GITHUB_DIR/gh", GIT_CONFIG_GLOBAL = "$GITHUB_DIR/gitconfig"$path_note
-
-2. 確かめて、反映する
-     $TOBOE --config $CONF --check-config && systemctl --user restart toboe.service
-
-3. 新しいセッションを起動する（動いているセッションには、反映されない）
-NEXT
+  install_units
+  if [ "$START" = 1 ]; then
+    say "toboe を再起動する"
+    start_services
+    say "済んだ。これから起動するセッションで、GitHub を使える（動いているセッションには、反映されない）"
+  else
+    warn "まだ反映していない。systemctl --user daemon-reload のあと、systemctl --user restart toboe.service を実行する"
+  fi
 }
 
 # ---- クライアント ----

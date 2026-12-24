@@ -39,7 +39,7 @@ pub enum CertError {
     Cert(String),
 }
 
-fn invalid(s: impl Into<String>) -> CertError {
+pub(crate) fn invalid(s: impl Into<String>) -> CertError {
     CertError::Invalid(s.into())
 }
 
@@ -165,7 +165,7 @@ pub fn remove_client(text: &str, name: &str) -> Result<(String, Spki), CertError
 }
 
 /// 設定として正しいことを確かめて返す（壊れた設定を書かない）。
-fn checked(text: String) -> Result<String, CertError> {
+pub(crate) fn checked(text: String) -> Result<String, CertError> {
     Config::parse(&text)
         .map_err(|e| invalid(format!("the edited config would be invalid: {e}")))?;
     Ok(text)

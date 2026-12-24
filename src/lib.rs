@@ -8,6 +8,7 @@ pub mod certs;
 pub mod config;
 pub mod ctl;
 pub mod events;
+pub mod github;
 pub mod idempotency;
 pub mod inquiries;
 pub mod limits;

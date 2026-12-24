@@ -376,13 +376,18 @@ esac"#,
     let setup = |token: &str, args: &[&str]| {
         use std::io::Write;
         let mut c = Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
-            .arg("--setup-github")
+            .args(["--setup-github", "--no-start"])
+            .args(BINARY)
             .args(args)
             .env_clear()
             .env("HOME", &h)
             .env(
                 "PATH",
-                format!("{}:/usr/bin:/bin", h.join("stub").display()),
+                format!(
+                    "{}:{}:/usr/bin:/bin",
+                    bin.display(),
+                    h.join("stub").display()
+                ),
             )
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -404,7 +409,7 @@ esac"#,
     assert!(!setup("github_pat_bad\n", &[]).status.success());
     assert!(!setup("", &[]).status.success());
     assert!(
-        !setup("github_pat_good1\n", &["--no-start"])
+        !setup("github_pat_good1\n", &["--client", "x"])
             .status
             .success()
     );
@@ -421,9 +426,6 @@ esac"#,
     let hosts = gh_dir.join("gh/hosts.yml");
     assert_eq!(mode(&gh_dir), 0o700);
     assert_eq!(mode(&hosts), 0o600);
-    // 設定は書き換えない
-    assert_eq!(fs::read_to_string(&conf_path).unwrap(), conf);
-
     let git = |args: &[&str]| {
         let o = Command::new("git")
             .args(args)
@@ -444,17 +446,31 @@ esac"#,
         );
     }
 
-    // 表示された内容を足すと、設定の検査に通る
+    // 設定に足して、前のものを残す
     let d = gh_dir.display();
-    let env = format!("GH_CONFIG_DIR = \"{d}/gh\", GIT_CONFIG_GLOBAL = \"{d}/gitconfig\"");
-    assert!(out.contains(&env), "{out}");
-    assert!(out.contains(&format!("{d}/bin:")), "{out}");
-    let added = conf
-        .replace("share_ro = [", &format!("share_ro = [\"{d}\", "))
-        .replace("env = { ", &format!("env = {{ {env}, "))
-        .replace("PATH = \"", &format!("PATH = \"{d}/bin:"));
-    fs::write(&conf_path, &added).unwrap();
-    ok(install(&h, &bin, &[]));
+    let added = fs::read_to_string(&conf_path).unwrap();
+    assert_eq!(mode(&conf_path), 0o600);
+    for want in [
+        format!("\"{d}\"]"),
+        format!("GH_CONFIG_DIR = \"{d}/gh\""),
+        format!("GIT_CONFIG_GLOBAL = \"{d}/gitconfig\""),
+        format!("PATH = \"{d}/bin:"),
+    ] {
+        assert!(added.contains(&want), "{want}\n{added}");
+    }
+    let files = || {
+        let mut v: Vec<_> = fs::read_dir(h.join(".config/toboe"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains("config"))
+            .collect();
+        v.sort();
+        v
+    };
+    let after_first = files();
+    assert_eq!(after_first.len(), 2, "{after_first:?}");
+    let backup = h.join(".config/toboe").join(&after_first[1]);
+    assert_eq!(fs::read_to_string(backup).unwrap(), conf);
 
     // もう一度：失敗したら前のトークンが残り、空なら使い続け、通れば置き換わる。gitconfig は残す
     let gitconfig = fs::read_to_string(gh_dir.join("gitconfig")).unwrap() + "# mine\n";
@@ -463,12 +479,21 @@ esac"#,
     ok(setup("\n", &[]));
     assert_eq!(fs::read_to_string(&hosts).unwrap(), "github_pat_good1\n");
     let o = setup("github_pat_good2\n", &[]);
-    assert!(!String::from_utf8_lossy(&o.stdout).contains("GH_CONFIG_DIR"));
     ok(o);
     assert_eq!(fs::read_to_string(&hosts).unwrap(), "github_pat_good2\n");
     assert_eq!(
         fs::read_to_string(gh_dir.join("gitconfig")).unwrap(),
         gitconfig
     );
+    // 設定は、二重に足さない
+    assert_eq!(fs::read_to_string(&conf_path).unwrap(), added);
+    assert_eq!(files(), after_first);
+
+    // 利用者が別の値を書いていたら、変えずに断る
+    let mine = added.replace(&format!("{d}/gitconfig"), "/etc/gitconfig");
+    fs::write(&conf_path, &mine).unwrap();
+    assert!(!setup("\n", &[]).status.success());
+    assert_eq!(fs::read_to_string(&conf_path).unwrap(), mine);
+    assert_eq!(files(), after_first);
     cleanup(&h);
 }
