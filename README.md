@@ -110,6 +110,19 @@ CLAUDE_CONFIG_DIR=~/.local/share/toboe/agents/claude claude
 
 トークンの期限が切れたとき、`gh` を更新したとき、プロファイルを足したときは、もう一度 `./install.sh --setup-github` を実行します。使うのをやめるときは、GitHub でトークンを取り消し、`config.toml` の `share_ro` と `env` から、`agents/github` を指すものを消します。
 
+### mise で入れたツールを使う
+
+ホームの中は見えないので、[mise](https://mise.jdx.dev/) で入れた `node`、`cargo` なども、そのままではエージェントから使えません。サーバで次を実行すると、読み取り専用で見えるようになります。設定への追記と再起動まで行い、そのあとに起動したセッションから使えます。
+
+```sh
+./install.sh --setup-mise
+```
+
+- プロジェクトの `mise.toml` や `.tool-versions` で指定した版も使えます。`[env]` などを含む `mise.toml` は、エージェントが中で `mise trust` を実行するまで使えません
+- **エージェントは、新しいツールや版を入れられません。** 先にサーバで `mise install` を実行します。`mise use -g` で足したときは、もう一度 `./install.sh --setup-mise` を実行します
+- プロジェクトの中での `npm install` や `cargo build` はできますが、ダウンロードのキャッシュはセッションごとに消えます
+- mise の `[env]` に書いた環境変数は、渡りません
+
 ### 更新
 
 **更新するとき**は、`git pull` のあと、サーバでは `./install.sh`、クライアントでは `./install.sh --client-only` を、もう一度実行します。設定と証明書はそのままで、動いているエージェントも止まりません。

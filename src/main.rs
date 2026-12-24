@@ -6,7 +6,7 @@ use toboe::config::Config;
 const USAGE: &str = "\
 usage: toboe --config <path> [--check-config]
        toboe cert <issue|fingerprint|revoke|export> ...
-       toboe config share-github --config <path> --dir <dir>   (used by install.sh --setup-github)
+       toboe config <share|mise-tools> ...          (edits the config; used by install.sh)
        toboe acp-host --socket <path> --allow <adapter> ...   (runs ACP adapters; see docs/design.md 7)
        toboe net-bridge --listen 127.0.0.1:<port> --socket <path>   (inside the sandbox; see #43)
        toboe ctl [options] <command> ...            (the client; run `toboe ctl` for help)
@@ -305,10 +305,10 @@ async fn main() -> ExitCode {
     }
 
     if argv.first().map(String::as_str) == Some("config") {
-        return match toboe::github::run(&argv[1..], &mut std::io::stdout()) {
+        return match toboe::config_edit::run(&argv[1..], &mut std::io::stdout()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("toboe: {e}\n\n{}", toboe::github::CONFIG_USAGE);
+                eprintln!("toboe: {e}\n\n{}", toboe::config_edit::CONFIG_USAGE);
                 ExitCode::FAILURE
             }
         };

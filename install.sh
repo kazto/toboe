@@ -4,6 +4,7 @@
 #   ./install.sh --client-only                      クライアント（接続の情報は、環境変数 TOBOE_CLIENT）
 #   ./install.sh --add-client <名前>                サーバで、端末を足す
 #   ./install.sh --setup-github                     サーバで、エージェントが GitHub を使えるようにする
+#   ./install.sh --setup-mise                       サーバで、エージェントが mise のツールを使えるようにする
 # もう一度実行すると、実行ファイル（サーバでは unit も）を更新する。設定・CA・証明書があれば、そのまま使う。
 set -euo pipefail
 
@@ -14,6 +15,7 @@ usage() {
   ./install.sh --client-only [オプション]         手元の端末（クライアント）に入れる
   ./install.sh --add-client <名前> [--no-start]   サーバで、接続を許す端末を足す
   ./install.sh --setup-github [--no-start]       サーバで、エージェントが gh と git で GitHub を使えるようにする
+  ./install.sh --setup-mise [--no-start]         サーバで、エージェントが mise で入れたツールを使えるようにする
 
 サーバ:
   --listen <IP[:ポート]>    待ち受けるアドレス（省くと Tailscale のものを使う。なければ尋ねる。ポートは 8443）
@@ -26,6 +28,10 @@ GitHub（--setup-github）:
   エージェント専用のトークンを尋ねる（画面には出ない。標準入力からも渡せる）。普段のトークンは使わない。
   toboe を更新し、設定ファイルに必要な項目を足して、toboe を再起動する（動いているエージェントは止まらない）。
   もう一度実行すると、トークンと gh を更新する。
+
+mise（--setup-mise）:
+  ツールを読み取り専用で見せる。設定への追記と再起動は、--setup-github と同じ。
+  mise use -g などでツールを足したら、./install.sh か ./install.sh --setup-mise を、もう一度実行する。
 
 クライアント:
   環境変数 TOBOE_CLIENT に、サーバで作った文字列（clients/<名前>/secret の中身）があれば、それを使う。
@@ -60,11 +66,11 @@ while [ $# -gt 0 ]; do
       esac
       shift 2 ;;
     --no-start) START=0; shift ;;
-    --setup-github)
-      [ "$MODE" = server ] || die "--setup-github は、--add-client・--client-only と一緒に使えない"
-      MODE=github; shift ;;
+    --setup-github|--setup-mise)
+      [ "$MODE" = server ] || die "$1 は、--add-client・--client-only・ほかの --setup-* と一緒に使えない"
+      MODE=${1#--setup-}; shift ;;
     --client-only)
-      [ "$MODE" = server ] || [ "$MODE" = client ] || die "--client-only は、--add-client・--setup-github と一緒に使えない"
+      [ "$MODE" = server ] || [ "$MODE" = client ] || die "--client-only は、--add-client・--setup-* と一緒に使えない"
       MODE=client; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "知らないオプション: $1" ;;
@@ -75,7 +81,7 @@ case "$MODE" in
   server) [ -z "$FROM" ] || die "--from は、--client-only と一緒に使う" ;;
   client) [ -z "$LISTEN$WS_ROOT" ] && [ "$START" = 1 ] || die "--listen・--workspace-root・--no-start は、サーバに入れるときだけ使える" ;;
   add) [ -z "$LISTEN$WS_ROOT$BINARY$FROM" ] || die "--add-client と一緒に使えるのは --no-start だけ" ;;
-  github) [ -z "$LISTEN$WS_ROOT$CLIENT$FROM" ] || die "--setup-github と一緒に使えるのは --binary と --no-start だけ" ;;
+  github|mise) [ -z "$LISTEN$WS_ROOT$CLIENT$FROM" ] || die "--setup-$MODE と一緒に使えるのは --binary と --no-start だけ" ;;
 esac
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -86,6 +92,7 @@ UNIT_DIR="$HOME/.config/systemd/user"
 DATA_DIR="$HOME/.local/share/toboe"
 AGENT_DIR="$DATA_DIR/agents/claude"
 GITHUB_DIR="$DATA_DIR/agents/github" # エージェントには、読み取り専用で見せる
+MISE_DIR="$DATA_DIR/agents/mise"     # 同じ
 TOBOE="$HOME/.local/bin/toboe"
 BUNDLE="$HOME/toboe-client" # クライアントで、証明書一式を置く場所
 umask 077
@@ -454,7 +461,7 @@ NEXT
 # ---- エージェントが GitHub を使えるようにする（サーバで実行する） ----
 
 setup_github() {
-  local c cmd real token='' tmp key value note
+  local c cmd real token='' tmp key value
   [ -f "$CONF" ] || die "先に ./install.sh で、サーバを入れる"
   check_requirements
   for c in gh git; do
@@ -545,11 +552,21 @@ NOTE
     die "サンドボックスの中で、gh か git の認証が動かない（gh の場所: $cmd）"
   say "サンドボックスの中で、gh と git の認証が動くことを確かめた（$GITHUB_DIR）"
 
-  # 設定を書き換える。写しで検査に通ってから、本物を置き換える（コメントは残る）
   install_binary
+  local add=(--ro "$GITHUB_DIR" --env "GH_CONFIG_DIR=$GITHUB_DIR/gh" --env "GIT_CONFIG_GLOBAL=$GITHUB_DIR/gitconfig")
+  [ ! -f "$GITHUB_DIR/bin/gh" ] || add+=(--path "$GITHUB_DIR/bin")
+  apply_config "GitHub" "${add[@]}"
+}
+
+# ---- 設定に足して、反映する（--setup-github と --setup-mise） ----
+
+apply_config() { # apply_config <使えるようになるもの> <toboe config share の引数>...
+  local what=$1 tmp note bak
+  shift
+  # 写しで検査に通ってから、本物を置き換える（コメントは残る）
   tmp=$(mktemp "$CONF_DIR/.config.XXXXXX")
   cat "$CONF" > "$tmp"
-  if ! note=$("$TOBOE" config share-github --config "$tmp" --dir "$GITHUB_DIR") ||
+  if ! note=$("$TOBOE" config share --config "$tmp" "$@") ||
     ! "$TOBOE" --config "$tmp" --check-config >/dev/null; then
     rm -f "$tmp"
     die "設定に足せない（上のメッセージを見る）。$CONF は変えていない"
@@ -558,10 +575,10 @@ NOTE
   if cmp -s "$tmp" "$CONF"; then
     say "設定には、もう書いてある（$CONF）"
   else
-    c="$CONF.bak.$(date +%Y%m%d%H%M%S)"
-    cp -p "$CONF" "$c"
+    bak="$CONF.bak.$(date +%Y%m%d%H%M%S)"
+    cp -p "$CONF" "$bak"
     mv "$tmp" "$CONF"
-    say "設定に足した（$CONF。前のものは $c）"
+    say "設定に足した（$CONF。前のものは $bak）"
   fi
   rm -f "$tmp"
 
@@ -569,10 +586,66 @@ NOTE
   if [ "$START" = 1 ]; then
     say "toboe を再起動する"
     start_services
-    say "済んだ。これから起動するセッションで、GitHub を使える（動いているセッションには、反映されない）"
+    say "済んだ。これから起動するセッションで、$what を使える（動いているセッションには、反映されない）"
   else
     warn "まだ反映していない。systemctl --user daemon-reload のあと、systemctl --user restart toboe.service を実行する"
   fi
+}
+
+# ---- mise のツールを、エージェントが使えるようにする（サーバで実行する） ----
+
+# エージェント用の mise の設定。利用者の設定は、[env] に秘密がありうるので見せず、ツールの名前と版だけを写す
+write_mise_config() {
+  local tmp
+  mkdir -p "$MISE_DIR"
+  tmp=$(mktemp "$MISE_DIR/.config.XXXXXX")
+  if ! (cd "$HOME" && mise ls --global --json) | "$TOBOE" config mise-tools > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv "$tmp" "$MISE_DIR/config.toml"
+}
+
+setup_mise() {
+  local data mise real rustup l p add shares args=()
+  [ -f "$CONF" ] || die "先に ./install.sh で、サーバを入れる"
+  check_requirements
+  mise=$(type -P mise) || die "mise が無い（https://mise.jdx.dev/）"
+  data=${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}
+  [ -d "$data/installs" ] && [ -d "$data/shims" ] || die "mise で入れたツールが無い（$data）。mise install のあと、mise reshim を実行する"
+
+  install_binary
+  write_mise_config || die "mise のツールの一覧を読めない（上のメッセージを見る）"
+
+  shares=("$MISE_DIR" "$data/installs" "$data/shims")
+  add=(--env "MISE_GLOBAL_CONFIG_FILE=$MISE_DIR/config.toml" --env "MISE_DATA_DIR=$data" --path "$data/shims")
+  # shim は、mise の本体へのリンク
+  real=$(readlink -f "$mise")
+  case "$real" in "$HOME"/*) shares+=("$real") ;; esac
+  # Rust だけは、本体が installs の外（~/.cargo/bin と ~/.rustup）にある。~/.cargo の認証情報は見せない
+  if [ -d "$data/installs/rust" ]; then
+    for l in "$data/installs/rust"/*; do
+      p=$(readlink -f "$l") || continue
+      case "$p" in
+        "$HOME"/*/bin) [[ " ${shares[*]} " == *" $p "* ]] || shares+=("$p") ;;
+      esac
+    done
+    rustup=${RUSTUP_HOME:-$HOME/.rustup}
+    if [ -d "$rustup" ]; then
+      shares+=("$rustup")
+      add+=(--env "RUSTUP_HOME=$rustup")
+    fi
+  fi
+  for p in "${shares[@]}"; do args+=(--ro-bind "$p" "$p") add+=(--ro "$p"); done
+
+  # 入っているはずのものが足りなければ、mise exec は入れようとして失敗する
+  bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs "$HOME" "${args[@]}" \
+    --unshare-pid --unshare-net --chdir / --clearenv --setenv HOME "$HOME" \
+    --setenv PATH "$data/shims:/usr/local/bin:/usr/bin:/bin" --setenv MISE_DATA_DIR "$data" \
+    --setenv MISE_GLOBAL_CONFIG_FILE "$MISE_DIR/config.toml" "$real" exec -- true >/dev/null ||
+    die "サンドボックスの中で、mise のツールを使えない（上のメッセージを見る）。設定は変えていない"
+  say "サンドボックスの中で、mise のツールを使えることを確かめた"
+  apply_config "mise のツール" "${add[@]}"
 }
 
 # ---- クライアント ----
@@ -653,6 +726,9 @@ install_server() {
   fi
 
   install_binary
+  if [ -f "$MISE_DIR/config.toml" ]; then
+    write_mise_config || warn "エージェント用の mise の設定を更新できない（前のものを使う）"
+  fi
   say "unit を置く（$UNIT_DIR）"
   install_units
 
@@ -703,4 +779,5 @@ case "$MODE" in
   client) install_client ;;
   add) add_client ;;
   github) setup_github ;;
+  mise) setup_mise ;;
 esac
