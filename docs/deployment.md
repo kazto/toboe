@@ -32,6 +32,11 @@ $XDG_RUNTIME_DIR/toboe-acp  0700   ACP ホストのソケットのディレク�
   - **既知の限界**: ルータの先の LAN のアドレスは拒否できない／`HTTPS_PROXY` を見ないツールは外へ出られない（SSH 経由の git は使えないので、HTTPS のリモートを使う。UDP・DNS・ICMP も使えない）／ドメインは制限しない（許可リストは今後）
 - **環境変数**: `bwrap --clearenv` で、`PATH`・`LANG`・`LC_*`・`HOME`（実際のホーム）・`TERM`（pane の端末のもの）と、プロファイルの `env`（値まで書く。秘密は書かない）・`env_pass`（名前だけ書き、値は toboe の環境から取る。入力する行にも画面にも出ない）だけを渡す。`SSH_AUTH_SOCK` や API トークンは、書かない限り渡らない
 - **エージェント専用の設定ディレクトリ**: 運用者の `~/.claude` と `~/.claude.json` は渡さない（書き込み可能な `share` から、運用者側の設定に hook を仕込めてしまうため）。専用の場所（例：`~/.local/share/toboe/agents/claude`）を `share` にし、プロファイルの `env` に `CLAUDE_CONFIG_DIR` を書く。`CLAUDE_CONFIG_DIR` で、`.claude.json` の置き場所も、その中に切り替わる（確認済み）。初回に、その環境でログインする（`CLAUDE_CONFIG_DIR=... claude`）
+- **GitHub の認証**: 運用者の `~/.config/gh`、`~/.gitconfig`、SSH 鍵は渡さない。`./install.sh --setup-github` が、専用の場所（`~/.local/share/toboe/agents/github`。`0700`）に次のものを作るので、`share_ro` に足し、プロファイルの `env` で `GH_CONFIG_DIR` と `GIT_CONFIG_GLOBAL` を指す（使い方は [README](../README.md#エージェントから-github-を使う)）
+  - `gh/hosts.yml`（`0600`）: エージェント専用のトークン。平文で置く（キーリングは、中から使えない）
+  - `gitconfig`: 名前とメールアドレス、`git@github.com:` から HTTPS への読み替え、`gh` を使う認証ヘルパー。既にあれば上書きしない
+  - `bin/gh`: `gh` の本体がホームの中にあるときだけ、その写し。`PATH` に足す
+  - `share_ro` はすべてのプロファイルに効くので、`env` を書かないプロファイルのエージェントからも、トークンのファイルは読める。ドメインは制限していないので、漏れうる前提で、対象のリポジトリと権限を絞る
 - `$XDG_RUNTIME_DIR` や、`toboe` の設定・状態ディレクトリ・ソケットの親ディレクトリは、隠す（`$XDG_RUNTIME_DIR` は常に隠される。ほかは `hide` に書く）
 
 ## インストール

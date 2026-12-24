@@ -95,6 +95,21 @@ CLAUDE_CONFIG_DIR=~/.local/share/toboe/agents/claude claude
 ./install.sh --client-only --from <user>@<サーバ>
 ```
 
+### エージェントから GitHub を使う
+
+エージェントからは、ホームの中の `gh`、git の設定、SSH 鍵が見えません。SSH の通信も外に出られません。GitHub を使わせるときは、専用のトークンを用意して、サーバで次を実行します（`gh` が要ります）。
+
+1. [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) を作ります。対象は使わせるリポジトリだけ、権限は Contents、Pull requests、Issues を Read and write、Actions を Read-only にします
+2. `./install.sh --setup-github` を実行し、トークンを入力します（画面には出ません）
+3. 表示された内容を `~/.config/toboe/config.toml` に足し、`systemctl --user restart toboe.service` で反映します
+4. 新しいセッションを起動します。動いているセッションには反映されません
+
+`gh` と、`git` の fetch や push が使えるようになります。リモートが `git@github.com:` のままでも、中では HTTPS に読み替えます。
+
+**エージェントは、このトークンを読めます。** 普段の `gh` のトークンは渡さないでください。上の権限があれば `main` にも直接 push できるので、防ぎたいリポジトリでは、GitHub の側でブランチを保護してください。
+
+トークンの期限が切れたときや、`gh` を更新したときは、もう一度 `./install.sh --setup-github` を実行します。使うのをやめるときは、GitHub でトークンを取り消し、足した設定を消します。
+
 ### 更新
 
 **更新するとき**は、`git pull` のあと、サーバでは `./install.sh`、クライアントでは `./install.sh --client-only` を、もう一度実行します。設定と証明書はそのままで、動いているエージェントも止まりません。

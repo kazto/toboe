@@ -683,12 +683,11 @@ socket = "/run/user/1000/toboe-herdr/herdr.sock"
 home = "/home/toboe"   # 省略時は $HOME。$HOME（getpwuid）と異なる値は拒否
 # エージェント専用の設定ディレクトリ（運用者の ~/.claude 等は渡さず、CLAUDE_CONFIG_DIR 等で切り替える）
 share = ["/home/toboe/.local/share/toboe/agents/claude"]
-# ツールチェーン（PATH に載る mise 等と、git 設定・認証ヘルパー）は読み取り専用で戻す
+# ツールチェーン（PATH に載る mise 等）と、エージェント専用の GitHub の設定（install.sh --setup-github）は読み取り専用で戻す。
+# 運用者の ~/.gitconfig や ~/.git-credentials は渡さない
 share_ro = [
   "/home/toboe/.local/share/mise",
-  "/home/toboe/.gitconfig",
-  "/home/toboe/.config/git",
-  "/home/toboe/.git-credentials",
+  "/home/toboe/.local/share/toboe/agents/github",
 ]
 
 [audit]
