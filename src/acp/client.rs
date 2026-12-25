@@ -117,6 +117,16 @@ impl Runtime for AcpRuntime {
     async fn start(&self, spec: &AgentSpec) -> Result<RuntimeHandle, RuntimeError> {
         // 古い host（包まずに起動する）や、新しすぎる host には、つながない（fail-closed）
         let hello = self.call("hello", json!({}), REQUEST_TIMEOUT).await;
+        // `forward_ports`（#69）を知らない host は、黙って無視する。つながらない理由が分からなくなるので、起動しない
+        if let Ok(h) = &hello
+            && !spec.forward_ports.is_empty()
+            && h["forward_ports"] != json!(true)
+        {
+            return Err(RuntimeError::StartFailed(
+                "the acp host does not support forward_ports (restart toboe-acp-host.service after an update)"
+                    .into(),
+            ));
+        }
         let ok = matches!(&hello, Ok(h) if h["protocol"] == json!(super::host::PROTOCOL) && h["sandbox"] == json!(true));
         match hello {
             Ok(_) if ok => {}

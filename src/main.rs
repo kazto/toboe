@@ -63,7 +63,7 @@ usage: toboe net-bridge --listen 127.0.0.1:<port> --socket <path> [--forward <po
 
   --listen <addr>   loopback address to listen on (inside the sandbox)
   --socket <path>   Unix socket of toboe's CONNECT proxy
-  --forward <port>  also listen on 127.0.0.1:<port> and relay to <port>.sock next to --socket (repeatable)
+  --forward <port>  also listen on <port> (127.0.0.1 and ::1) and relay to <port>.sock next to --socket (repeatable)
   -- <command>      start the command after listening, and exit when it exits (with its status)
 ";
 
@@ -105,17 +105,26 @@ async fn net_bridge(args: &[String]) -> Result<u8, String> {
         .await
         .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     // 許可したポート（#69）：プロキシのソケットの隣にある、ポートごとのソケットへ中継する。このプロセスが終わるまで続く
+    // `localhost` は `::1` を先に返すので、`[::1]` でも待ち受ける（IPv6 が使えなければ、`127.0.0.1` だけ）
     for port in forward {
-        let l = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
-            .await
-            .map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
         let path = socket.with_file_name(toboe::runtime::net_session::forward_socket_name(port));
-        tokio::spawn(toboe::runtime::net_proxy::serve_bridge(
-            l,
-            path,
-            toboe::runtime::net_proxy::BridgeConfig::forward(),
-            std::future::pending(),
-        ));
+        for ip in [
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ] {
+            let addr = std::net::SocketAddr::new(ip, port);
+            let l = match tokio::net::TcpListener::bind(addr).await {
+                Ok(l) => l,
+                Err(e) if ip.is_ipv6() && no_ipv6(&e) => continue,
+                Err(e) => return Err(format!("cannot listen on {addr}: {e}")),
+            };
+            tokio::spawn(toboe::runtime::net_proxy::serve_bridge(
+                l,
+                path.clone(),
+                toboe::runtime::net_proxy::BridgeConfig::forward(),
+                std::future::pending(),
+            ));
+        }
     }
     // コマンドを付けたときは、エージェントの端末（pane）に出るので、ログは出さない
     if !command.is_empty() {
@@ -138,6 +147,11 @@ async fn net_bridge(args: &[String]) -> Result<u8, String> {
     )
     .await;
     Ok(0)
+}
+
+/// IPv6 が使えない環境での、`[::1]` の bind の失敗か。
+fn no_ipv6(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::AddrNotAvailable || e.raw_os_error() == Some(libc::EAFNOSUPPORT)
 }
 
 /// 待ち受けを始めてから、コマンド（エージェント）を起動する。コマンドが終わったら、終わる（その終了コードで）。

@@ -43,7 +43,7 @@ const DEFAULT_BRIDGE_MAX_CONNECTIONS: usize = 256;
 const DEFAULT_BRIDGE_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// 許可したポートへの転送（#69）の、無通信の上限。DB の接続プールや、長いクエリを切らないよう、プロキシより長くする。
-const FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
+pub const FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const LOCAL_NETS_TTL: Duration = Duration::from_secs(1);
 /// 書き込み側の `shutdown` が、相手の読み取り待ちで止まらないようにする上限。
 const SHUTDOWN_CAP: Duration = Duration::from_millis(200);
@@ -562,8 +562,14 @@ pub fn forward_limit() -> Arc<Semaphore> {
 
 /// Unix ソケットへの接続を、ホストの `127.0.0.1:<port>` だけに中継する（#69）。捨てられるまで続く。
 ///
-/// 宛先は、設定のポートで決まる（接続する側からは、選べない）。つながらなければ、すぐに閉じる。
-pub async fn serve_forward(listener: UnixListener, port: u16, limit: Arc<Semaphore>) {
+/// 宛先は、設定のポートで決まる（接続する側からは、選べない）。つながらないときと、`limit` を超えたときは、すぐに閉じる。
+/// `idle` は、無通信の上限（ふつうは `FORWARD_IDLE_TIMEOUT`）。
+pub async fn serve_forward(
+    listener: UnixListener,
+    port: u16,
+    limit: Arc<Semaphore>,
+    idle: Duration,
+) {
     let listener = Arc::new(listener);
     serve_accepted(
         move || {
@@ -585,8 +591,9 @@ pub async fn serve_forward(listener: UnixListener, port: u16, limit: Arc<Semapho
                 let dial = dial_default(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
                 match tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, dial).await {
                     Ok(Ok(upstream)) => {
-                        tracing::info!(port, result = "connected", "port forward established");
-                        relay(client, upstream, FORWARD_IDLE_TIMEOUT).await;
+                        // 接続プールやテストでは、接続が多いので、`debug`
+                        tracing::debug!(port, result = "connected", "port forward established");
+                        relay(client, upstream, idle).await;
                     }
                     Ok(Err(_)) | Err(_) => {
                         tracing::info!(port, reason = "connect_failed", "port forward failed");

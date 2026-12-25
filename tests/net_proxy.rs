@@ -15,8 +15,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use toboe::runtime::net_proxy::{
-    AllowFn, BridgeConfig, DialFn, LocalNets, LocalNetsFn, ProxyConfig, ResolveFn, bind_unix,
-    is_internal_ip, relay, serve_bridge, serve_proxy,
+    AllowFn, BridgeConfig, DialFn, FORWARD_IDLE_TIMEOUT, LocalNets, LocalNetsFn, ProxyConfig,
+    ResolveFn, bind_unix, forward_limit, is_internal_ip, relay, serve_bridge, serve_forward,
+    serve_proxy,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -1158,4 +1159,83 @@ async fn unusual_ip_literals_are_rejected_after_resolution() {
         "a literal connected to the local listener"
     );
     assert!(!dialled.load(Ordering::SeqCst), "a literal was dialled");
+}
+
+// ---- 許可したポートへの転送（#69） ----
+
+/// 転送の既定の上限。DB の接続プールと長いクエリを切らないよう、無通信はプロキシより長い。
+#[tokio::test]
+async fn the_forward_limits_are_128_connections_and_one_hour() {
+    assert_eq!(forward_limit().available_permits(), 128);
+    assert_eq!(FORWARD_IDLE_TIMEOUT, Duration::from_secs(3600));
+    assert_eq!(BridgeConfig::forward().idle_timeout, FORWARD_IDLE_TIMEOUT);
+}
+
+/// つないだら `hi` を送り、相手が閉じるまで掴んでおくサーバ。
+async fn greeter() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let _ = s.write_all(b"hi").await;
+                let _ = s.read(&mut [0u8; 8]).await;
+            });
+        }
+    });
+    port
+}
+
+/// 2 秒以内に届いた分（`None` は、閉じられた）。
+async fn next(s: &mut UnixStream) -> Option<Vec<u8>> {
+    let mut buf = [0u8; 8];
+    let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf))
+        .await
+        .expect("neither data nor the end came in time")
+        .unwrap_or(0);
+    (n > 0).then(|| buf[..n].to_vec())
+}
+
+/// 同時接続の上限は、セッションのすべてのポートで共有する。超えた接続は、すぐに閉じる。空けば、またつながる。
+#[tokio::test]
+async fn the_forward_limit_is_shared_by_the_ports() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = Arc::new(tokio::sync::Semaphore::new(1));
+    let (a, b) = (dir.path().join("a.sock"), dir.path().join("b.sock"));
+    for path in [&a, &b] {
+        tokio::spawn(serve_forward(
+            bind_unix(path).unwrap(),
+            greeter().await,
+            limit.clone(),
+            Duration::from_secs(30),
+        ));
+    }
+    let mut first = connect_unix(&a).await;
+    assert_eq!(next(&mut first).await.as_deref(), Some(&b"hi"[..]));
+    let mut second = connect_unix(&b).await;
+    assert_eq!(next(&mut second).await, None, "over the limit");
+    drop(first);
+    for _ in 0..100 {
+        if limit.available_permits() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut third = connect_unix(&b).await;
+    assert_eq!(next(&mut third).await.as_deref(), Some(&b"hi"[..]));
+}
+
+#[tokio::test]
+async fn an_idle_forward_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sock");
+    tokio::spawn(serve_forward(
+        bind_unix(&path).unwrap(),
+        greeter().await,
+        forward_limit(),
+        Duration::from_millis(200),
+    ));
+    let mut s = connect_unix(&path).await;
+    assert_eq!(next(&mut s).await.as_deref(), Some(&b"hi"[..]));
+    assert_eq!(next(&mut s).await, None, "closed after the idle timeout");
 }

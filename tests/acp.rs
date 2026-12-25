@@ -915,7 +915,7 @@ async fn the_host_says_hello_with_protocol_2_and_refuses_requests_without_roots(
     let hello = raw_call(&fx.socket, "hello", serde_json::json!({})).await;
     assert_eq!(
         hello["result"],
-        serde_json::json!({"protocol": 2, "sandbox": true})
+        serde_json::json!({"protocol": 2, "sandbox": true, "forward_ports": true})
     );
     let base = serde_json::json!({
         "session_id": "s-raw", "command": fx.adapter, "args": [], "cwd": fx.ws, "env": {}
@@ -1039,11 +1039,31 @@ impl TapEnv for serde_json::Value {
 #[tokio::test]
 async fn a_start_is_refused_before_it_is_sent_to_a_host_that_does_not_match() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    for reply in [
-        serde_json::json!({"id": "1", "result": {"protocol": 1}}),
-        serde_json::json!({"id": "1", "result": {"protocol": 3, "sandbox": true}}),
-        serde_json::json!({"id": "1", "result": {"protocol": 2, "sandbox": false}}),
-        serde_json::json!({"id": "1", "error": {"code": "unknown_method", "message": "x"}}),
+    let ok = serde_json::json!({"id": "1", "result": {"protocol": 2, "sandbox": true}});
+    for (reply, forward_ports, starts) in [
+        (
+            serde_json::json!({"id": "1", "result": {"protocol": 1}}),
+            vec![],
+            false,
+        ),
+        (
+            serde_json::json!({"id": "1", "result": {"protocol": 3, "sandbox": true}}),
+            vec![],
+            false,
+        ),
+        (
+            serde_json::json!({"id": "1", "result": {"protocol": 2, "sandbox": false}}),
+            vec![],
+            false,
+        ),
+        (
+            serde_json::json!({"id": "1", "error": {"code": "unknown_method", "message": "x"}}),
+            vec![],
+            false,
+        ),
+        // `forward_ports`（#69）を知らない host：使うときだけ、断る
+        (ok.clone(), vec![54329], false),
+        (ok, vec![], true),
     ] {
         let dir = base_dir();
         let socket = dir.path().join("old.sock");
@@ -1066,7 +1086,7 @@ async fn a_start_is_refused_before_it_is_sent_to_a_host_that_does_not_match() {
             }
         });
         let spec = AgentSpec {
-            forward_ports: vec![],
+            forward_ports: forward_ports.clone(),
             session_id: SessionId::generate(),
             agent: "/bin/sh".into(),
             args: vec![],
@@ -1075,11 +1095,18 @@ async fn a_start_is_refused_before_it_is_sent_to_a_host_that_does_not_match() {
             backend: Backend::Acp,
             roots: vec![],
         };
-        let e = AcpRuntime::new(&socket).start(&spec).await.unwrap_err();
-        assert!(matches!(e, RuntimeError::StartFailed(_)), "{reply}: {e:?}");
-        assert!(
-            !methods.lock().unwrap().iter().any(|m| m == "session.start"),
-            "{reply}"
+        let r = AcpRuntime::new(&socket).start(&spec).await;
+        if !starts {
+            let e = r.unwrap_err();
+            assert!(matches!(e, RuntimeError::StartFailed(_)), "{reply}: {e:?}");
+            if !forward_ports.is_empty() {
+                assert!(format!("{e:?}").contains("toboe-acp-host.service"), "{e:?}");
+            }
+        }
+        assert_eq!(
+            methods.lock().unwrap().iter().any(|m| m == "session.start"),
+            starts,
+            "{reply} {forward_ports:?}"
         );
         server.abort();
     }

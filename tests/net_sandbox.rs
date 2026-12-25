@@ -502,17 +502,26 @@ async fn only_the_forwarded_ports_reach_the_hosts_loopback() {
     let script = format!(
         r#"
 import os, socket, time
-def echo(port):
+# IPv6 が使えない環境では、`127.0.0.1` だけになる
+try:
+    socket.create_server(("::1", 0), family=socket.AF_INET6).close()
+    has_v6 = True
+except OSError:
+    has_v6 = False
+def echo(port, host="127.0.0.1"):
     start = time.time()
     try:
-        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        s = socket.create_connection((host, port), timeout=5)
         s.sendall(b"ping")
         got = s.recv(4).decode() or "closed"
     except OSError as e:
         got = "closed" if isinstance(e, ConnectionResetError) else "refused"
     return got if time.time() - start < 3 else "slow"
 def show(tag):
-    print(tag, echo({kept}), echo({dropped}), echo({down}), echo({other}), flush=True)
+    # 誰もいないポートは、テストの間に、ほかのプロセスが使うことがありうるので、「すぐに終わり、応答がない」だけを見る
+    none = "none" if echo({down}) not in ("ping", "slow") else "unexpected"
+    print(tag, echo({kept}), echo({dropped}), none, echo({other}), flush=True)
+    print("v6", echo({kept}, "::1") if has_v6 else "ping", flush=True)
 show("before")
 s = socket.create_connection(("127.0.0.1", 3128), timeout=5)
 s.sendall(b"CONNECT 127.0.0.1:{kept} HTTP/1.1\r\n\r\n")
@@ -551,7 +560,7 @@ show("after")
     let out = agent.await.unwrap();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "before ping ping closed refused\nproxy 403\nafter ping closed closed refused\n",
+        "before ping ping none refused\nv6 ping\nproxy 403\nafter ping closed none refused\nv6 ping\n",
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

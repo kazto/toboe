@@ -682,7 +682,7 @@ impl Host {
     async fn call(self: &Arc<Self>, method: &str, p: &Value) -> Result<Value, Fail> {
         match method {
             // 2：アダプタを必ず `bwrap` で包み、`roots` を要る要求にする。古い host（1）は、包まない
-            "hello" => Ok(json!({"protocol": PROTOCOL, "sandbox": true})),
+            "hello" => Ok(json!({"protocol": PROTOCOL, "sandbox": true, "forward_ports": true})),
             "session.start" => self.start(p).await,
             "session.list" => Ok(self.list()),
             "session.prompt" => self.prompt(p).await,

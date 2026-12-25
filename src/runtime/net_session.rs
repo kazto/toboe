@@ -22,7 +22,9 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::SessionId;
-use super::net_proxy::{ProxyConfig, bind_unix, forward_limit, serve_forward, serve_proxy};
+use super::net_proxy::{
+    FORWARD_IDLE_TIMEOUT, ProxyConfig, bind_unix, forward_limit, serve_forward, serve_proxy,
+};
 
 /// ソケットのファイル名（ディレクトリの中）。
 pub const SOCKET_NAME: &str = "proxy.sock";
@@ -114,7 +116,9 @@ impl NetSession {
         let limit = forward_limit();
         let forwards = forwards
             .into_iter()
-            .map(|(port, l)| tokio::spawn(serve_forward(l, port, limit.clone())))
+            .map(|(port, l)| {
+                tokio::spawn(serve_forward(l, port, limit.clone(), FORWARD_IDLE_TIMEOUT))
+            })
             .collect();
         let forward_ports = cfg.forward_ports.clone();
         let (stop, stopped) = oneshot::channel::<()>();
