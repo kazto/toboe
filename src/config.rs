@@ -322,9 +322,42 @@ pub struct Profile {
     /// エージェントに渡す環境変数の名前。値は、toboe の環境から取る（設定にも、ログにも、画面にも、出ない）。
     #[serde(default)]
     pub env_pass: Vec<String>,
+    /// サンドボックスの中から使える、ホストの `127.0.0.1` のポート（#69。開発用の DB など）。
+    /// 省略すると、何も通さない。通した先のサービスには、エージェントが、その接続情報の権限で何でもできる。
+    #[serde(default)]
+    pub forward_ports: Vec<u16>,
     /// このプロファイルで同時に動かせるセッション数。省略すると、全体の上限だけ。
     #[serde(default)]
     pub max_sessions: Option<u32>,
+}
+
+/// 1 つのプロファイルで転送できるポートの数。
+const MAX_FORWARD_PORTS: usize = 16;
+
+/// 転送するポート（`forward_ports`）の検査。`toboe acp-host` も、受け取った値を、これで検査する。
+pub fn check_forward_ports(ports: &[u16]) -> Result<(), String> {
+    if ports.len() > MAX_FORWARD_PORTS {
+        return Err(format!("at most {MAX_FORWARD_PORTS} ports"));
+    }
+    let mut seen = HashSet::new();
+    for &port in ports {
+        if port < 1024 {
+            return Err(format!("{port} is a privileged port (use 1024-65535)"));
+        }
+        if port == crate::runtime::sandbox::NET_PORT {
+            return Err(format!("{port} is used by toboe inside the sandbox"));
+        }
+        // docker.sock を隠しているのと同じ。届けば、ホストの権限を渡すことになる
+        if matches!(port, 2375 | 2376) {
+            return Err(format!(
+                "{port} is the Docker API, which gives full access to the host"
+            ));
+        }
+        if !seen.insert(port) {
+            return Err(format!("{port} is listed twice"));
+        }
+    }
+    Ok(())
 }
 
 fn default_true() -> bool {
@@ -725,6 +758,14 @@ impl Config {
                         "{at}.env_pass: {name} is already set (HOME, or in env)"
                     ));
                 }
+            }
+            if let Err(e) = check_forward_ports(&prof.forward_ports) {
+                p.push(format!("{at}.forward_ports: {e}"));
+            } else if prof.forward_ports.contains(&self.server.listen.port()) {
+                p.push(format!(
+                    "{at}.forward_ports: {} is the port toboe itself listens on (server.listen)",
+                    self.server.listen.port()
+                ));
             }
             // サンドボックスが隠す場所に、ワークスペースは置けない（置くと、エージェントが使えない）
             if let Some(sb) = &self.sandbox {

@@ -59,10 +59,11 @@ usage: toboe acp-host --config <path> --socket <path> --allow <adapter> [--allow
 ";
 
 const NET_BRIDGE_USAGE: &str = "\
-usage: toboe net-bridge --listen 127.0.0.1:<port> --socket <path> [-- <command> [args]...]
+usage: toboe net-bridge --listen 127.0.0.1:<port> --socket <path> [--forward <port>]... [-- <command> [args]...]
 
   --listen <addr>   loopback address to listen on (inside the sandbox)
   --socket <path>   Unix socket of toboe's CONNECT proxy
+  --forward <port>  also listen on 127.0.0.1:<port> and relay to <port>.sock next to --socket (repeatable)
   -- <command>      start the command after listening, and exit when it exits (with its status)
 ";
 
@@ -70,6 +71,7 @@ usage: toboe net-bridge --listen 127.0.0.1:<port> --socket <path> [-- <command> 
 async fn net_bridge(args: &[String]) -> Result<u8, String> {
     let (mut listen, mut socket) = (None, None);
     let mut command: Vec<String> = Vec::new();
+    let mut forward: Vec<u16> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or(format!("{a} needs a value"));
@@ -85,6 +87,11 @@ async fn net_bridge(args: &[String]) -> Result<u8, String> {
                 listen = Some(addr);
             }
             "--socket" => socket = Some(PathBuf::from(value()?)),
+            "--forward" => forward.push(
+                value()?
+                    .parse()
+                    .map_err(|_| "--forward must be a port number")?,
+            ),
             "--" => {
                 command = it.by_ref().cloned().collect();
                 break;
@@ -97,6 +104,19 @@ async fn net_bridge(args: &[String]) -> Result<u8, String> {
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    // 許可したポート（#69）：プロキシのソケットの隣にある、ポートごとのソケットへ中継する。このプロセスが終わるまで続く
+    for port in forward {
+        let l = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
+        let path = socket.with_file_name(toboe::runtime::net_session::forward_socket_name(port));
+        tokio::spawn(toboe::runtime::net_proxy::serve_bridge(
+            l,
+            path,
+            toboe::runtime::net_proxy::BridgeConfig::forward(),
+            std::future::pending(),
+        ));
+    }
     // コマンドを付けたときは、エージェントの端末（pane）に出るので、ログは出さない
     if !command.is_empty() {
         return net_bridge_with_command(listener, socket, command).await;

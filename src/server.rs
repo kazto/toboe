@@ -94,7 +94,13 @@ pub fn open_sessions(
             .map_err(ServerError::Store)?
             .with_event_buffer(config.limits.event_buffer as usize),
     );
-    let (resumed, removed) = sessions.restore_nets(&crate::api::net_base(config));
+    let (resumed, removed) = sessions.restore_nets(&crate::api::net_base(config), |profile| {
+        config
+            .profiles
+            .get(profile)
+            .map(|p| p.forward_ports.clone())
+            .unwrap_or_default()
+    });
     tracing::info!(
         resumed,
         removed,

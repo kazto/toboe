@@ -209,6 +209,8 @@ pub struct NetAttach {
     pub dir: PathBuf,
     /// 中継（`toboe net-bridge`）を動かす `toboe` の実行ファイル。中から実行できるよう、同じパスに、読み取り専用で bind する。
     pub exe: PathBuf,
+    /// 許可したホストのポート（#69）。中継が、中の `127.0.0.1` の同じ番号で待ち受ける。
+    pub forward_ports: Vec<u16>,
 }
 
 static TOBOE_EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -237,10 +239,11 @@ fn once_path(
 
 impl NetAttach {
     /// 動いている `toboe` 自身を、中継に使う（実行ファイルは、起動時に解決したもの）。
-    pub fn current(dir: &Path) -> Result<Self, SandboxError> {
+    pub fn current(dir: &Path, forward_ports: &[u16]) -> Result<Self, SandboxError> {
         Ok(Self {
             dir: dir.to_path_buf(),
             exe: toboe_exe()?.to_path_buf(),
+            forward_ports: forward_ports.to_vec(),
         })
     }
 }
@@ -260,6 +263,7 @@ pub fn check_toboe_exe(cfg: &Sandbox, auto: &AutoHidden) -> Result<(), String> {
         NetAttach {
             dir: PathBuf::new(),
             exe: exe.clone(),
+            forward_ports: vec![],
         },
     )
     .map_err(|e| e.to_string())?;
@@ -621,6 +625,7 @@ fn wrap_resolved(
             .unwrap_or_else(|| workspace.to_path_buf()),
         net_dir: resolve_required(&ctx.net.dir, "net proxy socket directory")?,
         net_exe: resolve_required(&ctx.net.exe, "toboe executable")?,
+        forward_ports: ctx.net.forward_ports.clone(),
         // `--unshare-pid` だけでは、外側の `bwrap` が終わっても、内側の `bwrap` とアダプタの子孫が残る。
         // host（ACP）の起動だけが、`bwrap` か、その親（host）が終わると、サンドボックスを止める。
         // pane の起動には付けない（herdr のエージェントの親は、pane のシェル）
@@ -668,6 +673,8 @@ pub struct Resolved {
     pub net_dir: PathBuf,
     /// 中継を動かす `toboe`（解決ずみ）。
     pub net_exe: PathBuf,
+    /// 中継が、プロキシのほかに待ち受けるポート（#69）。
+    pub forward_ports: Vec<u16>,
     /// `--die-with-parent` を付けるか（ACP の host の起動）。
     pub die_with_parent: bool,
     pub workspace: PathBuf,
@@ -797,9 +804,11 @@ pub fn bwrap_args(r: &Resolved, agent: &str, args: &[String]) -> Vec<String> {
         &format!("127.0.0.1:{port}"),
         "--socket",
         NET_SOCKET_IN,
-        "--",
-        agent,
     ]);
+    for port in &r.forward_ports {
+        push(&["--forward", &port.to_string()]);
+    }
+    push(&["--", agent]);
     a.extend(args.iter().cloned());
     a
 }
@@ -843,6 +852,7 @@ mod tests {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         NetAttach {
             exe: fixtures.join("fake_net_bridge.sh"),
+            forward_ports: vec![],
             dir: fixtures,
         }
     }
@@ -864,6 +874,7 @@ mod tests {
         let r = Resolved {
             net_dir: PathBuf::from("/run/net"),
             net_exe: PathBuf::from("/usr/bin/toboe"),
+            forward_ports: vec![54329, 54330],
             die_with_parent: false,
             hide: vec!["/run/toboe-herdr".into()],
             home: Some("/var/lib/toboe-agent".into()),
@@ -903,7 +914,20 @@ mod tests {
         assert!(has(&a, &["--unshare-pid"]));
         // pane は、herdr の子のままにする。host だけが `--die-with-parent` を足す
         assert!(!a.iter().any(|x| x == "--die-with-parent"));
-        assert_eq!(&a[a.len() - 4..], ["--", "claude", "--x", "a b"]);
+        // 許可したポートは、中継の引数（エージェントのコマンドより前）
+        assert_eq!(
+            &a[a.len() - 8..],
+            [
+                "--forward",
+                "54329",
+                "--forward",
+                "54330",
+                "--",
+                "claude",
+                "--x",
+                "a b"
+            ]
+        );
     }
 
     #[test]
@@ -1970,7 +1994,7 @@ mod tests {
         assert!(once_path(&empty, || Err(std::io::ErrorKind::NotFound.into())).is_err());
         assert!(empty.get().is_none());
         assert_eq!(
-            NetAttach::current(Path::new("/x")).unwrap().exe,
+            NetAttach::current(Path::new("/x"), &[]).unwrap().exe,
             toboe_exe().unwrap()
         );
     }

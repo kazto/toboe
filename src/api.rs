@@ -399,17 +399,23 @@ async fn create_session(
         };
         let session_net = crate::runtime::net_session::NetSession::start(
             &net_base(&state.config),
-            crate::runtime::net_proxy::ProxyConfig::default(),
+            crate::runtime::net_proxy::ProxyConfig {
+                forward_ports: profile.forward_ports.clone(),
+                ..Default::default()
+            },
         )
         .map_err(|e| {
             tracing::error!(error = %e, "the network proxy could not be started");
             start_failed()
         })?;
-        let attach =
-            crate::runtime::sandbox::NetAttach::current(session_net.dir()).map_err(|e| {
-                tracing::error!(error = %e, "the sandbox could not be set up");
-                start_failed()
-            })?;
+        let attach = crate::runtime::sandbox::NetAttach::current(
+            session_net.dir(),
+            session_net.forward_ports(),
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "the sandbox could not be set up");
+            start_failed()
+        })?;
         net = Some(session_net);
         let w = crate::runtime::sandbox::wrap(
             sb,
@@ -491,6 +497,7 @@ async fn create_session(
         },
         backend,
         roots: profile.workspace_roots.clone(),
+        forward_ports: profile.forward_ports.clone(),
     };
     if let Err(e) = state.sessions.runtime().start(&spec).await {
         state.sessions.release(&id);

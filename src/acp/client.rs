@@ -137,7 +137,7 @@ impl Runtime for AcpRuntime {
             "session.start",
             json!({"session_id": spec.session_id.as_str(), "command": spec.agent,
                    "args": spec.args, "cwd": spec.cwd, "env": env,
-                   "roots": spec.roots}),
+                   "roots": spec.roots, "forward_ports": spec.forward_ports}),
             START_TIMEOUT,
         )
         .await?;

@@ -95,6 +95,8 @@ pub struct AgentSpec {
     pub backend: Backend,
     /// プロファイルの `workspace_roots`。`Acp` のホストが、アダプタを `bwrap` で包むときに使う（ほかのルートを見せない）。
     pub roots: Vec<PathBuf>,
+    /// 許可したホストのポート（#69）。`Acp` のホストが、転送を用意するときに使う。
+    pub forward_ports: Vec<u16>,
 }
 
 /// 起動したセッションを指す。実行基盤の識別子は持たず、セッション ID で引く。

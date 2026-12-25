@@ -88,6 +88,41 @@ fn profile_session_limit_has_a_range() {
 }
 
 #[test]
+fn forward_ports_default_to_none_and_are_validated() {
+    let ports = |t: &str| {
+        Config::parse(t).unwrap().profiles["claude"]
+            .forward_ports
+            .clone()
+    };
+    assert!(ports(MINIMAL).is_empty());
+    assert_eq!(
+        ports(&format!("{MINIMAL}forward_ports = [54329, 54330]\n")),
+        [54329, 54330]
+    );
+    for (bad, needle) in [
+        ("[0]", "privileged"),
+        ("[80]", "privileged"),
+        ("[3128]", "inside the sandbox"),
+        ("[2375]", "Docker"),
+        ("[2376]", "Docker"),
+        ("[5432, 5432]", "twice"),
+        ("[8443]", "toboe itself"),
+    ] {
+        assert_rejected(&format!("{MINIMAL}forward_ports = {bad}\n"), needle);
+    }
+    let many = |n: u16| {
+        let list: Vec<String> = (0..n).map(|i| (20000 + i).to_string()).collect();
+        format!("{MINIMAL}forward_ports = [{}]\n", list.join(","))
+    };
+    assert_eq!(ports(&many(16)).len(), 16);
+    assert_rejected(&many(17), "at most 16");
+    // ポート番号でないもの
+    for bad in ["[65536]", "[-1]", "[\"5432\"]", "5432"] {
+        assert!(Config::parse(&format!("{MINIMAL}forward_ports = {bad}\n")).is_err());
+    }
+}
+
+#[test]
 fn db_path_must_be_absolute_and_has_a_default() {
     let c = Config::parse(MINIMAL).unwrap();
     let state_base = std::env::var("XDG_STATE_HOME")

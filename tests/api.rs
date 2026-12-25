@@ -3293,6 +3293,38 @@ async fn a_restart_of_toboe_keeps_the_proxy_directory_of_a_live_session() {
     assert!(!live_dir.exists());
 }
 
+/// プロファイルの `forward_ports`（#69）：書いたポートだけ、中継の引数と、ソケットになる。toboe の再起動でも、作り直す。
+#[tokio::test]
+async fn the_forward_ports_of_the_profile_get_a_socket_and_survive_a_restart() {
+    let (_keep, _net, extra) = own_state();
+    let a = app_with(&extra, "forward_ports = [54329, 54330]");
+    a.create().await;
+    let spec = a.fake.specs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(spec.forward_ports, [54329, 54330]);
+    let sep = spec.args.iter().position(|x| x == "--").unwrap();
+    assert_eq!(
+        spec.args[sep + 7..sep + 12],
+        ["--forward", "54329", "--forward", "54330", "--"]
+    );
+    assert_eq!(inner_command(&spec).0, "claude");
+    let i = spec
+        .args
+        .iter()
+        .position(|x| x == "/tmp/.toboe-net")
+        .unwrap();
+    let dir = std::path::PathBuf::from(&spec.args[i - 1]);
+    assert_eq!(entries(&dir), 3, "the proxy and the two ports");
+    let _a = a.restart();
+    for name in ["proxy.sock", "54329.sock", "54330.sock"] {
+        assert!(
+            tokio::net::UnixStream::connect(dir.join(name))
+                .await
+                .is_ok(),
+            "{name}"
+        );
+    }
+}
+
 /// プロキシのディレクトリ名を記録できなければ、セッションを起動しない（fail-closed）。
 /// 記録のないまま動かすと、次の toboe の起動で、そのディレクトリが消され、外へ出られなくなる。
 #[tokio::test]

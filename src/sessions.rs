@@ -391,7 +391,14 @@ impl Sessions {
     /// 起動のとき：前の実行のプロキシのディレクトリを片付け、生きているセッションのプロキシを、同じディレクトリで作り直す
     /// （サンドボックスは、ディレクトリの inode を bind しているので、ディレクトリは消さない）。
     /// 対応するセッションがないディレクトリだけを消す。作り直せなかった数は、警告に出す。tokio のランタイムの中で呼ぶ。
-    pub fn restore_nets(&self, base: &std::path::Path) -> (usize, usize) {
+    ///
+    /// 転送するポート（#69）は、`forward_ports`（プロファイルの名前から引く）が返す、**今の設定**に従う。
+    /// 設定から外したポートは、動いているセッションからも、使えなくなる。
+    pub fn restore_nets(
+        &self,
+        base: &std::path::Path,
+        forward_ports: impl Fn(&str) -> Vec<u16>,
+    ) -> (usize, usize) {
         let live = match &self.store {
             Some(s) => s.live_net_dirs().unwrap_or_else(|e| {
                 tracing::error!(error = %e, "cannot read the network proxy directories");
@@ -406,11 +413,17 @@ impl Sessions {
             let Some(sid) = SessionId::parse(&id) else {
                 continue;
             };
-            match NetSession::resume(
-                base,
-                &name,
-                crate::runtime::net_proxy::ProxyConfig::default(),
-            ) {
+            let profile = self
+                .inner
+                .lock()
+                .expect("not poisoned")
+                .get(&sid)
+                .map(|r| r.profile.clone());
+            let cfg = crate::runtime::net_proxy::ProxyConfig {
+                forward_ports: profile.map(|p| forward_ports(&p)).unwrap_or_default(),
+                ..Default::default()
+            };
+            match NetSession::resume(base, &name, cfg) {
                 Ok(net) => {
                     self.nets.lock().expect("not poisoned").insert(sid, net);
                     resumed += 1;
