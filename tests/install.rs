@@ -661,9 +661,30 @@ esac"#,
     assert!(added.contains("MISE_GLOBAL_CONFIG_FILE"), "{added}");
     assert!(!added.contains("GH_CONFIG_DIR"), "{added}");
 
+    // --no-start は、セットアップにも引き継ぐ（引き継がないと、systemd に触って失敗する）
+    assert!(!out.contains("--setup-mise は終わらなかった"), "{out}");
+
     // 設定済みのものは、尋ねない
     let out = on_terminal(&h, &bin, &[], "n\n");
     assert!(out.contains("--setup-github"), "{out}");
     assert!(!out.contains("--setup-mise"), "{out}");
+
+    // 初めて入れるときも尋ねる。残りの作業は、質問の前に出す（途中でやめても読めるように）
+    fs::remove_dir_all(h.join(".config")).unwrap();
+    let ws = h.join("src");
+    let out = on_terminal(
+        &h,
+        &bin,
+        &[
+            "--listen",
+            "127.0.0.1:18443",
+            "--workspace-root",
+            ws.to_str().unwrap(),
+        ],
+        "n\nn\n",
+    );
+    let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{s} not in {out}"));
+    assert!(at("残りの作業") < at("--setup-github"), "{out}");
+    assert!(at("--setup-github") < at("--setup-mise"), "{out}");
     cleanup(&h);
 }

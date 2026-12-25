@@ -485,7 +485,11 @@ setup_github() {
   権限:     Contents・Pull requests・Issues は Read and write、Actions は Read-only
 エージェントは、このトークンを読める。main への直接の push を防ぐには、GitHub の側でブランチを保護する。
 NOTE
-    [ ! -f "$GITHUB_DIR/gh/hosts.yml" ] || echo "空のまま Enter を押すと、今のトークンを使い続ける。"
+    if [ -f "$GITHUB_DIR/gh/hosts.yml" ]; then
+      echo "空のまま Enter を押すと、今のトークンを使い続ける。"
+    else
+      echo "空のまま Enter を押すと、GitHub の設定をやめる。"
+    fi
     printf 'トークン（画面には出ない）: '
     IFS= read -r -s token || true
     echo
@@ -662,8 +666,8 @@ offer() { # offer <github|mise> <質問>
   case "$answer" in [Yy]|[Yy][Ee][Ss]) ;; *) return 0 ;; esac
   [ "$START" = 1 ] || args+=(--no-start)
   # 別のプロセスで動かす（途中の die で、ここまで終わらせない。set -e も効いたままになる）
-  "$REPO/install.sh" "${args[@]}" ||
-    warn "--setup-$1 は終わらなかった。原因を直してから ./install.sh --setup-$1 を実行する"
+  "$BASH" "$REPO/install.sh" "${args[@]}" ||
+    warn "--setup-$1 は終わらなかった。原因を直してから ./install.sh --setup-$1 を実行する（toboe の状態は systemctl --user status toboe.service で確かめる）"
 }
 
 offer_setups() {
@@ -788,7 +792,6 @@ install_server() {
     bundle_works || die "起動したが、API につながらない"
     say "起動して、API につながることを確かめた（$LISTEN）"
   fi
-  offer_setups
   cat <<NEXT
 
 残りの作業:
@@ -802,6 +805,9 @@ $(client_steps "$LISTEN_IP")
 
 3. 端末を足し終えたら、$CA_DIR/ca.key を安全な場所へ移す（これがあれば、誰でも端末を登録できる証明書を作れる）
 NEXT
+  # 残りの作業を出してから尋ねる（途中で Ctrl-C を押しても、残りの作業は読める。次の実行では出ない）
+  echo
+  offer_setups
 }
 
 check_user
