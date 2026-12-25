@@ -72,6 +72,7 @@ env = { CLAUDE_CONFIG_DIR = "/home/toboe/.local/share/toboe/agents/claude" }
 # env_pass = ["ANTHROPIC_API_KEY"]   # 名前だけ書く。値は toboe の環境から取り、設定にも画面にも出ない
 permission_mode = "default"   # default / plan 以外は allow_unsafe = true が必要
 stop_keys = ["ctrl+c", "ctrl+c"]
+# forward_ports = [54329]   # サンドボックスから使える、サーバの 127.0.0.1 のポート（使い捨ての開発用の DB など）。省略すると、何も通さない
 # max_sessions = 4       # このプロファイルで同時に動かせる数（省略すると全体の上限だけ）
 # answer_keys = ["1", "4", "enter", "esc"]   # 問い合わせへの回答で送れるキー（2、3 は権限を広げるので、既定では送れない）
 # stop_grace_secs = 10   # 正常終了を求めてから、pane を閉じるまで待つ秒数

@@ -95,6 +95,7 @@ impl Herdr {
 
     fn spec(&self, id: &SessionId, args: &[&str]) -> AgentSpec {
         AgentSpec {
+            forward_ports: vec![],
             session_id: id.clone(),
             agent: "claude".into(),
             args: args.iter().map(|s| s.to_string()).collect(),
@@ -486,6 +487,7 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
     let ctx = toboe::runtime::sandbox::Ctx {
         auto: Default::default(),
         net: toboe::runtime::sandbox::NetAttach {
+            forward_ports: vec![],
             dir: p.join("net"),
             exe: std::path::PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
         },
@@ -524,6 +526,7 @@ async fn a_sandboxed_agent_is_detected_and_sees_only_its_workspace() {
     let rt = HerdrRuntime::connect(h.socket()).await.unwrap();
     let id = SessionId::generate();
     let spec = AgentSpec {
+        forward_ports: vec![],
         session_id: id.clone(),
         agent: cmd,
         args,

@@ -69,6 +69,7 @@ fn launch(fx: &Fx, net: &NetSession, script: &str) -> HostLaunch {
         net: NetAttach {
             dir: net.dir().to_path_buf(),
             exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
+            forward_ports: net.forward_ports().to_vec(),
         },
     };
     let sandbox = Sandbox {
@@ -473,4 +474,96 @@ fn the_acp_host_refuses_a_socket_directory_too_deep_for_the_proxy_sockets() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("over the limit of 107 bytes"), "{err}");
     assert!(err.contains("use a shorter --socket path"), "{err}");
+}
+
+/// 許可したポート（#69）だけが、ホストの同じ番号の待ち受けに届く。CONNECT プロキシの方針は、変わらない。
+/// toboe の再起動のあとは、そのときの設定に従う（外したポートは、使えなくなる）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_forwarded_ports_reach_the_hosts_loopback() {
+    if !usable() {
+        return;
+    }
+    let fx = fx();
+    let (kept, dropped, other) = (
+        echo_server().await.port(),
+        echo_server().await.port(),
+        echo_server().await.port(),
+    );
+    // 許可したが、ホストでは誰も待ち受けていないポート
+    let down = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    // プロキシは、本物の判定（内部のアドレスを拒否する）のまま
+    let cfg = |ports: &[u16]| ProxyConfig {
+        forward_ports: ports.to_vec(),
+        ..ProxyConfig::default()
+    };
+    let script = format!(
+        r#"
+import os, socket, time
+# IPv6 が使えない環境では、`127.0.0.1` だけになる
+try:
+    socket.create_server(("::1", 0), family=socket.AF_INET6).close()
+    has_v6 = True
+except OSError:
+    has_v6 = False
+def echo(port, host="127.0.0.1"):
+    start = time.time()
+    try:
+        s = socket.create_connection((host, port), timeout=5)
+        s.sendall(b"ping")
+        got = s.recv(4).decode() or "closed"
+    except OSError as e:
+        got = "closed" if isinstance(e, ConnectionResetError) else "refused"
+    return got if time.time() - start < 3 else "slow"
+def show(tag):
+    # 誰もいないポートは、テストの間に、ほかのプロセスが使うことがありうるので、「すぐに終わり、応答がない」だけを見る
+    none = "none" if echo({down}) not in ("ping", "slow") else "unexpected"
+    print(tag, echo({kept}), echo({dropped}), none, echo({other}), flush=True)
+    print("v6", echo({kept}, "::1") if has_v6 else "ping", flush=True)
+show("before")
+s = socket.create_connection(("127.0.0.1", 3128), timeout=5)
+s.sendall(b"CONNECT 127.0.0.1:{kept} HTTP/1.1\r\n\r\n")
+print("proxy", s.recv(64).split()[1].decode(), flush=True)
+open("ready", "w").close()
+for _ in range(100):
+    if os.path.exists("go"):
+        break
+    time.sleep(0.1)
+show("after")
+"#
+    );
+    let mut net = NetSession::start(&fx.base, cfg(&[kept, dropped, down])).unwrap();
+    let (name, dir) = (net.name(), net.dir().to_path_buf());
+    for port in [kept, dropped, down] {
+        let meta = std::fs::metadata(dir.join(format!("{port}.sock"))).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let launch = launch(&fx, &net, &script);
+    let agent = tokio::task::spawn_blocking(move || launch.command().output().unwrap());
+    for _ in 0..200 {
+        if fx.ws.join("ready").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // 再起動。設定から 1 つ外した。異常終了で残ったソケットも、片付ける
+    net.persist();
+    drop(net);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    drop(std::os::unix::net::UnixListener::bind(dir.join(format!("{dropped}.sock"))).unwrap());
+    let net = NetSession::resume(&fx.base, &name, cfg(&[kept, down])).unwrap();
+    assert!(!dir.join(format!("{dropped}.sock")).exists());
+    std::fs::write(fx.ws.join("go"), "").unwrap();
+    let out = agent.await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "before ping ping none refused\nv6 ping\nproxy 403\nafter ping closed none refused\nv6 ping\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    drop(net);
+    assert!(!dir.exists(), "the end of the session removes the sockets");
 }

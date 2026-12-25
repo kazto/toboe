@@ -42,6 +42,8 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_BRIDGE_MAX_CONNECTIONS: usize = 256;
 const DEFAULT_BRIDGE_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+/// 許可したポートへの転送（#69）の、無通信の上限。DB の接続プールや、長いクエリを切らないよう、プロキシより長くする。
+pub const FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const LOCAL_NETS_TTL: Duration = Duration::from_secs(1);
 /// 書き込み側の `shutdown` が、相手の読み取り待ちで止まらないようにする上限。
 const SHUTDOWN_CAP: Duration = Duration::from_millis(200);
@@ -86,6 +88,8 @@ pub struct ProxyConfig {
     pub resolver: ResolveFn,
     pub dial: DialFn,
     pub local_nets: LocalNetsFn,
+    /// `CONNECT` とは別に、ホストの `127.0.0.1` へ通すポート（#69）。プロファイルの `forward_ports`。既定は空。
+    pub forward_ports: Vec<u16>,
 }
 
 impl Default for ProxyConfig {
@@ -99,6 +103,7 @@ impl Default for ProxyConfig {
             resolver: Arc::new(resolve_default),
             dial: Arc::new(dial_default),
             local_nets: default_local_nets(),
+            forward_ports: Vec::new(),
         }
     }
 }
@@ -327,6 +332,16 @@ impl Default for BridgeConfig {
     }
 }
 
+impl BridgeConfig {
+    /// 許可したポートへの転送（#69）の、中の側の設定。
+    pub fn forward() -> Self {
+        Self {
+            idle_timeout: FORWARD_IDLE_TIMEOUT,
+            ..Self::default()
+        }
+    }
+}
+
 /// 内部・予約済みのアドレスか。
 ///
 /// 仕様の範囲（ループバック、プライベート、リンクローカル、CGNAT / tailnet、`0.0.0.0/8`、
@@ -534,6 +549,56 @@ where
             tokio::spawn(async move {
                 let _permit = permit;
                 handle_client(stream, &cfg).await;
+            });
+        },
+    )
+    .await;
+}
+
+/// 許可したポートへの転送（#69）の、同時接続の上限。セッションのすべてのポートで、共有する。
+pub fn forward_limit() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS))
+}
+
+/// Unix ソケットへの接続を、ホストの `127.0.0.1:<port>` だけに中継する（#69）。捨てられるまで続く。
+///
+/// 宛先は、設定のポートで決まる（接続する側からは、選べない）。つながらないときと、`limit` を超えたときは、すぐに閉じる。
+/// `idle` は、無通信の上限（ふつうは `FORWARD_IDLE_TIMEOUT`）。
+pub async fn serve_forward(
+    listener: UnixListener,
+    port: u16,
+    limit: Arc<Semaphore>,
+    idle: Duration,
+) {
+    let listener = Arc::new(listener);
+    serve_accepted(
+        move || {
+            let listener = Arc::clone(&listener);
+            async move { listener.accept().await.map(|(stream, _)| stream) }
+        },
+        std::future::pending(),
+        move |client| {
+            let Ok(permit) = limit.clone().try_acquire_owned() else {
+                tracing::warn!(
+                    port,
+                    reason = "concurrency_limit",
+                    "port forward rejected connection"
+                );
+                return;
+            };
+            tokio::spawn(async move {
+                let _permit = permit;
+                let dial = dial_default(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+                match tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, dial).await {
+                    Ok(Ok(upstream)) => {
+                        // 接続プールやテストでは、接続が多いので、`debug`
+                        tracing::debug!(port, result = "connected", "port forward established");
+                        relay(client, upstream, idle).await;
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        tracing::info!(port, reason = "connect_failed", "port forward failed");
+                    }
+                }
             });
         },
     )

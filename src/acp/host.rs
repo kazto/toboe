@@ -280,11 +280,22 @@ impl Host {
                 "roots is required (an array of strings)",
             ));
         };
+        // 転送するポート（#69）。ない要求（古い toboe）は、何も通さない
+        let forward_ports: Vec<u16> = match &p["forward_ports"] {
+            Value::Null => Vec::new(),
+            v => serde_json::from_value(v.clone())
+                .ok()
+                .filter(|ports: &Vec<u16>| crate::config::check_forward_ports(ports).is_ok())
+                .ok_or_else(|| fail("bad_request", "forward_ports is not allowed"))?,
+        };
         // 必ず `bwrap` で包む。隠せないまま起動しない（パスは、ログに出さない）
         // 外への通信は、このセッションのプロキシ経由だけ（host が、プロキシを持つ）
         let session_net = crate::runtime::net_session::NetSession::start(
             &self.cfg.net_base,
-            crate::runtime::net_proxy::ProxyConfig::default(),
+            crate::runtime::net_proxy::ProxyConfig {
+                forward_ports: forward_ports.clone(),
+                ..Default::default()
+            },
         )
         .map_err(|e| {
             tracing::error!(session = %id, error = %e, "the network proxy could not be started");
@@ -293,6 +304,7 @@ impl Host {
         let attach = crate::runtime::sandbox::NetAttach {
             dir: session_net.dir().to_path_buf(),
             exe: self.cfg.net_exe.clone(),
+            forward_ports,
         };
         let wrapped = crate::runtime::sandbox::wrap_host(
             &self.cfg.sandbox,
@@ -670,7 +682,7 @@ impl Host {
     async fn call(self: &Arc<Self>, method: &str, p: &Value) -> Result<Value, Fail> {
         match method {
             // 2：アダプタを必ず `bwrap` で包み、`roots` を要る要求にする。古い host（1）は、包まない
-            "hello" => Ok(json!({"protocol": PROTOCOL, "sandbox": true})),
+            "hello" => Ok(json!({"protocol": PROTOCOL, "sandbox": true, "forward_ports": true})),
             "session.start" => self.start(p).await,
             "session.list" => Ok(self.list()),
             "session.prompt" => self.prompt(p).await,

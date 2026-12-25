@@ -105,6 +105,7 @@ impl Fx {
         let mut args = vec![self.log().to_str().unwrap().to_string()];
         args.extend(mode.iter().map(|s| s.to_string()));
         AgentSpec {
+            forward_ports: vec![],
             session_id: id.clone(),
             agent: self.adapter.to_str().unwrap().into(),
             args,
@@ -761,6 +762,7 @@ echo "env=$HOME|$FOO|${{CARGO_PKG_NAME-unset}}" >> $r
     let mut env = std::collections::BTreeMap::new();
     env.insert("FOO".to_string(), "bar".to_string());
     let spec = AgentSpec {
+        forward_ports: vec![],
         session_id: SessionId::generate(),
         agent: "/bin/sh".into(),
         args: vec!["-c".into(), script],
@@ -835,6 +837,7 @@ async fn an_adapter_that_cannot_be_hidden_for_is_not_started() {
     });
     let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
     let spec = AgentSpec {
+        forward_ports: vec![],
         session_id: SessionId::generate(),
         agent: "/bin/sh".into(),
         args: vec!["-c".into(), "touch ran".into()],
@@ -878,6 +881,7 @@ async fn the_host_refuses_environment_variables_that_bwrap_must_not_get() {
         ("A B", "1"),
     ] {
         let spec = AgentSpec {
+            forward_ports: vec![],
             session_id: SessionId::generate(),
             agent: "/bin/sh".into(),
             args: vec!["-c".into(), format!("touch {}/ran", ws.display())],
@@ -911,7 +915,7 @@ async fn the_host_says_hello_with_protocol_2_and_refuses_requests_without_roots(
     let hello = raw_call(&fx.socket, "hello", serde_json::json!({})).await;
     assert_eq!(
         hello["result"],
-        serde_json::json!({"protocol": 2, "sandbox": true})
+        serde_json::json!({"protocol": 2, "sandbox": true, "forward_ports": true})
     );
     let base = serde_json::json!({
         "session_id": "s-raw", "command": fx.adapter, "args": [], "cwd": fx.ws, "env": {}
@@ -935,12 +939,89 @@ async fn the_host_says_hello_with_protocol_2_and_refuses_requests_without_roots(
             "env value is not a string",
             with("roots", serde_json::json!([])).tap_env(serde_json::json!({"A": 1})),
         ),
+        // 転送するポート（#69）は、host でも検査する
+        (
+            "a privileged port",
+            with_ports(&base, serde_json::json!([22])),
+        ),
+        (
+            "the Docker API",
+            with_ports(&base, serde_json::json!([2375])),
+        ),
+        ("not a port", with_ports(&base, serde_json::json!([70000]))),
+        ("not an array", with_ports(&base, serde_json::json!("5432"))),
     ] {
         let r = raw_call(&fx.socket, "session.start", params).await;
         assert_eq!(r["error"]["code"], "bad_request", "{what}: {r}");
     }
     // 何も、起動していない
     assert!(fx.log_text().is_empty());
+}
+
+fn with_ports(base: &serde_json::Value, ports: serde_json::Value) -> serde_json::Value {
+    let mut b = base.clone();
+    b["roots"] = serde_json::json!([]);
+    b["forward_ports"] = ports;
+    b
+}
+
+/// 許可したポート（#69）は、ACP のアダプタからも使える。host が、転送を持つ。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adapter_reaches_a_forwarded_port_of_the_host() {
+    use tokio::io::AsyncWriteExt;
+    if toboe::runtime::sandbox::self_test().is_err() || !have_python() {
+        eprintln!("skipped: bwrap or python3 does not work here");
+        return;
+    }
+    let dir = base_dir();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = service.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = service.accept().await {
+            let _ = s.write_all(b"from-host").await;
+        }
+    });
+    let socket = base.join("acp.sock");
+    let host = Host::new(HostConfig {
+        allow: vec![PathBuf::from("/bin/sh")],
+        sandbox: sandbox_for(&ws),
+        auto: AutoHidden::default(),
+        net_base: base.join("net"),
+        net_exe: PathBuf::from(env!("CARGO_BIN_EXE_toboe")),
+    });
+    let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
+    let py = format!(
+        "import socket; print(socket.create_connection((\"127.0.0.1\", {port}), timeout=5).recv(64).decode())"
+    );
+    let spec = AgentSpec {
+        forward_ports: vec![port],
+        session_id: SessionId::generate(),
+        agent: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            format!("python3 -c '{py}' > result.txt 2>&1; touch finished"),
+        ],
+        cwd: ws.clone(),
+        env: Default::default(),
+        backend: Backend::Acp,
+        roots: vec![],
+    };
+    // `sh` は ACP を話さないので、起動そのものは失敗する。見たいのは、スクリプトの結果だけ
+    let _ = AcpRuntime::new(&socket).start(&spec).await;
+    for _ in 0..100 {
+        if ws.join("finished").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    task.abort();
+    assert_eq!(
+        std::fs::read_to_string(ws.join("result.txt")).unwrap_or_default(),
+        "from-host\n"
+    );
 }
 
 trait TapEnv {
@@ -958,11 +1039,31 @@ impl TapEnv for serde_json::Value {
 #[tokio::test]
 async fn a_start_is_refused_before_it_is_sent_to_a_host_that_does_not_match() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    for reply in [
-        serde_json::json!({"id": "1", "result": {"protocol": 1}}),
-        serde_json::json!({"id": "1", "result": {"protocol": 3, "sandbox": true}}),
-        serde_json::json!({"id": "1", "result": {"protocol": 2, "sandbox": false}}),
-        serde_json::json!({"id": "1", "error": {"code": "unknown_method", "message": "x"}}),
+    let ok = serde_json::json!({"id": "1", "result": {"protocol": 2, "sandbox": true}});
+    for (reply, forward_ports, starts) in [
+        (
+            serde_json::json!({"id": "1", "result": {"protocol": 1}}),
+            vec![],
+            false,
+        ),
+        (
+            serde_json::json!({"id": "1", "result": {"protocol": 3, "sandbox": true}}),
+            vec![],
+            false,
+        ),
+        (
+            serde_json::json!({"id": "1", "result": {"protocol": 2, "sandbox": false}}),
+            vec![],
+            false,
+        ),
+        (
+            serde_json::json!({"id": "1", "error": {"code": "unknown_method", "message": "x"}}),
+            vec![],
+            false,
+        ),
+        // `forward_ports`（#69）を知らない host：使うときだけ、断る
+        (ok.clone(), vec![54329], false),
+        (ok, vec![], true),
     ] {
         let dir = base_dir();
         let socket = dir.path().join("old.sock");
@@ -985,6 +1086,7 @@ async fn a_start_is_refused_before_it_is_sent_to_a_host_that_does_not_match() {
             }
         });
         let spec = AgentSpec {
+            forward_ports: forward_ports.clone(),
             session_id: SessionId::generate(),
             agent: "/bin/sh".into(),
             args: vec![],
@@ -993,11 +1095,18 @@ async fn a_start_is_refused_before_it_is_sent_to_a_host_that_does_not_match() {
             backend: Backend::Acp,
             roots: vec![],
         };
-        let e = AcpRuntime::new(&socket).start(&spec).await.unwrap_err();
-        assert!(matches!(e, RuntimeError::StartFailed(_)), "{reply}: {e:?}");
-        assert!(
-            !methods.lock().unwrap().iter().any(|m| m == "session.start"),
-            "{reply}"
+        let r = AcpRuntime::new(&socket).start(&spec).await;
+        if !starts {
+            let e = r.unwrap_err();
+            assert!(matches!(e, RuntimeError::StartFailed(_)), "{reply}: {e:?}");
+            if !forward_ports.is_empty() {
+                assert!(format!("{e:?}").contains("toboe-acp-host.service"), "{e:?}");
+            }
+        }
+        assert_eq!(
+            methods.lock().unwrap().iter().any(|m| m == "session.start"),
+            starts,
+            "{reply} {forward_ports:?}"
         );
         server.abort();
     }
@@ -1026,6 +1135,7 @@ async fn an_environment_value_never_appears_in_the_bwrap_command_line() {
     let task = tokio::spawn(host.serve(bind(&socket, 0o660).unwrap(), std::future::pending()));
     let secret = "tok-0123456789-secret";
     let spec = AgentSpec {
+        forward_ports: vec![],
         session_id: SessionId::generate(),
         agent: "/bin/sh".into(),
         args: vec![
@@ -1185,6 +1295,7 @@ impl DescFx {
             args.push("stay".into());
         }
         AgentSpec {
+            forward_ports: vec![],
             session_id: id.clone(),
             agent: self.adapter.to_str().unwrap().into(),
             args,
@@ -1324,6 +1435,7 @@ async fn killing_the_host_process_kills_adapter_descendants() {
     let rt = AcpRuntime::new(&socket);
     let id = SessionId::generate();
     rt.start(&AgentSpec {
+        forward_ports: vec![],
         session_id: id,
         agent: adapter.to_str().unwrap().into(),
         args: vec![ws.to_str().unwrap().into(), "stay".into()],

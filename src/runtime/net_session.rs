@@ -9,6 +9,8 @@
 //! 消して作り直すと、中から見えなくなる。`persist` を呼んだ `NetSession` は、捨てても、プロキシを止めるだけで、
 //! ディレクトリを残す。起動時に、`resume` が、同じディレクトリでソケットを作り直す（対応するセッションは、DB に残す）。
 //!
+//! 許可したポートへの転送（#69。`ProxyConfig::forward_ports`）も、同じディレクトリに、ポートごとのソケットを置く。
+//!
 //! 置き場所（`base`）は、toboe では `sessions.db_path` の親の `net/`、`toboe acp-host` ではソケットの親の `net/`。
 //! どちらも、エージェントからは、常に隠れている（自動で隠すパス）。
 
@@ -20,10 +22,17 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::SessionId;
-use super::net_proxy::{ProxyConfig, bind_unix, serve_proxy};
+use super::net_proxy::{
+    FORWARD_IDLE_TIMEOUT, ProxyConfig, bind_unix, forward_limit, serve_forward, serve_proxy,
+};
 
 /// ソケットのファイル名（ディレクトリの中）。
 pub const SOCKET_NAME: &str = "proxy.sock";
+
+/// 許可したポート（#69）のソケットのファイル名。`SOCKET_NAME` より長くならないので、パスの長さの検査は共通でよい。
+pub fn forward_socket_name(port: u16) -> String {
+    format!("{port}.sock")
+}
 
 /// `base` の下に作るソケットのパス（`base/<セッション ID と同じ作りの名前>/proxy.sock`）の、最大の長さ（バイト）。
 pub fn socket_path_len(base: &Path) -> usize {
@@ -54,6 +63,9 @@ pub struct NetSession {
     dir: PathBuf,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
+    /// 許可したポートへの転送（ポートごと）。
+    forwards: Vec<JoinHandle<()>>,
+    forward_ports: Vec<u16>,
     /// 捨てるとき、ディレクトリを残す（toboe の終了。次の起動で、`resume` する）。
     keep_dir: bool,
 }
@@ -93,7 +105,22 @@ impl NetSession {
     }
 
     fn serve(dir: PathBuf, cfg: ProxyConfig) -> io::Result<Self> {
+        // 前の toboe が、異常終了で残したソケットも消す（転送をやめたポートのものが、残らないように）
+        remove_sockets(&dir);
         let listener = bind_unix(&dir.join(SOCKET_NAME))?;
+        let forwards = cfg
+            .forward_ports
+            .iter()
+            .map(|&port| Ok((port, bind_unix(&dir.join(forward_socket_name(port)))?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let limit = forward_limit();
+        let forwards = forwards
+            .into_iter()
+            .map(|(port, l)| {
+                tokio::spawn(serve_forward(l, port, limit.clone(), FORWARD_IDLE_TIMEOUT))
+            })
+            .collect();
+        let forward_ports = cfg.forward_ports.clone();
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(serve_proxy(listener, cfg, async move {
             let _ = stopped.await;
@@ -102,6 +129,8 @@ impl NetSession {
             dir,
             stop: Some(stop),
             task,
+            forwards,
+            forward_ports,
             keep_dir: false,
         })
     }
@@ -124,6 +153,11 @@ impl NetSession {
         &self.dir
     }
 
+    /// 転送しているポート（`sandbox::NetAttach::forward_ports`）。
+    pub fn forward_ports(&self) -> &[u16] {
+        &self.forward_ports
+    }
+
     /// ソケットのパス（テスト用）。
     pub fn socket(&self) -> PathBuf {
         self.dir.join(SOCKET_NAME)
@@ -137,9 +171,12 @@ impl Drop for NetSession {
         }
         // 待ち受けを止める（受け付けずみの接続は、エージェントが終われば、閉じる）
         self.task.abort();
+        for f in &self.forwards {
+            f.abort();
+        }
         if self.keep_dir {
             // ソケットだけ消す（次の起動で、同じディレクトリに作り直す）
-            let _ = std::fs::remove_file(self.dir.join(SOCKET_NAME));
+            remove_sockets(&self.dir);
         } else {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
@@ -158,6 +195,19 @@ pub fn remove_stale(base: &Path, keep: &std::collections::HashSet<String>) -> us
         .filter(|e| !keep.contains(&e.file_name().to_string_lossy().into_owned()))
         .filter(|e| std::fs::remove_dir_all(e.path()).is_ok())
         .count()
+}
+
+/// ディレクトリの中のソケットだけを消す（ほかのファイルには、触れない）。
+fn remove_sockets(dir: &Path) {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if e.file_type().is_ok_and(|t| t.is_socket()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 fn mkdir_private(p: &Path) -> io::Result<()> {

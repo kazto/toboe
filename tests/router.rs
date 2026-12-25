@@ -99,6 +99,7 @@ impl Runtime for Stub {
 
 fn spec(id: &SessionId, backend: Backend) -> AgentSpec {
     AgentSpec {
+        forward_ports: vec![],
         session_id: id.clone(),
         agent: "x".into(),
         args: vec![],
