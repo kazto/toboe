@@ -579,3 +579,91 @@ esac"#,
     assert!(tools.contains("node-new"), "{tools}");
     cleanup(&h);
 }
+
+/// 端末（擬似端末）から実行して、`input` を打ち込む。
+fn on_terminal(home: &Path, claude_dir: &Path, args: &[&str], input: &str) -> String {
+    use std::io::Write;
+    let cmd = [
+        &[
+            concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"),
+            "--no-start",
+        ],
+        &BINARY[..],
+        args,
+    ]
+    .concat()
+    .iter()
+    .map(|a| format!("'{a}'"))
+    .collect::<Vec<_>>()
+    .join(" ");
+    let mut child = Command::new("timeout")
+        .args(["60", "script", "-qec", &cmd, "/dev/null"])
+        .env_clear()
+        .env("HOME", home)
+        .env("SHELL", "/bin/sh")
+        .env(
+            "PATH",
+            format!(
+                "{}:{}:/usr/bin:/bin",
+                claude_dir.display(),
+                home.join("stub").display()
+            ),
+        )
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // 終わるまで開いておく（閉じると、`script` が端末を閉じる）
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    drop(stdin);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{text}");
+    text
+}
+
+#[test]
+fn offers_the_setups_on_a_terminal() {
+    if !bwrap_works() {
+        eprintln!("skipped: bwrap does not work here");
+        return;
+    }
+    let h = home("offer");
+    script(&h.join("npm/bin/claude"), "echo 1.0");
+    let bin = h.join("npm/bin");
+    let conf = fresh(&h, &bin);
+    let conf_path = h.join(".config/toboe/config.toml");
+    // 偽の gh と mise（本物がこのマシンにあっても、こちらが先に見つかる）
+    script(&h.join("stub/gh"), "exit 1");
+    script(
+        &h.join("stub/mise"),
+        r#"case "$1" in
+ls) echo '{"node":[{"version":"1","requested_version":"latest","installed":true}]}' ;;
+exec) exit 0 ;;
+*) exit 1 ;;
+esac"#,
+    );
+    script(&h.join(".local/share/mise/shims/tool"), "echo ok");
+    fs::create_dir_all(h.join(".local/share/mise/installs")).unwrap();
+
+    // 断れば（Enter だけも同じ）、設定は変わらない
+    let out = on_terminal(&h, &bin, &[], "\nn\n");
+    assert!(out.contains("--setup-github"), "{out}");
+    assert!(out.contains("--setup-mise"), "{out}");
+    assert_eq!(fs::read_to_string(&conf_path).unwrap(), conf);
+
+    // 失敗しても（トークンが空）、インストールは成功のまま、次を尋ねる
+    let out = on_terminal(&h, &bin, &[], "y\n\ny\n");
+    assert!(out.contains("--setup-github は終わらなかった"), "{out}");
+    let added = fs::read_to_string(&conf_path).unwrap();
+    assert!(added.contains("MISE_GLOBAL_CONFIG_FILE"), "{added}");
+    assert!(!added.contains("GH_CONFIG_DIR"), "{added}");
+
+    // 設定済みのものは、尋ねない
+    let out = on_terminal(&h, &bin, &[], "n\n");
+    assert!(out.contains("--setup-github"), "{out}");
+    assert!(!out.contains("--setup-mise"), "{out}");
+    cleanup(&h);
+}

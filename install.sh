@@ -23,6 +23,7 @@ usage() {
   --client <名前>           最初に登録する端末の名前（既定は laptop）
   --no-start                ファイルを置くだけで、systemd には触らない
   設定が既にあるとき、--listen・--workspace-root・--client は使えない（設定ファイルを直す）。
+  端末から実行すると、最後に、--setup-github と --setup-mise を実行するかを尋ねる（設定済みなら尋ねない）。
 
 GitHub（--setup-github）:
   エージェント専用のトークンを尋ねる（画面には出ない。標準入力からも渡せる）。普段のトークンは使わない。
@@ -648,6 +649,34 @@ setup_mise() {
   apply_config "mise のツール" "${add[@]}"
 }
 
+# ---- サーバに入れるときに、--setup-github と --setup-mise を勧める ----
+
+# 設定の env に、その変数があるか（コメントの行は数えない）
+configured() { grep -qE "^[^#]*$1" "$CONF"; }
+
+# 端末から実行したときだけ尋ねる。失敗しても、ここまでのインストールは成功のままにする
+offer() { # offer <github|mise> <質問>
+  local answer='' args=("--setup-$1" --binary "$BINARY")
+  [ -t 0 ] || return 0
+  read -r -p "$2 [y/N]: " answer || true
+  case "$answer" in [Yy]|[Yy][Ee][Ss]) ;; *) return 0 ;; esac
+  [ "$START" = 1 ] || args+=(--no-start)
+  # 別のプロセスで動かす（途中の die で、ここまで終わらせない。set -e も効いたままになる）
+  "$REPO/install.sh" "${args[@]}" ||
+    warn "--setup-$1 は終わらなかった。原因を直してから ./install.sh --setup-$1 を実行する"
+}
+
+offer_setups() {
+  local data=${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}
+  if command -v gh >/dev/null && command -v git >/dev/null && ! configured GH_CONFIG_DIR; then
+    offer github "エージェントが GitHub を使えるようにする（--setup-github。専用のトークンが要る）？"
+  fi
+  if command -v mise >/dev/null && [ -d "$data/installs" ] && [ -d "$data/shims" ] &&
+    ! configured MISE_GLOBAL_CONFIG_FILE; then
+    offer mise "エージェントが mise で入れたツールを使えるようにする（--setup-mise）？"
+  fi
+}
+
 # ---- クライアント ----
 
 install_client() {
@@ -752,12 +781,14 @@ install_server() {
 
   if [ "$fresh" = 0 ]; then
     say "更新した"
+    offer_setups
     return
   fi
   if [ "$START" = 1 ]; then
     bundle_works || die "起動したが、API につながらない"
     say "起動して、API につながることを確かめた（$LISTEN）"
   fi
+  offer_setups
   cat <<NEXT
 
 残りの作業:
