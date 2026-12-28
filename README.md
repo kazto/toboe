@@ -43,7 +43,7 @@ toboe ctl ──HTTPS（mTLS）──▶ toboe ──▶ herdr ──▶ bwrap �
 bwrap --ro-bind / / --unshare-net true
 ```
 
-手元の端末（Linux）に要るのは、ビルドのための Rust だけです。サーバと同じ `toboe` の実行ファイルを、`toboe ctl` として使います。端末からリモートマシンへは、Tailscale や WireGuard などの閉じたネットワークで届くようにしてください。
+手元の端末（Linux）に要るのは、ビルドのための Rust だけです。サーバと同じ `toboe` の実行ファイルを、`toboe ctl` として使います。端末からリモートマシンへは、Tailscale や WireGuard などの閉じたネットワーク、または [Cloudflare Tunnel](docs/deployment.md#cloudflare-tunnel-で接続する) で届くようにしてください。
 
 ## インストール
 
@@ -89,7 +89,7 @@ CLAUDE_CONFIG_DIR=~/.local/share/toboe/agents/claude claude
 
 **この文字列は、秘密鍵そのものです。** 暗号化はしていません。チャットやログ、リポジトリに書かないでください。漏れたら、[端末を外して](#端末を管理する)ください。端末ごとに別のものを作っておくと、1 つだけを外せます。
 
-クライアントからサーバの待ち受けアドレスへ、直接届く必要があります。`toboe ctl` は、HTTP プロキシを通れません。
+クライアントからサーバの待ち受けアドレスへ、直接届く必要があります。`toboe ctl` は、HTTP プロキシを通れません。VPN に入れないクライアント（インターネット側の VM など）は、[Cloudflare Tunnel で接続](docs/deployment.md#cloudflare-tunnel-で接続する)できます。
 
 サーバに `ssh` でつながる端末なら、文字列の代わりに、ファイルを取ってくることもできます。このときは、使う前に `. ~/toboe-client/env` を実行します。
 
@@ -319,7 +319,7 @@ systemctl --user reload toboe.service
 - toboe の設定、鍵、記録、ソケットは、自動でエージェントから隠れます。`share` には、エージェントに読み書きさせてよいものだけを書いてください。普段の `~/.claude` は渡さないでください
 - プロキシは内部のアドレスへの接続を拒みます（例外は、`forward_ports` に書いたポートだけです）。ただし、外部のドメインは制限しません。ワークスペースと `share` の内容は、エージェントが外へ送れるものと考えてください
 - `~/.config/toboe-ca/ca.key` があれば、誰でも、新しい端末の証明書を作れます。端末を足し終えたら、別の安全な場所へ移してください。toboe の動作には要りません
-- インターネットには直接公開せず、閉じたネットワークのアドレスで待ち受けてください
+- インターネットには直接公開せず、閉じたネットワークのアドレスで待ち受けてください。Cloudflare Tunnel を使うときは `127.0.0.1` で待ち受け、Access で保護します
 
 詳しくは[デプロイ手順](docs/deployment.md)と[設計](docs/design.md)の 5 章にあります。
 
