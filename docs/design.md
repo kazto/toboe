@@ -123,7 +123,7 @@ trait Runtime {
 
 ### 5.1 ネットワーク層
 
-- Tailscale または WireGuard のインターフェースのアドレスにだけ bind する
+- Tailscale または WireGuard のインターフェースのアドレスに bind する。VPN に入れないクライアントがあるときは、`127.0.0.1` に bind し、Cloudflare Tunnel の TCP の中継（Cloudflare Access のサービストークンで保護）で届ける。TLS は中継で終端しないので、mTLS はそのまま成り立つ（手順は `docs/deployment.md`、#72）
 - `0.0.0.0` / `::` への bind は設定で明示しない限り拒否する
 - インターネットに直接公開しない
 - 起動時に tailnet のアドレスがまだない場合がある。`toboe.service` は user unit なので、system unit の `tailscaled.service` は見えない。`After=tailscaled.service` を書いても、user manager の中の同名 unit（無い）との順序になるだけで、system の tailscaled とは並ばない。依存は書かない

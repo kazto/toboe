@@ -200,6 +200,78 @@ journalctl --user -u toboe.service -n 20
 
 ソケットは `$XDG_RUNTIME_DIR/toboe-acp/acp.sock`（`0600`）に作られる。ホストの出力は、メモリにだけ持つ（ディスクには書かない）。ほかの制限は、設計 7.5。
 
+## Cloudflare Tunnel で接続する
+
+クライアントが VPN に入れないとき（インターネット側の VM など）は、Cloudflare Tunnel で **TCP のまま**中継します。
+
+```text
+クライアント                                                  サーバ
+toboe ctl ─▶ cloudflared access tcp ─▶ Cloudflare ─▶ cloudflared（tunnel） ─▶ toboe
+             127.0.0.1:8443             （Access）                              127.0.0.1:8443
+```
+
+通常の HTTP(S) の公開ホスト名は使えません。TLS が Cloudflare で終端され、クライアント証明書が toboe に届かないためです（実測）。TCP で中継すれば、mTLS はクライアントと toboe のあいだで、そのまま成り立ちます。
+
+この構成は、2026-12-28 に Linux の VM（cloudflared 2026.12.2）から確かめました（#72）。`ls`、`profiles`、`start`、`prompt`、`screen`、`answer`、`stop`、`events` が通ります。**`events` が切れたあとの再接続は、この経路ではまだ確かめていません。**
+
+### サーバ
+
+toboe は `127.0.0.1` で待ち受けます。サーバの証明書には、このアドレスが入ります。
+
+```sh
+./install.sh --listen 127.0.0.1
+```
+
+`listen` は 1 つだけなので、この構成にすると、VPN のアドレスからは直接つなげません。
+
+**別のアドレスで導入済みのとき**は、`./install.sh` では証明書を作り直しません。次の順で変えます。
+
+1. [サーバの証明書を作る](#証明書を用意する)の手順 2 を、`subjectAltName=IP:127.0.0.1` で実行し直す（`ca.key` が要ります）
+2. `~/.config/toboe/config.toml` の `listen` を `"127.0.0.1:8443"` にして、`systemctl --user restart toboe.service`
+3. 前に作った接続の文字列（`secret`）には、古いアドレスが入っています。`./install.sh --add-client <新しい名前>` で作り直し、古い端末は[外します](#端末の追加と失効)
+
+### Cloudflare
+
+1. 公開するホスト名を、Access のアプリケーションで保護します。ポリシーのアクションは **Service Auth** にして、サービストークンを許可します
+2. トンネルの ingress を、TCP にします
+
+   ```yaml
+   ingress:
+     - hostname: <ホスト名>
+       service: tcp://127.0.0.1:8443
+     - service: http_status:404
+   ```
+
+サービストークンは、トンネルに届くための鍵で、toboe の認証（クライアント証明書）の代わりではありません。両方が要ります。
+
+### クライアント
+
+接続の文字列（`TOBOE_CLIENT`）とサービストークンは、どちらも秘密です。環境のシークレット管理から環境変数に渡せないときは、暗号化して受け渡し、`0600` のファイルに置きます。このファイルは、平文で残ります。
+
+受け口を動かします。**ポートは、サーバと同じ 8443 にします。** 接続の文字列には `127.0.0.1:8443` が入っているので、`--url` や `--server-name` の指定が要りません。
+
+```sh
+export TUNNEL_SERVICE_TOKEN_ID=...      # 引数で渡すと ps に出るので、環境変数で渡す
+export TUNNEL_SERVICE_TOKEN_SECRET=...
+cloudflared access tcp --hostname <ホスト名> --url 127.0.0.1:8443
+```
+
+別の端末かバックグラウンドで、つながることを確かめます。
+
+```sh
+export TOBOE_CLIENT="$(cat <接続の文字列のファイル>)"
+toboe ctl profiles
+```
+
+`toboe` を入れるときの `./install.sh --client-only` は、`TOBOE_CLIENT` があると接続まで確かめるので、先に受け口を動かしておきます。
+
+8443 が使えず別のポートにするときは、`toboe ctl --url 127.0.0.1:<ポート> ...`（または `TOBOE_URL`）で指定します。`--client-only` の接続の確認は `TOBOE_URL` を見ないので、失敗します。
+
+### 運用
+
+- 受け口は、VM の入れ替えや、起動したシェルの終了で止まります。`toboe ctl` がつながらないときは、まず受け口を確かめて、立て直します
+- 接続のエラーが出ても、`start` や `prompt` がサーバに届いていることがあります。送り直す前に、`ls` や `screen` で確かめます
+
 ## 起動前の権限と設定の検査
 
 権限が緩すぎる場合や危険な設定がある場合は、**`toboe` が起動を拒否する**（`src/perms.rs`、`toboe --check-config`）。
